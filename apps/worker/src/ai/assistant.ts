@@ -882,7 +882,7 @@ async function buildBuiltInLiveAIResponse(
   }
 
   // 6) Trust Wallet / Execution Mode / Platform guidance
-  if (/toobit|bitunix|kcex|trust|wallet|dex|صرافی|کیف\s*پول|تراست|کپی\s*ترید|اشتراک|ربات|تلگرام|دستی|اتومات/i.test(lower)) {
+  if (/trust|wallet|dex|کیف\s*پول|تراست|کپی\s*ترید|ربات|تلگرام|دستی|اتومات/i.test(lower)) {
     return isEn
       ? `🤖 **Dollarino Platform Guide:**\n` +
           `• **Exclusive Trust Wallet Connection:** Connect your non-custodial **Trust Wallet** across EVM, Solana, TON & TRON, or test risk-free with our **$10,000 Trust Wallet Simulator**.\n` +

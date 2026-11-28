@@ -60,7 +60,7 @@ export function CompleteProfileGate({ lang, user, onCompleted, onLogout }: Compl
       setCheckingUser(true);
       setUsernameError(null);
       void apiFetch<{ ok: boolean; available: boolean; reason?: string }>(
-        `/api/auth/check-username?username=${encodeURIComponent(clean)}`
+        `/api/auth/check-username?username=${encodeURIComponent(clean)}&exclude=${encodeURIComponent(user.id)}`
       )
         .then((res) => {
           setUsernameAvailable(res.available);
@@ -74,7 +74,7 @@ export function CompleteProfileGate({ lang, user, onCompleted, onLogout }: Compl
         .finally(() => setCheckingUser(false));
     }, 320);
     return () => clearTimeout(timer);
-  }, [username, isFa]);
+  }, [username, isFa, user.id]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();

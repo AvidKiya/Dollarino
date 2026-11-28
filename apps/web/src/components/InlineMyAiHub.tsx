@@ -3,6 +3,7 @@ import {
   Brain,
   CheckCircle2,
   ImagePlus,
+  PauseCircle,
   Play,
   RotateCcw,
   Send,
@@ -10,7 +11,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import { compressChartImageFile } from './FloatingAiChat';
 
@@ -38,13 +39,13 @@ interface MyAiMessage {
 
 export function InlineMyAiHub({
   lang,
-  hasPaidPlan,
+  hasPaidPlan: _hasPaidPlan,
   onMsg,
   onRefresh,
-  onNeedSubscription,
+  onNeedSubscription: _onNeedSubscription,
 }: {
   lang: Lang;
-  hasPaidPlan: boolean;
+  hasPaidPlan?: boolean;
   onMsg: (text: string, isErr?: boolean) => void;
   onRefresh: () => Promise<void>;
   onNeedSubscription?: () => void;
@@ -53,6 +54,7 @@ export function InlineMyAiHub({
   const [agentName, setAgentName] = useState('هوش مصنوعی شخصی من');
   const [rules, setRules] = useState<TrainedAIRules | null>(null);
   const [isActive, setIsActive] = useState(false);
+  const [isTrained, setIsTrained] = useState(false);
   const [messages, setMessages] = useState<MyAiMessage[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -73,12 +75,24 @@ export function InlineMyAiHub({
   const load = async () => {
     try {
       const res = await apiFetch<{
-        agent: { name: string; is_active_for_trading: number; rules: TrainedAIRules };
+        agent: {
+          name: string;
+          is_active_for_trading: number;
+          isTrained?: boolean;
+          last_trained_at?: string | null;
+          training_notes?: string;
+          rules: TrainedAIRules;
+        };
         messages: MyAiMessage[];
       }>('/api/my-ai');
       setAgentName(res.agent.name);
       setRules(res.agent.rules);
       setIsActive(Boolean(res.agent.is_active_for_trading));
+      setIsTrained(
+        typeof res.agent.isTrained === 'boolean'
+          ? res.agent.isTrained
+          : Boolean(res.agent.last_trained_at || String(res.agent.training_notes || '').trim().length > 0)
+      );
       setMessages(res.messages.slice(-8));
     } catch {
       // silent load guard
@@ -99,7 +113,7 @@ export function InlineMyAiHub({
       setChartImg(null);
     }
     try {
-      const res = await apiFetch<{ ok: boolean; reply: string; rules: TrainedAIRules }>('/api/my-ai/chat', {
+      const res = await apiFetch<{ ok: boolean; isTrained?: boolean; reply: string; rules: TrainedAIRules }>('/api/my-ai/chat', {
         method: 'POST',
         body: JSON.stringify({
           message: txt,
@@ -108,6 +122,7 @@ export function InlineMyAiHub({
         }),
       });
       setRules(res.rules);
+      setIsTrained(res.isTrained ?? true);
       await load();
       onMsg(isFa ? 'قوانین جدید به هوش مصنوعی شخصی شما آموزش داده شد.' : 'Personal AI trained with your new rules.');
     } catch (e) {
@@ -141,19 +156,32 @@ export function InlineMyAiHub({
     }
   };
 
-  const activateMyAi = async () => {
+  const activateMyAi = async (targetActive = true) => {
+    if (targetActive && !isTrained) {
+      onMsg(
+        isFa
+          ? 'ابتدا حداقل یک استراتژی یا قانون در پیام‌های پایین به هوش مصنوعی خود آموزش دهید.'
+          : 'Please teach at least one strategy rule before activating My AI.',
+        true
+      );
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch('/api/my-ai/activate', {
         method: 'POST',
-        body: JSON.stringify({ active: true, startBot: true }),
+        body: JSON.stringify({ active: targetActive, startBot: targetActive }),
       });
-      setIsActive(true);
+      setIsActive(targetActive);
       await onRefresh();
       onMsg(
-        isFa
-          ? 'هوش مصنوعی شخصی شما فعال و در حال ترید خودکار ۲۴/۷ است!'
-          : 'Your Personal AI is now live and trading 24/7!'
+        targetActive
+          ? isFa
+            ? 'هوش مصنوعی شخصی شما فعال و با رعایت تنظیمات ریسک آماده ترید ۲۴/۷ است!'
+            : 'Your Personal AI is now live and trading 24/7!'
+          : isFa
+            ? 'هوش مصنوعی شخصی متوقف شد.'
+            : 'Personal AI paused.'
       );
     } catch (e) {
       onMsg(e instanceof Error ? e.message : 'Activation error', true);
@@ -165,12 +193,15 @@ export function InlineMyAiHub({
   const resetAi = async () => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ ok: boolean; rules: TrainedAIRules }>('/api/my-ai/reset', { method: 'POST' });
+      const res = await apiFetch<{ ok: boolean; isTrained?: boolean; rules: TrainedAIRules }>('/api/my-ai/reset', { method: 'POST' });
       setRules(res.rules);
       setIsActive(false);
+      setIsTrained(false);
       setTestResult(null);
       await load();
       onMsg(isFa ? 'هوش مصنوعی من به حالت خام اولیه برگشت.' : 'Personal AI reset to blank state.');
+    } catch (e) {
+      onMsg(e instanceof Error ? e.message : 'Reset error', true);
     } finally {
       setBusy(false);
     }
@@ -240,12 +271,23 @@ export function InlineMyAiHub({
             <Play className="w-3.5 h-3.5" />
             <span>{testBusy ? '...' : isFa ? 'تست سریع عملکرد' : 'Quick Backtest'}</span>
           </button>
+          {isActive && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void activateMyAi(false)}
+              className="btn-ghost px-3 py-2 rounded-xl text-[11px] font-black text-loss border border-rose-500/30 inline-flex items-center gap-1"
+            >
+              <PauseCircle className="w-3.5 h-3.5" />
+              <span>{isFa ? 'توقف' : 'Pause'}</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}
-            onClick={() => void activateMyAi()}
+            onClick={() => void activateMyAi(true)}
             className={`px-4 py-2 rounded-xl text-[11px] font-black inline-flex items-center gap-1.5 ${
-              isActive ? 'btn-emerald' : 'btn-lime'
+              isActive ? 'btn-emerald' : isTrained ? 'btn-lime' : 'btn-ghost border hairline opacity-80'
             }`}
           >
             <Zap className="w-3.5 h-3.5" />

@@ -98,7 +98,6 @@ connectionRoutes.post('/exchanges', async (c) => {
     }
   }
 
-  const id = randomId('ex');
   const encrypted = await encryptVaultJson(
     {
       apiKey: body.apiKey?.trim() ?? '',
@@ -132,19 +131,38 @@ connectionRoutes.post('/exchanges', async (c) => {
           ? 'Simulation Account'
           : 'Toobit Futures');
 
-  await c.env.DB.prepare(
-    `INSERT INTO exchange_connections (id, user_id, provider, label, is_testnet, is_active, api_key_masked, encrypted_credentials)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(
-    id,
-    user.id,
-    provider,
-    label,
-    provider === 'paper' || provider === 'kcex' ? 1 : 0,
-    shouldActivate ? 1 : 0,
-    masked,
-    encrypted
-  ).run();
+  let id = randomId('ex');
+  const existingPaper =
+    provider === 'paper'
+      ? await c.env.DB.prepare(`SELECT id FROM exchange_connections WHERE user_id = ? AND provider = 'paper' LIMIT 1`)
+          .bind(user.id)
+          .first<{ id: string }>()
+      : null;
+
+  if (existingPaper) {
+    id = existingPaper.id;
+    await c.env.DB.prepare(
+      `UPDATE exchange_connections
+       SET label = ?, is_testnet = 1, is_active = ?, api_key_masked = ?, encrypted_credentials = ?
+       WHERE id = ? AND user_id = ?`
+    )
+      .bind(label, shouldActivate ? 1 : 0, masked, encrypted, id, user.id)
+      .run();
+  } else {
+    await c.env.DB.prepare(
+      `INSERT INTO exchange_connections (id, user_id, provider, label, is_testnet, is_active, api_key_masked, encrypted_credentials)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      id,
+      user.id,
+      provider,
+      label,
+      provider === 'paper' || provider === 'kcex' ? 1 : 0,
+      shouldActivate ? 1 : 0,
+      masked,
+      encrypted
+    ).run();
+  }
 
   if (shouldActivate) {
     await c.env.DB.prepare('UPDATE bot_configs SET trading_mode = ? WHERE user_id = ?')

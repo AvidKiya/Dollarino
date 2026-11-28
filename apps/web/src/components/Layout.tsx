@@ -34,6 +34,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { priceDecimalsFor } from '@dollarino/core';
 import { apiFetch } from '../lib/api';
 import { getPersianToday } from '../lib/format';
 import type { Lang } from '../lib/i18n';
@@ -650,7 +651,7 @@ export function Layout({
   const prepareQuickConfirm = () => {
     const m = markets.find((x) => x.symbol === qtSymbol);
     const px = Number(m?.lastPrice || 0);
-    const dec = px >= 1000 ? 2 : px >= 1 ? 4 : 6;
+    const dec = priceDecimalsFor(px);
     const sl = px > 0 ? (qtSide === 'LONG' ? px * 0.985 : px * 1.015).toFixed(dec) : undefined;
     const tp1 = px > 0 ? (qtSide === 'LONG' ? px * 1.025 : px * 0.975).toFixed(dec) : undefined;
     setQtOpen(false);
@@ -1389,10 +1390,14 @@ export function Layout({
                 <button
                   type="button"
                   onClick={() => {
-                    setNotifOpen((v) => !v);
-                    if (!notifOpen && unreadNotifs > 0) {
-                      void apiFetch('/api/trading/notifications/read', { method: 'POST' }).catch(() => {});
-                      setUnreadNotifs(0);
+                    const nextOpen = !notifOpen;
+                    setNotifOpen(nextOpen);
+                    if (nextOpen) {
+                      void loadNotifications();
+                      if (unreadNotifs > 0) {
+                        void apiFetch('/api/trading/notifications/read', { method: 'POST' }).catch(() => {});
+                        setUnreadNotifs(0);
+                      }
                     }
                   }}
                   aria-label={isFa ? 'اعلان‌ها' : 'Notifications'}

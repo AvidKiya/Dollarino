@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 export function ExchangeLogo({
   provider,
@@ -9,31 +9,34 @@ export function ExchangeLogo({
   size?: number;
   className?: string;
 }) {
+  const uid = useId().replace(/:/g, '');
   const p = provider.toLowerCase();
   if (p === 'trustwallet' || p === 'hyperliquid' || p === 'live') {
+    const gradId = `exTw-${uid}`;
     return (
       <svg viewBox="0 0 36 36" width={size} height={size} className={`shrink-0 ${className}`} aria-hidden="true">
         <defs>
-          <linearGradient id="exTw" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+          <linearGradient id={gradId} x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#0500FF" />
             <stop offset="100%" stopColor="#1652F0" />
           </linearGradient>
         </defs>
-        <rect width="36" height="36" rx="11" fill="url(#exTw)" />
+        <rect width="36" height="36" rx="11" fill={`url(#${gradId})`} />
         <path d="M18 7.5 10.5 10.8v6.1c0 5.3 3.2 9.9 7.5 11.6 4.3-1.7 7.5-6.3 7.5-11.6v-6.1L18 7.5Z" fill="none" stroke="#FFFFFF" strokeWidth="2.4" strokeLinejoin="round" />
       </svg>
     );
   }
   // Paper / $10K Trust Wallet Simulator
+  const paperId = `exPaper-${uid}`;
   return (
     <svg viewBox="0 0 36 36" width={size} height={size} className={`shrink-0 ${className}`} aria-hidden="true">
       <defs>
-        <linearGradient id="exPaper" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+        <linearGradient id={paperId} x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#3B82F6" />
           <stop offset="100%" stopColor="#1D4ED8" />
         </linearGradient>
       </defs>
-      <rect width="36" height="36" rx="11" fill="url(#exPaper)" />
+      <rect width="36" height="36" rx="11" fill={`url(#${paperId})`} />
       <rect x="9.5" y="18" width="4" height="8" rx="1.5" fill="#6EE7B7" />
       <rect x="16" y="13" width="4" height="13" rx="1.5" fill="#FFFFFF" />
       <rect x="22.5" y="9.5" width="4" height="16.5" rx="1.5" fill="#6EE7B7" />
@@ -50,11 +53,13 @@ export function WalletLogo({
   size?: number;
   className?: string;
 }) {
+  const uid = useId().replace(/:/g, '');
   if (wallet === 'trustwallet') {
+    const shieldId = `twShield-${uid}`;
     return (
       <svg viewBox="0 0 36 36" width={size} height={size} className={`shrink-0 ${className}`} aria-hidden="true">
         <defs>
-          <linearGradient id="twShield" x1="6" y1="4" x2="30" y2="32" gradientUnits="userSpaceOnUse">
+          <linearGradient id={shieldId} x1="6" y1="4" x2="30" y2="32" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#0500FF" />
             <stop offset="55%" stopColor="#1652F0" />
             <stop offset="100%" stopColor="#00E676" />
@@ -63,7 +68,7 @@ export function WalletLogo({
         <rect width="36" height="36" rx="11" fill="#F0F5FF" />
         <path
           d="M18 6.5c3.8 3.2 8.2 3.3 9.5 3.3 0 9.6-1.2 15.6-9.5 19.7-8.3-4.1-9.5-10.1-9.5-19.7 1.3 0 5.7-.1 9.5-3.3Z"
-          fill="url(#twShield)"
+          fill={`url(#${shieldId})`}
         />
       </svg>
     );
@@ -99,6 +104,7 @@ export function ChainLogo({
   size?: number;
   className?: string;
 }) {
+  const uid = useId().replace(/:/g, '');
   const c = chain.toLowerCase();
   if (c === 'ethereum' || c === 'eth') {
     return (
@@ -120,16 +126,17 @@ export function ChainLogo({
     );
   }
   if (c === 'solana' || c === 'sol') {
+    const solGradId = `solGrad-${uid}`;
     return (
       <svg viewBox="0 0 32 32" width={size} height={size} className={`shrink-0 ${className}`} aria-hidden="true">
         <defs>
-          <linearGradient id="solGrad" x1="4" y1="28" x2="28" y2="4" gradientUnits="userSpaceOnUse">
+          <linearGradient id={solGradId} x1="4" y1="28" x2="28" y2="4" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#9945FF" />
             <stop offset="100%" stopColor="#14F195" />
           </linearGradient>
         </defs>
         <circle cx="16" cy="16" r="16" fill="#0B1120" />
-        <path fill="url(#solGrad)" d="M9.5 20.5h11.3l2.2 2.4H11.7l-2.2-2.4zm0-5.7h13l-2.2 2.4H7.3l2.2-2.4zm2.2-5.7H23l-2.2 2.4H9.5l2.2-2.4z" />
+        <path fill={`url(#${solGradId})`} d="M9.5 20.5h11.3l2.2 2.4H11.7l-2.2-2.4zm0-5.7h13l-2.2 2.4H7.3l2.2-2.4zm2.2-5.7H23l-2.2 2.4H9.5l2.2-2.4z" />
       </svg>
     );
   }

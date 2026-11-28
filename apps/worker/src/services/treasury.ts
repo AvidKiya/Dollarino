@@ -630,20 +630,44 @@ export async function applyConfirmedTreasuryCredit(
   if (dep.status === 'CONFIRMED' && dep.credited_to_wallet === 1) {
     return { ok: true, settledDebtUsd: 0, addedCreditUsd: 0 };
   }
+  if (dep.status === 'REJECTED') {
+    throw new Error('این تراکنش قبلاً رد شده است.');
+  }
 
-  const paidAmount = Number(dep.amount_usd || 0);
-  const { settledDebtUsd, addedCreditUsd } = await settleDebtFirstThenCredit(db, dep.user_id, paidAmount, dep.tx_hash, {
-    alsoCreditWalletBalance: true,
-  });
-
-  await db
+  // Atomic claim prevents concurrent admin/cron double-crediting
+  const claim = await db
     .prepare(
       `UPDATE treasury_deposits
-       SET status = 'CONFIRMED', credited_to_wallet = 1, admin_note = COALESCE(?, admin_note), confirmed_at = datetime('now')
-       WHERE id = ?`
+       SET status = 'CONFIRMED',
+           credited_to_wallet = 1,
+           admin_note = COALESCE(?, admin_note),
+           confirmed_at = datetime('now')
+       WHERE id = ? AND status IN ('PENDING_VERIFY', 'PENDING') AND COALESCE(credited_to_wallet, 0) = 0`
     )
     .bind(adminNote ?? null, depositId)
     .run();
+  if (!claim.meta?.changes || claim.meta.changes < 1) {
+    return { ok: true, settledDebtUsd: 0, addedCreditUsd: 0 };
+  }
+
+  const paidAmount = Number(dep.amount_usd || 0);
+  const { settledDebtUsd, addedCreditUsd } = await settleDebtFirstThenCredit(db, dep.user_id, paidAmount, dep.tx_hash, {
+    alsoCreditWalletBalance: dep.category === 'DEPOSIT',
+  });
+
+  if (dep.tx_hash) {
+    await db
+      .prepare(
+        `UPDATE server_fee_ledger
+         SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'SETTLED_PREPAID' ELSE 'SETTLED_ONCHAIN' END,
+             fee_usd = CASE WHEN source = 'PREPAY_CREDIT' THEN ? ELSE fee_usd END,
+             note = COALESCE(note, '') || ' [تایید شد]'
+         WHERE user_id = ? AND LOWER(tx_hash) = LOWER(?) AND status IN ('PENDING_VERIFY', 'ACCRUED')`
+      )
+      .bind(Number((addedCreditUsd > 0 ? addedCreditUsd : paidAmount).toFixed(4)), dep.user_id, dep.tx_hash)
+      .run()
+      .catch(() => {});
+  }
 
   await evaluateUserFeeStanding(db, dep.user_id).catch(() => {});
   return { ok: true, settledDebtUsd, addedCreditUsd };
@@ -1341,17 +1365,6 @@ export async function reconcilePendingFeeAndTreasuryTransactions(db: D1Database)
     const verdict = await checkOnce(dep.network, dep.tx_hash);
     if (verdict === 'CONFIRMED') {
       await applyConfirmedTreasuryCredit(db, dep.id, 'تایید خودکار دوره‌ای آن‌چین').catch(() => {});
-      // Also synchronize any server_fee_ledger rows tied to the same tx_hash
-      await db
-        .prepare(
-          `UPDATE server_fee_ledger
-           SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'SETTLED_PREPAID' ELSE 'SETTLED_ONCHAIN' END,
-               note = COALESCE(note, '') || ' [تایید خودکار بلاکچین]'
-           WHERE LOWER(tx_hash) = LOWER(?) AND status = 'PENDING_VERIFY'`
-        )
-        .bind(dep.tx_hash)
-        .run()
-        .catch(() => {});
       touchedUsers.add(dep.user_id);
       confirmed++;
     } else if (verdict === 'FAILED') {
@@ -1361,7 +1374,12 @@ export async function reconcilePendingFeeAndTreasuryTransactions(db: D1Database)
         .run()
         .catch(() => {});
       await db
-        .prepare(`UPDATE server_fee_ledger SET status = 'REJECTED' WHERE LOWER(tx_hash) = LOWER(?) AND status = 'PENDING_VERIFY'`)
+        .prepare(
+          `UPDATE server_fee_ledger
+           SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'REJECTED' ELSE 'ACCRUED' END,
+               tx_hash = CASE WHEN source = 'PREPAY_CREDIT' THEN tx_hash ELSE NULL END
+           WHERE LOWER(tx_hash) = LOWER(?) AND status = 'PENDING_VERIFY'`
+        )
         .bind(dep.tx_hash)
         .run()
         .catch(() => {});

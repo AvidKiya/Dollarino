@@ -5,7 +5,8 @@ export function priceDecimalsFor(px: number): number {
   if (px >= 1000) return 2;
   if (px >= 1) return 4;
   if (px >= 0.01) return 6;
-  return 8;
+  if (px >= 0.0001) return 8;
+  return 10;
 }
 
 export function formatLevelPrice(px: number): string {

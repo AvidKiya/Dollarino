@@ -1,4 +1,5 @@
 import { randomId } from '../crypto.js';
+import { getRuntimeSnapshot, setRuntimeSnapshot } from './d1-cache.js';
 import { getAllCachedSystemSettings } from './settings-cache.js';
 
 export interface SiteTopTraderCandidate {
@@ -344,8 +345,15 @@ export async function syncAutoTopSiteTraders(db: D1Database, force = false): Pro
     if (Date.now() - lastSync < 30 * 60_000) {
       return { synced: 0, autoEnabled: cfg.enabled };
     }
+    const persistedSnap = await getRuntimeSnapshot<{ syncedAt: number }>(db, 'site_traders_sync_v1', 30 * 60_000);
+    if (persistedSnap?.syncedAt && Date.now() - persistedSnap.syncedAt < 30 * 60_000) {
+      SYNC_THROTTLE_CACHE.set(db as unknown as object, persistedSnap.syncedAt);
+      return { synced: 0, autoEnabled: cfg.enabled };
+    }
   }
-  SYNC_THROTTLE_CACHE.set(db as unknown as object, Date.now());
+  const nowMs = Date.now();
+  SYNC_THROTTLE_CACHE.set(db as unknown as object, nowMs);
+  await setRuntimeSnapshot(db, 'site_traders_sync_v1', { syncedAt: nowMs });
   if (!cfg.enabled && !force) {
     const hasPublishedSiteTrader = await db
       .prepare(`SELECT 1 FROM copy_traders WHERE user_id IS NOT NULL LIMIT 1`)

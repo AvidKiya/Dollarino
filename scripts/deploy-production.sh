@@ -2,24 +2,29 @@
 set -euo pipefail
 
 echo "=================================================="
-echo "  Dollarino V10.1 — Production Cloudflare Deploy"
+echo "  Dollarino V11.7.2 — Production Cloudflare Deploy"
 echo "=================================================="
 
 command -v npx >/dev/null 2>&1 || { echo "❌ npx not found. Install Node.js 20+."; exit 1; }
 
-echo "1/5 Typechecking TypeScript..."
+echo "1/6 Checking Version Parity Across All Surfaces..."
+node scripts/version-guard.mjs
+
+echo "2/6 Typechecking TypeScript..."
 npm run typecheck
 
-echo "2/5 Running Full Core + Worker Test Suite..."
+echo "3/6 Running Full Core + Worker Test Suite..."
 npm test
 
-echo "3/5 Building Production Frontend & Worker Assets..."
+echo "4/6 Building Production Frontend, Extensions & Worker Assets..."
+node scripts/build-extensions.mjs
 npm run build
+npm run build:android
 
-echo "4/5 Applying Remote D1 Migrations (0001..0033)..."
+echo "5/6 Applying Remote D1 Migrations (0001..0058)..."
 npx wrangler d1 migrations apply dollarino-db --remote
 
-echo "5/5 Deploying Unified Worker + Static Assets + Durable Object..."
+echo "6/6 Deploying Unified Worker + Static Assets + Durable Object..."
 npx wrangler deploy
 
 echo ""

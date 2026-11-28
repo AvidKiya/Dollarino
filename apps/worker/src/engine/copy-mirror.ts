@@ -1,4 +1,4 @@
-import type { Direction, DollarinoSignal } from '@dollarino/core';
+import { priceDecimalsFor, type Direction, type DollarinoSignal } from '@dollarino/core';
 import { randomId } from '../crypto.js';
 import type { Env } from '../env.js';
 import { resolveUserEntitlement } from '../routes/subscriptions.js';
@@ -250,6 +250,12 @@ export async function confirmAndMirrorCopyTrade(
         skippedCount++;
         continue;
       }
+      const availBoxMargin = Math.max(0, Number(vr.allocated_margin_usd || 0) - Number(vr.used_margin_usd || 0));
+      const desiredRuleMargin = Math.max(5, Math.min(availBoxMargin, Number(vr.order_size_usd || 25)));
+      if (availBoxMargin < 5) {
+        skippedCount++;
+        continue;
+      }
       const ent = await resolveUserEntitlement(env.DB, {
         id: vr.user_id,
         email: vr.email,
@@ -268,6 +274,7 @@ export async function confirmAndMirrorCopyTrade(
           : 'LONG'
         : row.direction;
       const lev = Math.max(1, Math.min(50, Number(vr.leverage || row.leverage || 5)));
+      const pxDec = priceDecimalsFor(entryNum);
       const slDist = entryNum * (Math.max(1, Number(vr.stop_loss_pct || 5)) / 100 / lev);
       const tp1Dist = entryNum * (Math.max(2, Number(vr.tp1_pct || 20)) / 100 / lev);
       const tp2Dist = entryNum * (Math.max(4, Number(vr.tp2_pct || 45)) / 100 / lev);
@@ -277,10 +284,10 @@ export async function confirmAndMirrorCopyTrade(
         ...sig,
         direction: dir,
         leverage: lev,
-        stopLoss: (dir === 'LONG' ? Math.max(0.0001, entryNum - slDist) : entryNum + slDist).toFixed(4),
-        tp1: (dir === 'LONG' ? entryNum + tp1Dist : Math.max(0.0001, entryNum - tp1Dist)).toFixed(4),
-        tp2: (dir === 'LONG' ? entryNum + tp2Dist : Math.max(0.0001, entryNum - tp2Dist)).toFixed(4),
-        tp3: (dir === 'LONG' ? entryNum + tp3Dist : Math.max(0.0001, entryNum - tp3Dist)).toFixed(4),
+        stopLoss: (dir === 'LONG' ? Math.max(1e-8, entryNum - slDist) : entryNum + slDist).toFixed(pxDec),
+        tp1: (dir === 'LONG' ? entryNum + tp1Dist : Math.max(1e-8, entryNum - tp1Dist)).toFixed(pxDec),
+        tp2: (dir === 'LONG' ? entryNum + tp2Dist : Math.max(1e-8, entryNum - tp2Dist)).toFixed(pxDec),
+        tp3: (dir === 'LONG' ? entryNum + tp3Dist : Math.max(1e-8, entryNum - tp3Dist)).toFixed(pxDec),
         engineLabel: `🏆 کپی‌ترید پرو V2 · ${row.trader_name}`,
       };
 
@@ -289,7 +296,7 @@ export async function confirmAndMirrorCopyTrade(
         forceBypassState: true,
         strategyKey: 'copy_trade',
         aiConfidence: 96,
-        aiReasoning: `Copy-Trade V2 Pro Rule (Margin Box $${vr.allocated_margin_usd}, ${lev}x, TP1 +${vr.tp1_pct}%)`,
+        aiReasoning: `Copy-Trade V2 Pro Rule (Margin Box $${vr.allocated_margin_usd}, Order $${desiredRuleMargin}, ${lev}x, TP1 +${vr.tp1_pct}%)`,
       });
       if (execRes.ok) {
         mirroredCount++;

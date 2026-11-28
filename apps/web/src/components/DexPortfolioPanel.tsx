@@ -59,7 +59,7 @@ export function DexPortfolioPanel({
   }, [tradingMode]);
 
   useEffect(() => {
-    if (initialTrades && initialTrades.length > 0) {
+    if (initialTrades !== undefined) {
       setTrades(initialTrades);
     } else {
       void loadTrades();
@@ -119,7 +119,7 @@ export function DexPortfolioPanel({
 
   const filtered = trades.filter((t) => {
     if (filterStatus === 'OPEN') return t.status === 'OPEN' || t.status === 'PENDING_SIGN';
-    if (filterStatus === 'CLOSED') return t.status === 'CLOSED';
+    if (filterStatus === 'CLOSED') return t.status === 'CLOSED' || t.status === 'CANCELLED';
     return true;
   });
 
@@ -181,8 +181,14 @@ export function DexPortfolioPanel({
       ) : (
         <div className="space-y-2.5">
           {filtered.map((t) => {
-            const isClosed = t.status === 'CLOSED';
-            const isPaper = t.mode === 'PAPER' || Boolean(t.tx_hash && t.tx_hash.startsWith('PAPER_'));
+            const isClosed = t.status === 'CLOSED' || t.status === 'CANCELLED';
+            const tx = String(t.tx_hash || '');
+            const note = String(t.note || '');
+            const isPaper =
+              t.mode === 'PAPER' ||
+              tx.startsWith('PAPER_') ||
+              tx.startsWith('sim_') ||
+              (!tx && /دمو|شبیه‌ساز|demo|sim/i.test(note));
             const pnlUsd = isClosed ? Number(t.realized_pnl_usd || 0) : Number(t.unrealized_pnl_usd ?? 0);
             const pnlPct = isClosed ? Number(t.realized_pnl_pct || 0) : Number(t.unrealized_pnl_pct ?? 0);
             const isEditing = editingId === t.id;

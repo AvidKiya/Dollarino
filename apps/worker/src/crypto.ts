@@ -57,11 +57,27 @@ export function redactSecretsFromText(text: string): string {
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_API_KEY]');
 }
 
+const MIN_SECRET_LEN = 16;
+
+function requireSecret(value: string | undefined, name: string): string {
+  const clean = typeof value === 'string' ? value.trim() : '';
+  if (clean.length < MIN_SECRET_LEN) {
+    throw new Error(`${name} must be configured (at least ${MIN_SECRET_LEN} characters)`);
+  }
+  return clean;
+}
+
+export function resolveCardHmacSecret(env: { SESSION_JWT_SECRET?: string; MASTER_ENCRYPTION_KEY?: string }): string {
+  const candidate = (env.SESSION_JWT_SECRET || env.MASTER_ENCRYPTION_KEY || '').trim();
+  if (candidate.length < MIN_SECRET_LEN) {
+    throw new Error('SESSION_JWT_SECRET or MASTER_ENCRYPTION_KEY must be configured for card signing');
+  }
+  return candidate;
+}
+
 async function getAesKey(masterKeyB64?: string): Promise<CryptoKey> {
-  const fallback = 'dollarino-dev-local-master-key-change-me-32b';
-  const rawBytes = masterKeyB64
-    ? await crypto.subtle.digest('SHA-256', enc.encode(masterKeyB64))
-    : await crypto.subtle.digest('SHA-256', enc.encode(fallback));
+  const cleanKey = requireSecret(masterKeyB64, 'MASTER_ENCRYPTION_KEY');
+  const rawBytes = await crypto.subtle.digest('SHA-256', enc.encode(cleanKey));
   return crypto.subtle.importKey('raw', rawBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
@@ -116,7 +132,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
 }
 
 export async function signJwt(payload: Record<string, unknown>, secret?: string): Promise<string> {
-  const jwtSecret = secret || 'dollarino-dev-jwt-secret-change-in-production';
+  const jwtSecret = requireSecret(secret, 'SESSION_JWT_SECRET');
   const headerB64 = toBase64(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })))
     .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
   const body = { ...payload, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 };
@@ -132,6 +148,8 @@ export async function signJwt(payload: Record<string, unknown>, secret?: string)
 export async function verifyJwt(token: string, secret?: string): Promise<Record<string, unknown> | null> {
   try {
     if (!token || typeof token !== 'string' || token.length > 4096) return null;
+    const cleanSecret = typeof secret === 'string' ? secret.trim() : '';
+    if (cleanSecret.length < MIN_SECRET_LEN) return null;
     const parts = token.split('.');
     if (parts.length !== 3) return null;
 
@@ -143,7 +161,7 @@ export async function verifyJwt(token: string, secret?: string): Promise<Record<
       return null;
     }
 
-    const jwtSecret = secret || 'dollarino-dev-jwt-secret-change-in-production';
+    const jwtSecret = cleanSecret;
     const key = await crypto.subtle.importKey('raw', enc.encode(jwtSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
     const data = `${parts[0]}.${parts[1]}`;
     const sigB64 = parts[2]!.replace(/-/g, '+').replace(/_/g, '/');

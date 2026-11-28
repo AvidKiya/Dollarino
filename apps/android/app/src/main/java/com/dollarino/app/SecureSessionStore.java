@@ -2,6 +2,7 @@ package com.dollarino.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
@@ -9,6 +10,7 @@ import androidx.annotation.Nullable;
 import androidx.security.crypto.EncryptedSharedPreferences;
 import androidx.security.crypto.MasterKey;
 
+import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -133,9 +135,30 @@ public final class SecureSessionStore {
     }
 
     public static boolean isSafeApiBase(@NonNull String url) {
-        String clean = url.trim().toLowerCase();
-        if (clean.startsWith("https://")) return true;
-        return clean.startsWith("http://10.0.2.2:") || clean.startsWith("http://127.0.0.1:") || clean.startsWith("http://localhost:");
+        String trimmed = url.trim();
+        if (TextUtils.isEmpty(trimmed)) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isWhitespace(ch) || ch < 0x20) return false;
+        }
+        try {
+            Uri uri = Uri.parse(trimmed);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (TextUtils.isEmpty(scheme) || TextUtils.isEmpty(host)) return false;
+            if (!TextUtils.isEmpty(uri.getUserInfo())) return false;
+            String lowerScheme = scheme.toLowerCase(Locale.US);
+            String lowerHost = host.toLowerCase(Locale.US);
+            if ("https".equals(lowerScheme)) {
+                return true;
+            }
+            if (BuildConfig.DEBUG && "http".equals(lowerScheme)) {
+                return "10.0.2.2".equals(lowerHost) || "127.0.0.1".equals(lowerHost) || "localhost".equals(lowerHost);
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     @NonNull

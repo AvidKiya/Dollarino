@@ -144,8 +144,12 @@ export function WeeklyCardPage({
         `/api/trading/cards/eligible-trades?mode=${mode}&tradeSource=${tradeSource}`
       );
       setEligibleTrades(res.trades || []);
-      if (res.trades && res.trades.length > 0 && !res.trades.some((t) => t.id === selectedTradeId)) {
-        setSelectedTradeId(res.trades[0]!.id);
+      if (res.trades && res.trades.length > 0) {
+        if (!res.trades.some((t) => t.id === selectedTradeId)) {
+          setSelectedTradeId(res.trades[0]!.id);
+        }
+      } else {
+        setSelectedTradeId('');
       }
     } catch {
       /* ignore */

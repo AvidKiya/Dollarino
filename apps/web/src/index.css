@@ -1018,7 +1018,7 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
   --edge: 10px;
   --dock: 34px;
   position: fixed;
-  z-index: 170;
+  z-index: 85;
   direction: ltr;
   width: var(--size);
   height: var(--size);
@@ -1035,7 +1035,7 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
 @media (max-width: 639px) {
   .dz-orb {
     --size: 44px;
-    --dock: 24px;
+    --dock: 27px;
   }
 }
 .dz-orb.drag {
@@ -1560,19 +1560,25 @@ html[data-theme='cosmic'] .text-\[\#DC2626\],
 html.dark .text-\[\#DC2626\] {
   color: #fb7185 !important;
 }
-html[data-theme='cosmic'] .panel .text-slate-700,
-html.dark .panel .text-slate-700,
-html[data-theme='cosmic'] .panel .text-slate-800,
-html.dark .panel .text-slate-800,
-html[data-theme='cosmic'] .panel .text-slate-900,
-html.dark .panel .text-slate-900,
-html[data-theme='cosmic'] .surface-card .text-slate-700,
-html.dark .surface-card .text-slate-700,
-html[data-theme='cosmic'] .surface-card .text-slate-800,
-html.dark .surface-card .text-slate-800,
-html[data-theme='cosmic'] .surface-card .text-slate-900,
-html.dark .surface-card .text-slate-900 {
+html[data-theme='cosmic'] .panel .text-slate-700:not(.bg-white),
+html.dark .panel .text-slate-700:not(.bg-white),
+html[data-theme='cosmic'] .panel .text-slate-800:not(.bg-white),
+html.dark .panel .text-slate-800:not(.bg-white),
+html[data-theme='cosmic'] .panel .text-slate-900:not(.bg-white),
+html.dark .panel .text-slate-900:not(.bg-white),
+html[data-theme='cosmic'] .surface-card .text-slate-700:not(.bg-white),
+html.dark .surface-card .text-slate-700:not(.bg-white),
+html[data-theme='cosmic'] .surface-card .text-slate-800:not(.bg-white),
+html.dark .surface-card .text-slate-800:not(.bg-white),
+html[data-theme='cosmic'] .surface-card .text-slate-900:not(.bg-white),
+html.dark .surface-card .text-slate-900:not(.bg-white) {
   color: #e2e8f0;
+}
+html[data-theme='cosmic'] .panel .bg-white.text-slate-900,
+html.dark .panel .bg-white.text-slate-900,
+html[data-theme='cosmic'] .panel .bg-white .text-slate-900,
+html.dark .panel .bg-white .text-slate-900 {
+  color: #0f172a !important;
 }
 
 /* Light Mode: ensure white-opacity utilities inside light panels remain crisply visible */

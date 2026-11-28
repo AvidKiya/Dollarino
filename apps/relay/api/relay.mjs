@@ -1,4 +1,4 @@
-import { forwardToobitRequest } from '../lib/forward.mjs';
+import { forwardToobitRequest, verifyRelaySecret } from '../lib/forward.mjs';
 
 export default async function handler(req, res) {
   const secret = process.env.EXCHANGE_PROXY_SECRET;
@@ -9,7 +9,7 @@ export default async function handler(req, res) {
     return;
   }
 
-  if (secret && req.headers['x-relay-secret'] !== secret) {
+  if (!verifyRelaySecret(secret, req.headers['x-relay-secret'])) {
     res.status(401).json({ error: 'Unauthorized relay request' });
     return;
   }

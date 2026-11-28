@@ -7,7 +7,7 @@ import {
   testAllPlatformAIEngines,
 } from '../ai/providers.js';
 import { invalidateAuthUserCache, requireSessionAuth, resetPrivilegedUserAccountToFreshState, type AppVariables } from '../auth.js';
-import { invalidateDbPublicCache } from '../services/d1-cache.js';
+import { getRuntimeSnapshot, invalidateDbPublicCache, invalidateRuntimeSnapshot, setRuntimeSnapshot } from '../services/d1-cache.js';
 import { decryptVaultJson, encryptVaultJson, generateReferralCode, hashPassword, maskSecret, randomId } from '../crypto.js';
 import { isSafeExternalHttpUrl, isValidSqlIdentifier } from '../security.js';
 import type { Env } from '../env.js';
@@ -85,7 +85,8 @@ adminRoutes.get('/overview', async (c) => {
   const [users, trades, signals, bots, settings, aiSummary, plans, subs, openSupport, copyTraders, dexStats, revRow] = await Promise.all([
     c.env.DB.prepare(
       `SELECT id, email, username, role, is_blocked, telegram_id, telegram_username,
-              phone_number, phone_verified, trust_wallet_address, trust_wallet_tron, trust_wallet_solana, trust_wallet_ton, trust_wallet_verified, ui_mode,
+              phone_number, phone_verified, COALESCE(email_verified, 0) as email_verified,
+              trust_wallet_address, trust_wallet_tron, trust_wallet_solana, trust_wallet_ton, trust_wallet_verified, ui_mode,
               wallet_balance_usdt, COALESCE(fee_prepaid_credit_usd, 0) as fee_credit_usd, COALESCE(referral_balance_usd, 0) as referral_balance_usd, created_at, last_active_at
        FROM users ORDER BY created_at DESC LIMIT 250`
     ).all<{
@@ -98,6 +99,7 @@ adminRoutes.get('/overview', async (c) => {
       telegram_username: string | null;
       phone_number: string | null;
       phone_verified: number;
+      email_verified: number;
       trust_wallet_address: string | null;
       trust_wallet_tron: string | null;
       trust_wallet_solana: string | null;
@@ -137,7 +139,7 @@ adminRoutes.get('/overview', async (c) => {
       }>();
       return {
         ...legacy,
-        results: legacy.results.map((u) => ({ ...u, fee_credit_usd: 0, referral_balance_usd: 0 })),
+        results: legacy.results.map((u) => ({ ...u, email_verified: 0, fee_credit_usd: 0, referral_balance_usd: 0 })),
       };
     }),
     c.env.DB.prepare(
@@ -145,8 +147,8 @@ adminRoutes.get('/overview', async (c) => {
               COALESCE(SUM(CAST(realized_pnl AS REAL)), 0) as total_pnl
        FROM trades`
     ).first(),
-    c.env.DB.prepare(`SELECT COUNT(*) as total FROM signals`).first(),
-    c.env.DB.prepare(`SELECT COUNT(*) as total FROM telegram_bots`).first(),
+    c.env.DB.prepare(`SELECT COALESCE(MAX(rowid), 0) as total FROM signals`).first(),
+    c.env.DB.prepare(`SELECT COALESCE(MAX(rowid), 0) as total FROM telegram_bots`).first(),
     c.env.DB.prepare(`SELECT key, value FROM system_settings`).all<{ key: string; value: string }>(),
     getPlatformAISummary(c.env),
     c.env.DB.prepare(`SELECT * FROM subscription_plans ORDER BY sort_order ASC`).all().catch(() => ({ results: [] })),
@@ -161,8 +163,8 @@ adminRoutes.get('/overview', async (c) => {
 
   const settingsMap: Record<string, string> = {};
   for (const s of settings.results) {
-    if (s.key === 'telegram_bot_token_enc' || s.key === 'telegram_webhook_secret_auto') continue;
-    if (s.key === 'google_client_secret') {
+    if (s.key === 'telegram_bot_token_enc' || s.key === 'telegram_webhook_secret_auto' || s.key === 'resend_api_key_enc') continue;
+    if (s.key === 'google_client_secret' || s.key === 'resend_api_key' || s.key === 'email_webhook_secret') {
       settingsMap[s.key] = s.value ? '********' : '';
       continue;
     }
@@ -201,9 +203,13 @@ adminRoutes.get('/overview', async (c) => {
     enrichedUsers.filter((u) => u.phone_verified === 1).length,
     enrichedUsers.filter((u) => Boolean(u.trust_wallet_address || u.trust_wallet_tron || u.trust_wallet_solana || u.trust_wallet_ton)).length,
   ];
-  const serverFeeAgg = await c.env.DB.prepare(
-    `SELECT COALESCE(SUM(fee_usd), 0) as total_fee_usd, COALESCE(SUM(CASE WHEN status = 'ACCRUED' THEN fee_usd ELSE 0 END), 0) as accrued_fee_usd FROM server_fee_ledger`
-  ).first<{ total_fee_usd: number; accrued_fee_usd: number }>().catch(() => ({ total_fee_usd: 0, accrued_fee_usd: 0 }));
+  let totalFeeUsd = 0;
+  let accruedFeeUsd = 0;
+  for (const fr of userFeesRows.results) {
+    totalFeeUsd += Number(fr.total_fee_usd || 0);
+    accruedFeeUsd += Number(fr.accrued_fee_usd || 0);
+  }
+  const serverFeeAgg = { total_fee_usd: totalFeeUsd, accrued_fee_usd: accruedFeeUsd };
 
   return c.json({
     users: enrichedUsers,
@@ -213,8 +219,12 @@ adminRoutes.get('/overview', async (c) => {
       trustWalletConnectedCount,
       activeSubscriptions: enrichedUsers.length,
       totalRevenueUsd: Number(revRow?.total_usd || 0),
-      serverFeeTotalUsd: Number(serverFeeAgg?.total_fee_usd || 0),
-      serverFeeAccruedUsd: Number(serverFeeAgg?.accrued_fee_usd || 0),
+      serverFeeTotalUsd: Number(serverFeeAgg.total_fee_usd.toFixed(4)),
+      serverFeeAccruedUsd: Number(serverFeeAgg.accrued_fee_usd.toFixed(4)),
+      serverFees: {
+        totalFeeUsd: Number(serverFeeAgg.total_fee_usd.toFixed(4)),
+        accruedFeeUsd: Number(serverFeeAgg.accrued_fee_usd.toFixed(4)),
+      },
       openSupportTickets: openSupport?.cnt ?? 0,
       copyTradersCount: copyTraders?.cnt ?? 0,
       dexTradesTotal: dexStats?.total ?? 0,
@@ -227,6 +237,57 @@ adminRoutes.get('/overview', async (c) => {
     platformAI: aiSummary,
     plans: plans.results,
   });
+});
+
+adminRoutes.get('/users', async (c) => {
+  const search = String(c.req.query('search') || c.req.query('q') || '').trim().toLowerCase();
+  const limit = Math.max(10, Math.min(250, Number(c.req.query('limit') || 100)));
+  const rows = await c.env.DB.prepare(
+    `SELECT id, email, username, display_name, role, is_blocked, telegram_id, telegram_username,
+            phone_number, phone_verified, COALESCE(email_verified, 0) as email_verified,
+            trust_wallet_address, trust_wallet_tron, trust_wallet_solana, trust_wallet_ton,
+            trust_wallet_verified, ui_mode, wallet_balance_usdt,
+            COALESCE(fee_prepaid_credit_usd, 0) as fee_credit_usd,
+            COALESCE(referral_balance_usd, 0) as referral_balance_usd,
+            created_at, last_active_at
+     FROM users
+     ORDER BY created_at DESC LIMIT 250`
+  )
+    .all<{
+      id: string;
+      email: string;
+      username: string;
+      display_name: string | null;
+      role: string;
+      is_blocked: number;
+      telegram_id: string | null;
+      telegram_username: string | null;
+      phone_number: string | null;
+      phone_verified: number;
+      email_verified: number;
+      trust_wallet_address: string | null;
+      trust_wallet_tron: string | null;
+      trust_wallet_solana: string | null;
+      trust_wallet_ton: string | null;
+      trust_wallet_verified: number;
+      ui_mode: string | null;
+      wallet_balance_usdt: number;
+      fee_credit_usd: number;
+      referral_balance_usd: number;
+      created_at: string;
+      last_active_at: string | null;
+    }>()
+    .catch(() => ({ results: [] }));
+  const filtered = search
+    ? rows.results.filter(
+        (u) =>
+          u.username.toLowerCase().includes(search) ||
+          u.email.toLowerCase().includes(search) ||
+          (u.telegram_username || '').toLowerCase().includes(search) ||
+          u.id.toLowerCase().includes(search)
+      )
+    : rows.results;
+  return c.json({ ok: true, total: filtered.length, users: filtered.slice(0, limit) });
 });
 
 adminRoutes.get('/ai-engines', async (c) => {
@@ -293,6 +354,9 @@ adminRoutes.get('/ai-engines', async (c) => {
 });
 
 adminRoutes.post('/ai-engines', async (c) => {
+  if (!(await isSystemOwner(c.get('user'), c.env))) {
+    return c.json({ error: 'تغییر کلیدها و موتورهای هوش مصنوعی پلتفرم فقط توسط مالک اصلی مجاز است.' }, 403);
+  }
   const body = await c.req.json<{
     id?: string;
     slotOrder?: number;
@@ -308,12 +372,19 @@ adminRoutes.post('/ai-engines', async (c) => {
     isActive?: boolean;
   }>();
 
-  if (!body.provider || !body.model) {
+  const allowedProviders = new Set(['openai', 'anthropic', 'gemini', 'deepseek', 'openai_compatible']);
+  if (!body.provider || !allowedProviders.has(body.provider) || !body.model?.trim()) {
     return c.json({ error: 'Provider and model are required' }, 400);
   }
 
-  const slotOrder = Math.min(3, Math.max(1, Math.round(Number(body.slotOrder ?? 1))));
-  const weight = Math.min(100, Math.max(10, Math.round(Number(body.weight ?? 100))));
+  const slotOrder = Math.min(3, Math.max(1, Math.round(Number(body.slotOrder ?? 1) || 1)));
+  const weight = Math.min(100, Math.max(10, Math.round(Number(body.weight ?? 100) || 100)));
+  const rawTemp = Number(body.temperature ?? 0.2);
+  const temperature = Number.isFinite(rawTemp) ? Math.min(2, Math.max(0, rawTemp)) : 0.2;
+  const rawMaxTokens = Number(body.maxTokens ?? 1536);
+  const maxTokens = Number.isFinite(rawMaxTokens) ? Math.min(32768, Math.max(256, Math.round(rawMaxTokens))) : 1536;
+  const rawDailyCap = Number(body.dailyCallCap ?? 50000);
+  const dailyCallCap = Number.isFinite(rawDailyCap) ? Math.min(1_000_000, Math.max(10, Math.round(rawDailyCap))) : 50000;
   const cleanBase = body.baseUrl?.trim() || null;
   if (cleanBase && !isSafeExternalHttpUrl(cleanBase)) {
     return c.json({ error: 'آدرس Base URL نامعتبر یا غیرمجاز است.' }, 400);
@@ -368,9 +439,9 @@ adminRoutes.post('/ai-engines', async (c) => {
         body.isActive !== false ? 1 : 0,
         maskSecret(body.apiKey.trim()),
         encrypted,
-        Number(body.temperature ?? 0.2),
-        Math.max(256, Number(body.maxTokens ?? 1536)),
-        Math.max(10, Number(body.dailyCallCap ?? 50000))
+        temperature,
+        maxTokens,
+        dailyCallCap
       )
       .run();
     return c.json({ ok: true, id, slotOrder }, 201);
@@ -396,9 +467,9 @@ adminRoutes.post('/ai-engines', async (c) => {
         body.isActive !== false ? 1 : 0,
         maskSecret(body.apiKey.trim()),
         encrypted,
-        Number(body.temperature ?? 0.2),
-        Math.max(256, Number(body.maxTokens ?? 1536)),
-        Math.max(10, Number(body.dailyCallCap ?? 50000)),
+        temperature,
+        maxTokens,
+        dailyCallCap,
         existing.id
       )
       .run();
@@ -417,9 +488,9 @@ adminRoutes.post('/ai-engines', async (c) => {
         body.baseUrl?.trim() || null,
         weight,
         body.isActive !== false ? 1 : 0,
-        Number(body.temperature ?? 0.2),
-        Math.max(256, Number(body.maxTokens ?? 1536)),
-        Math.max(10, Number(body.dailyCallCap ?? 50000)),
+        temperature,
+        maxTokens,
+        dailyCallCap,
         existing.id
       )
       .run();
@@ -429,6 +500,9 @@ adminRoutes.post('/ai-engines', async (c) => {
 });
 
 adminRoutes.patch('/ai-engines/:id', async (c) => {
+  if (!(await isSystemOwner(c.get('user'), c.env))) {
+    return c.json({ error: 'تغییر کلیدها و موتورهای هوش مصنوعی پلتفرم فقط توسط مالک اصلی مجاز است.' }, 403);
+  }
   const id = c.req.param('id');
   const body = await c.req.json<{ is_active?: boolean; weight?: number; label?: string; model?: string }>();
   if (body.is_active !== undefined) {
@@ -455,6 +529,9 @@ adminRoutes.patch('/ai-engines/:id', async (c) => {
 });
 
 adminRoutes.delete('/ai-engines/:id', async (c) => {
+  if (!(await isSystemOwner(c.get('user'), c.env))) {
+    return c.json({ error: 'حذف موتورهای هوش مصنوعی پلتفرم فقط توسط مالک اصلی مجاز است.' }, 403);
+  }
   const id = c.req.param('id');
   await c.env.DB.prepare(`DELETE FROM platform_ai_engines WHERE id = ?`).bind(id).run();
   return c.json({ ok: true });
@@ -466,6 +543,9 @@ adminRoutes.post('/ai-engines/test', async (c) => {
 });
 
 adminRoutes.post('/ai-engines/discover-models', async (c) => {
+  if (!(await isSystemOwner(c.get('user'), c.env))) {
+    return c.json({ error: 'استعلام مدل با کلیدهای سیستم فقط توسط مالک اصلی مجاز است.' }, 403);
+  }
   const body = await c.req
     .json<{
       baseUrl?: string;
@@ -491,12 +571,21 @@ adminRoutes.post('/ai-engines/discover-models', async (c) => {
   let apiKey = String(body.apiKey || '').trim();
   if (!apiKey && body.slotOrder) {
     const slotRow = await c.env.DB.prepare(
-      `SELECT encrypted_api_key FROM platform_ai_engines WHERE slot_order = ? LIMIT 1`
+      `SELECT encrypted_api_key, base_url FROM platform_ai_engines WHERE slot_order = ? LIMIT 1`
     )
       .bind(Math.min(3, Math.max(1, Math.round(Number(body.slotOrder)))))
-      .first<{ encrypted_api_key: string }>()
+      .first<{ encrypted_api_key: string; base_url: string | null }>()
       .catch(() => null);
     if (slotRow?.encrypted_api_key) {
+      if (slotRow.base_url) {
+        try {
+          if (new URL(slotRow.base_url).origin !== new URL(baseUrl).origin) {
+            return c.json({ error: 'آدرس Base URL با مبدا ذخیره‌شده این اسلات مطابقت ندارد.' }, 400);
+          }
+        } catch {
+          return c.json({ error: 'آدرس Base URL نامعتبر است.' }, 400);
+        }
+      }
       const dec = await decryptVaultJson<{ apiKey?: string }>(
         slotRow.encrypted_api_key,
         c.env.MASTER_ENCRYPTION_KEY
@@ -606,12 +695,23 @@ adminRoutes.put('/settings', async (c) => {
     'education_channel_id',
     'alerts_channel_id',
   ]);
+  const blockedInternalSettingKeys = new Set([
+    'telegram_bot_token_enc',
+    'telegram_webhook_secret_auto',
+    'tg_bot_synced_version',
+    'treasury_mnemonic_enc',
+    'google_oauth_client_secret_enc',
+    'resend_api_key_enc',
+  ]);
+  const allowedSettingKeyRegex =
+    /^(auth|intel|channel|group_mod|site_maintenance|auto_publish|fee|profit|free_profitable|treasury|trust_wallet|google|telegram|signals|official|community|logs|database|transactions|news|education|alerts|bot|ai|default|usdt|support|brand|founder|public|promo|referral|allow|require|max|min|welcome|help|owner|always|publish|site|report|maintenance|email|resend)[a-z0-9_]{0,55}$/;
   const updatedChannelKeys: string[] = [];
 
   for (const [k, v] of Object.entries(entriesSource)) {
     if (v === undefined || v === null || typeof v === 'object') continue;
+    if (blockedInternalSettingKeys.has(k) || !allowedSettingKeyRegex.test(k)) continue;
     let strVal = String(v);
-    if (k === 'google_client_secret' && (strVal.trim() === '********' || strVal.trim() === '')) continue;
+    if ((k === 'google_client_secret' || k === 'resend_api_key' || k === 'email_webhook_secret') && (strVal.trim() === '********' || strVal.trim() === '')) continue;
     if (channelTargetKeys.has(k)) {
       const trimmed = strVal.trim();
       if (!trimmed) {
@@ -1011,14 +1111,38 @@ adminRoutes.delete('/gift-codes/:code', async (c) => {
 });
 
 adminRoutes.post('/users/:id/wallet', async (c) => {
+  const actor = c.get('user');
+  if (!(await isSystemOwner(actor, c.env))) {
+    return c.json({ error: 'فقط مالک اصلی سیستم (Owner) مجاز به تعدیل دستی موجودی است.' }, 403);
+  }
   const id = c.req.param('id');
-  const body = await c.req.json<{ amountUsdt: number }>();
+  const body = await c.req.json<{ amountUsdt: number; note?: string }>();
   const amount = Number(body.amountUsdt);
-  if (!Number.isFinite(amount)) return c.json({ error: 'Invalid amount' }, 400);
+  if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 1_000_000) {
+    return c.json({ error: 'Invalid amount' }, 400);
+  }
+  const target = await c.env.DB.prepare(`SELECT wallet_balance_usdt FROM users WHERE id = ? LIMIT 1`)
+    .bind(id)
+    .first<{ wallet_balance_usdt: number }>();
+  if (!target) return c.json({ error: 'User not found' }, 404);
+  const nextBal = Math.max(0, Number(target.wallet_balance_usdt || 0) + amount);
+  await c.env.DB.prepare(`UPDATE users SET wallet_balance_usdt = ? WHERE id = ?`).bind(nextBal, id).run();
   await c.env.DB.prepare(
-    `UPDATE users SET wallet_balance_usdt = MAX(0, wallet_balance_usdt + ?) WHERE id = ?`
-  ).bind(amount, id).run();
-  return c.json({ ok: true });
+    `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
+     VALUES (?, ?, 'LIVE', 'ADMIN_ADJUST', ?, ?, ?)`
+  )
+    .bind(randomId('wl'), id, amount, nextBal, body.note?.trim() || `تعدیل دستی توسط ${actor.username}`)
+    .run()
+    .catch(() => {});
+  await c.env.DB.prepare(
+    `INSERT INTO admin_audit_logs (id, actor_user_id, action, target_type, target_id, details_json)
+     VALUES (?, ?, 'ADJUST_USER_WALLET', 'users', ?, ?)`
+  )
+    .bind(randomId('aud'), actor.id, id, JSON.stringify({ amountUsdt: amount, balanceAfter: nextBal, note: body.note || null }))
+    .run()
+    .catch(() => {});
+  invalidateAuthUserCache(c.env.DB, id);
+  return c.json({ ok: true, balanceAfter: nextBal });
 });
 
 // =========================================================================
@@ -1220,13 +1344,17 @@ adminRoutes.post('/copy-traders/:id/trades', async (c) => {
     pnl_pct?: number;
     note?: string;
     askConfirm?: boolean;
+    ask_confirm?: boolean;
     mirrorNow?: boolean;
+    mirror_now?: boolean;
   }>();
+  const askConfirm = Boolean(body.askConfirm ?? body.ask_confirm);
+  const mirrorNow = Boolean(body.mirrorNow ?? body.mirror_now);
   const sym = (body.symbol || 'BTCUSDT').toUpperCase().trim();
   const dir = body.direction === 'SHORT' ? 'SHORT' : 'LONG';
   const lev = Math.max(1, Number(body.leverage ?? 5));
   const id = randomId('ctt');
-  const publishStatus = body.askConfirm ? 'PENDING_CONFIRM' : 'PUBLISHED';
+  const publishStatus = askConfirm ? 'PENDING_CONFIRM' : 'PUBLISHED';
 
   await c.env.DB.prepare(
     `INSERT INTO copy_trader_trades
@@ -1255,7 +1383,7 @@ adminRoutes.post('/copy-traders/:id/trades', async (c) => {
   ).bind(traderId).first<{ display_name: string; telegram_id: string | null; linked_tg_id: string | null }>().catch(() => null);
 
   let mirrorResult = null;
-  if (body.askConfirm && trader) {
+  if (askConfirm && trader) {
     await promptCopyTraderPublish(c.env, {
       traderId,
       traderName: trader.display_name,
@@ -1270,7 +1398,7 @@ adminRoutes.post('/copy-traders/:id/trades', async (c) => {
       tp2: body.tp2,
       tp3: body.tp3,
     });
-  } else if (body.mirrorNow && body.status !== 'CLOSED') {
+  } else if (mirrorNow && body.status !== 'CLOSED') {
     mirrorResult = await confirmAndMirrorCopyTrade(c.env, id, true);
   }
 
@@ -1426,6 +1554,10 @@ adminRoutes.get('/telegram/channel-status', async (c) => {
 });
 
 adminRoutes.post('/telegram/bot-token', async (c) => {
+  const actor = c.get('user');
+  if (!(await isSystemOwner(actor, c.env))) {
+    return c.json({ error: 'فقط مالک اصلی سیستم (Owner) اجازه تنظیم یا حذف توکن ربات تلگرام را دارد.' }, 403);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     botToken?: string;
     webhookBaseUrl?: string;
@@ -1440,7 +1572,7 @@ adminRoutes.post('/telegram/bot-token', async (c) => {
   const origin = new URL(c.req.url).origin;
   const res = await saveAndConfigureTelegramBot(c.env, {
     botToken: body.botToken,
-    webhookBaseUrl: body.webhookBaseUrl || c.env.PUBLIC_WEB_URL || origin,
+    webhookBaseUrl: body.webhookBaseUrl || (origin.startsWith('https://') ? origin : c.env.PUBLIC_WEB_URL || origin),
     webAppUrl: body.webAppUrl || c.env.PUBLIC_WEB_URL || origin,
   });
   const tokenStatus = await getTelegramBotTokenStatus(c.env);
@@ -1809,6 +1941,7 @@ adminRoutes.patch('/users/:id/kyc', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     phoneNumber?: string;
     phoneVerified?: boolean;
+    emailVerified?: boolean;
     trustWalletAddress?: string;
     trustWalletVerified?: boolean;
   };
@@ -1817,6 +1950,8 @@ adminRoutes.patch('/users/:id/kyc', async (c) => {
        phone_number = COALESCE(?, phone_number),
        phone_verified = COALESCE(?, phone_verified),
        phone_verified_at = CASE WHEN ? = 1 THEN datetime('now') ELSE phone_verified_at END,
+       email_verified = COALESCE(?, email_verified),
+       email_verified_at = CASE WHEN ? = 1 THEN datetime('now') ELSE email_verified_at END,
        trust_wallet_address = COALESCE(?, trust_wallet_address),
        trust_wallet_verified = COALESCE(?, trust_wallet_verified)
      WHERE id = ?`
@@ -1824,10 +1959,13 @@ adminRoutes.patch('/users/:id/kyc', async (c) => {
     body.phoneNumber?.trim() || null,
     typeof body.phoneVerified === 'boolean' ? (body.phoneVerified ? 1 : 0) : null,
     body.phoneVerified ? 1 : 0,
+    typeof body.emailVerified === 'boolean' ? (body.emailVerified ? 1 : 0) : null,
+    body.emailVerified ? 1 : 0,
     body.trustWalletAddress?.trim() || null,
     typeof body.trustWalletVerified === 'boolean' ? (body.trustWalletVerified ? 1 : 0) : null,
     uid
   ).run();
+  invalidateAuthUserCache(c.env.DB, uid);
   return c.json({ ok: true });
 });
 
@@ -1922,6 +2060,9 @@ adminRoutes.get('/onchain-apis', async (c) => {
 });
 
 adminRoutes.post('/onchain-apis', async (c) => {
+  if (!(await isSystemOwner(c.get('user'), c.env))) {
+    return c.json({ error: 'تغییر کلیدهای API آنچین پلتفرم فقط توسط مالک اصلی مجاز است.' }, 403);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     provider?: OnchainProviderId;
     apiKey?: string;
@@ -1930,6 +2071,9 @@ adminRoutes.post('/onchain-apis', async (c) => {
     label?: string;
   };
   if (!body.provider) return c.json({ error: 'provider الزامی است' }, 400);
+  if (body.baseUrl?.trim() && !isSafeExternalHttpUrl(body.baseUrl.trim())) {
+    return c.json({ error: 'آدرس Base URL نامعتبر یا غیرمجاز است.' }, 400);
+  }
   const res = await saveOnchainApiProviderKey(c.env, {
     provider: body.provider,
     apiKey: body.apiKey,
@@ -1949,6 +2093,9 @@ adminRoutes.post('/onchain-apis/:provider/test', async (c) => {
 });
 
 adminRoutes.delete('/onchain-apis/:provider', async (c) => {
+  if (!(await isSystemOwner(c.get('user'), c.env))) {
+    return c.json({ error: 'حذف کلیدهای API آنچین پلتفرم فقط توسط مالک اصلی مجاز است.' }, 403);
+  }
   const provider = c.req.param('provider');
   await c.env.DB.prepare(
     `UPDATE onchain_api_providers
@@ -1998,6 +2145,17 @@ adminRoutes.post('/banners', async (c) => {
   const subtitleFa = String(body.subtitle_fa || '').trim();
   if (!titleFa || !subtitleFa) return c.json({ error: 'عنوان و متن توضیح بنر الزامی است.' }, 400);
 
+  const imageUrlRaw = String(body.image_url || '/images/smart-wallet-radar.webp').trim();
+  if (!imageUrlRaw.startsWith('/') && !isSafeExternalHttpUrl(imageUrlRaw)) {
+    return c.json({ error: 'آدرس تصویر بنر نامعتبر یا غیرمجاز است.' }, 400);
+  }
+  const ctaTargetRaw = String(body.cta_target || 'copy').trim();
+  if (/^\s*(javascript|data|vbscript):/i.test(ctaTargetRaw)) {
+    return c.json({ error: 'مقصد دکمه بنر نامعتبر است.' }, 400);
+  }
+  const placementNorm = String(body.placement || 'BOTH').toUpperCase();
+  const placement = ['LANDING', 'DASHBOARD', 'BOTH'].includes(placementNorm) ? placementNorm : 'BOTH';
+
   const id = body.id?.trim() || randomId('banner');
   const isActive = body.is_active === false || body.is_active === 0 ? 0 : 1;
 
@@ -2033,10 +2191,10 @@ adminRoutes.post('/banners', async (c) => {
       String(body.subtitle_en || subtitleFa).slice(0, 320),
       String(body.cta_label_fa || 'مشاهده و شروع').slice(0, 60),
       String(body.cta_label_en || body.cta_label_fa || 'Explore').slice(0, 60),
-      String(body.cta_target || 'copy').slice(0, 200),
-      String(body.image_url || '/images/smart-wallet-radar.webp').slice(0, 500),
+      ctaTargetRaw.slice(0, 200),
+      imageUrlRaw.slice(0, 500),
       String(body.accent_theme || 'gold').slice(0, 24),
-      String(body.placement || 'BOTH').toUpperCase(),
+      placement,
       Number(body.sort_order || 1),
       isActive
     )
@@ -2182,6 +2340,9 @@ adminRoutes.get('/treasury', async (c) => {
 
 adminRoutes.post('/treasury/connect-wallet', async (c) => {
   const actor = c.get('user');
+  if (!(await isSystemOwner(actor, c.env))) {
+    return c.json({ error: 'فقط مالک اصلی سیستم (Owner) اجازه تغییر آدرس‌های خزانه را دارد.' }, 403);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     evmAddress?: string;
     tronAddress?: string;
@@ -2205,6 +2366,9 @@ adminRoutes.post('/treasury/connect-wallet', async (c) => {
 
 adminRoutes.post('/treasury/import-mnemonic', async (c) => {
   const actor = c.get('user');
+  if (!(await isSystemOwner(actor, c.env))) {
+    return c.json({ error: 'فقط مالک اصلی سیستم (Owner) اجازه وارد کردن عبارت بازیابی خزانه را دارد.' }, 403);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     mnemonic?: string;
     solanaAddress?: string;
@@ -2229,6 +2393,10 @@ adminRoutes.post('/treasury/import-mnemonic', async (c) => {
 });
 
 adminRoutes.post('/treasury/receivers', async (c) => {
+  const actor = c.get('user');
+  if (!(await isSystemOwner(actor, c.env))) {
+    return c.json({ error: 'فقط مالک اصلی سیستم (Owner) اجازه ویرایش آدرس‌های دریافت خزانه را دارد.' }, 403);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     trc20?: string;
     tron?: string;
@@ -2272,6 +2440,7 @@ adminRoutes.post('/treasury/deposits/:id/decide', async (c) => {
 
     if (approve) {
       const creditRes = await applyConfirmedTreasuryCredit(c.env.DB, id, body.note || `تایید شده توسط ${actor.username}`);
+      if (depMeta?.user_id) invalidateAuthUserCache(c.env.DB, depMeta.user_id);
       await publishTransactionEvent(c.env, {
         eventType: 'TREASURY_DEPOSIT',
         status: 'CONFIRMED',
@@ -2293,11 +2462,28 @@ adminRoutes.post('/treasury/deposits/:id/decide', async (c) => {
         summary,
       });
     } else {
-      await c.env.DB.prepare(
-        `UPDATE treasury_deposits SET status = 'REJECTED', admin_note = COALESCE(?, admin_note) WHERE id = ?`
+      const rejectClaim = await c.env.DB.prepare(
+        `UPDATE treasury_deposits SET status = 'REJECTED', admin_note = COALESCE(?, admin_note)
+         WHERE id = ? AND status IN ('PENDING_VERIFY', 'PENDING')`
       )
         .bind(body.note || 'رد شده توسط مدیریت', id)
         .run();
+      if (!rejectClaim.meta?.changes || rejectClaim.meta.changes < 1) {
+        return c.json({ ok: false, error: 'این واریز قبلاً بررسی و تصمیم‌گیری شده است.' }, 409);
+      }
+      if (depMeta?.tx_hash) {
+        await c.env.DB.prepare(
+          `UPDATE server_fee_ledger
+           SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'REJECTED' ELSE 'ACCRUED' END,
+               tx_hash = CASE WHEN source = 'PREPAY_CREDIT' THEN tx_hash ELSE NULL END
+           WHERE user_id = ? AND LOWER(tx_hash) = LOWER(?) AND status = 'PENDING_VERIFY'`
+        )
+          .bind(depMeta.user_id, depMeta.tx_hash)
+          .run()
+          .catch(() => {});
+        await evaluateUserFeeStanding(c.env.DB, depMeta.user_id).catch(() => {});
+      }
+      if (depMeta?.user_id) invalidateAuthUserCache(c.env.DB, depMeta.user_id);
       await publishTransactionEvent(c.env, {
         eventType: 'TREASURY_DEPOSIT',
         status: 'REJECTED',
@@ -2328,14 +2514,17 @@ adminRoutes.post('/users/:id/fee-credit', async (c) => {
     return c.json({ error: 'فقط مالک اصلی سیستم اجازه اعطای اعتبار کارمزد دارد.' }, 403);
   }
   const targetId = c.req.param('id');
+  const exists = await c.env.DB.prepare(`SELECT id FROM users WHERE id = ?`).bind(targetId).first<{ id: string }>();
+  if (!exists) return c.json({ error: 'کاربر یافت نشد.' }, 404);
   const body = (await c.req.json().catch(() => ({}))) as { amountUsd?: number; note?: string };
   const amount = Number(body.amountUsd);
-  if (!Number.isFinite(amount) || Math.abs(amount) > 100_000) {
+  if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 100_000) {
     return c.json({ error: 'مبلغ اعتبار نامعتبر است.' }, 400);
   }
   await c.env.DB.prepare(
     `UPDATE users SET fee_prepaid_credit_usd = ROUND(MAX(0, COALESCE(fee_prepaid_credit_usd, 0) + ?), 4) WHERE id = ?`
   ).bind(amount, targetId).run();
+  invalidateAuthUserCache(c.env.DB, targetId);
   const updated = await c.env.DB.prepare(
     `SELECT username, telegram_id, COALESCE(fee_prepaid_credit_usd, 0) as fee_credit_usd FROM users WHERE id = ?`
   ).bind(targetId).first<{
@@ -2366,6 +2555,8 @@ adminRoutes.post('/users/:id/reset-fee-debt', async (c) => {
     return c.json({ error: 'فقط مالک اصلی سیستم اجازه بخشش بدهی کارمزد را دارد.' }, 403);
   }
   const targetId = c.req.param('id');
+  const exists = await c.env.DB.prepare(`SELECT id FROM users WHERE id = ?`).bind(targetId).first<{ id: string }>();
+  if (!exists) return c.json({ error: 'کاربر یافت نشد.' }, 404);
   const res = await c.env.DB.prepare(
     `UPDATE server_fee_ledger SET status = 'WAIVED', note = 'Waived by owner'
      WHERE user_id = ? AND status = 'ACCRUED'`
@@ -2373,6 +2564,7 @@ adminRoutes.post('/users/:id/reset-fee-debt', async (c) => {
   await c.env.DB.prepare(
     `UPDATE users SET fee_penalty_usd = 0, fee_lock_status = 'ACTIVE', fee_grace_deadline = NULL WHERE id = ?`
   ).bind(targetId).run().catch(() => {});
+  invalidateAuthUserCache(c.env.DB, targetId);
   await c.env.DB.prepare(
     `INSERT INTO admin_audit_logs (id, actor_user_id, action, target_type, target_id, details_json)
      VALUES (?, ?, 'WAIVE_SERVER_FEE_DEBT', 'users', ?, ?)`
@@ -2438,8 +2630,14 @@ adminRoutes.delete('/users/:id', async (c) => {
     'copy_subscriptions',
     'price_alerts',
     'tradingview_free_alerts',
+    'user_ai_messages',
     'user_ai_agents',
     'user_strategies',
+    'chart_ai_chats',
+    'account_notes',
+    'user_popup_acks',
+    'mobile_push_devices',
+    'verified_profit_cards',
     'ai_connections',
     'exchange_connections',
     'telegram_bots',
@@ -2453,7 +2651,9 @@ adminRoutes.delete('/users/:id', async (c) => {
       await c.env.DB.prepare(`DELETE FROM ${tbl} WHERE user_id = ?`).bind(targetId).run().catch(() => {});
     }
   }
+  await c.env.DB.prepare(`UPDATE copy_traders SET user_id = NULL WHERE user_id = ?`).bind(targetId).run().catch(() => {});
   await c.env.DB.prepare(`DELETE FROM users WHERE id = ? AND role != 'owner'`).bind(targetId).run();
+  invalidateAuthUserCache(c.env.DB, targetId);
   await c.env.DB.prepare(
     `INSERT INTO admin_audit_logs (id, actor_user_id, action, target_type, target_id, details_json)
      VALUES (?, ?, 'DELETE_USER', 'users', ?, ?)`
@@ -2539,9 +2739,14 @@ const D1_BACKUP_TABLE_ORDER = [
   'new_listing_events',
   'server_fee_ledger',
   'treasury_deposits',
+  'verified_profit_cards',
+  'account_notes',
+  'user_popup_messages',
+  'user_popup_acks',
   'admin_audit_logs',
   'rate_limits',
   'market_snapshots',
+  'runtime_snapshots',
 ];
 
 const OPERATIONAL_RESET_TABLES = [
@@ -2549,6 +2754,9 @@ const OPERATIONAL_RESET_TABLES = [
   'support_tickets',
   'server_fee_ledger',
   'treasury_deposits',
+  'verified_profit_cards',
+  'account_notes',
+  'user_popup_acks',
   'wallet_ledger',
   'notifications',
   'audit_logs',
@@ -2569,6 +2777,7 @@ const OPERATIONAL_RESET_TABLES = [
   'telegram_pending_actions',
   'rate_limits',
   'market_snapshots',
+  'runtime_snapshots',
 ];
 
 async function discoverAllUserTables(db: D1Database): Promise<string[]> {
@@ -2594,6 +2803,19 @@ async function discoverAllUserTables(db: D1Database): Promise<string[]> {
 
 adminRoutes.get('/database/stats', async (c) => {
   const actor = c.get('user');
+  const isOwner = await isSystemOwner(actor, c.env);
+  const cachedStats = await getRuntimeSnapshot<{
+    tableCount: number;
+    indexCount: number;
+    totalRows: number;
+    sizeBytes: number;
+    sizeKb: number;
+    tables: Array<{ table: string; rows: number }>;
+  }>(c.env.DB, 'admin_db_stats_v1', 45_000);
+  if (cachedStats) {
+    return c.json({ ok: true, isOwner, ...cachedStats, cached: true });
+  }
+
   const tables = await discoverAllUserTables(c.env.DB);
   const [pageCountRow, pageSizeRow, idxRow] = await Promise.all([
     c.env.DB.prepare(`PRAGMA page_count`).first<{ page_count: number }>().catch(() => null),
@@ -2608,7 +2830,7 @@ adminRoutes.get('/database/stats', async (c) => {
     const chunk = tables.slice(i, i + 12);
     const counts = await Promise.all(
       chunk.map(async (tbl) => {
-        const res = await c.env.DB.prepare(`SELECT COUNT(*) as cnt FROM "${tbl.replace(/"/g, '')}"`)
+        const res = await c.env.DB.prepare(`SELECT COALESCE(MAX(rowid), 0) as cnt FROM "${tbl.replace(/"/g, '')}"`)
           .first<{ cnt: number }>()
           .catch(() => ({ cnt: 0 }));
         return { table: tbl, rows: Number(res?.cnt || 0) };
@@ -2622,15 +2844,20 @@ adminRoutes.get('/database/stats', async (c) => {
   const rawBytes = Number(pageCountRow?.page_count || 0) * Number(pageSizeRow?.page_size || 4096);
   const sizeBytes = rawBytes > 0 ? rawBytes : Math.max(16384, totalRows * 380);
 
-  return c.json({
-    ok: true,
-    isOwner: await isSystemOwner(actor, c.env),
+  const payload = {
     tableCount: tables.length,
     indexCount: idxRow?.cnt ?? 0,
     totalRows,
     sizeBytes,
     sizeKb: Math.max(1, Math.round(sizeBytes / 1024)),
     tables: tableStats,
+  };
+  await setRuntimeSnapshot(c.env.DB, 'admin_db_stats_v1', payload);
+
+  return c.json({
+    ok: true,
+    isOwner,
+    ...payload,
   });
 });
 
@@ -2726,8 +2953,10 @@ adminRoutes.post('/database/restore', async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
     mode?: 'REPLACE' | 'MERGE';
     confirmPhrase?: string;
+    allowRedactedOverwrite?: boolean;
     backup?: {
       format?: string;
+      excludeSecrets?: boolean;
       tableOrder?: string[];
       tables?: Record<string, Array<Record<string, unknown>>>;
     };
@@ -2740,6 +2969,22 @@ adminRoutes.post('/database/restore', async (c) => {
   const mode = body.mode === 'MERGE' ? 'MERGE' : 'REPLACE';
   if (mode === 'REPLACE' && body.confirmPhrase !== 'RESTORE_REPLACE_DB') {
     return c.json({ error: 'برای بازگردانی جایگزین (REPLACE)، عبارت تایید RESTORE_REPLACE_DB الزامی است.' }, 400);
+  }
+  const hasRedactedBackup =
+    Boolean(body.backup.excludeSecrets) ||
+    Object.values(body.backup.tables).some(
+      (rows) =>
+        Array.isArray(rows) &&
+        rows.some((r) => r && typeof r === 'object' && Object.values(r).some((v) => v === '[REDACTED]'))
+    );
+  if (mode === 'REPLACE' && hasRedactedBackup && !body.allowRedactedOverwrite) {
+    return c.json(
+      {
+        error:
+          'بازگردانی جایگزین (REPLACE) با فایل بکاپ بدون کلیدهای محرمانه (excludeSecrets) مجاز نیست تا رمزهای عبور و کلیدها از بین نروند. از بکاپ کامل استفاده کنید یا حالت MERGE را انتخاب نمایید.',
+      },
+      400
+    );
   }
 
   const existingTables = await discoverAllUserTables(c.env.DB);
@@ -2757,8 +3002,8 @@ adminRoutes.post('/database/restore', async (c) => {
 
   if (mode === 'REPLACE') {
     for (const tbl of [...restoreOrder].reverse()) {
-      const safeTbl = tbl.replace(/"/g, '');
-      await c.env.DB.prepare(`DELETE FROM "${safeTbl}"`).run().catch(() => {});
+      if (!isValidSqlIdentifier(tbl)) continue;
+      await c.env.DB.prepare(`DELETE FROM "${tbl}"`).run().catch(() => {});
     }
   }
 
@@ -2767,35 +3012,68 @@ adminRoutes.post('/database/restore', async (c) => {
   const errors: string[] = [];
 
   for (const tbl of restoreOrder) {
+    if (!isValidSqlIdentifier(tbl)) continue;
     const rows = backupTables[tbl];
     if (!Array.isArray(rows) || rows.length === 0) {
       restoredTables.push({ table: tbl, rows: 0 });
       continue;
     }
-    const safeTbl = tbl.replace(/"/g, '');
-    const infoRes = await c.env.DB.prepare(`PRAGMA table_info("${safeTbl}")`).all<{ name: string }>().catch(() => ({ results: [] }));
+    const infoRes = await c.env.DB.prepare(`PRAGMA table_info("${tbl}")`).all<{ name: string; pk: number }>().catch(() => ({ results: [] }));
     const validCols = new Set(infoRes.results.map((r) => r.name));
+    const pkCols = infoRes.results.filter((r) => Number(r.pk) > 0).map((r) => r.name);
     if (validCols.size === 0) continue;
 
     const sampleKeys = new Set<string>();
-    for (const r of rows.slice(0, 5)) {
+    for (const r of rows) {
       if (r && typeof r === 'object') {
         for (const k of Object.keys(r)) {
-          if (validCols.has(k)) sampleKeys.add(k);
+          if (validCols.has(k) && isValidSqlIdentifier(k)) sampleKeys.add(k);
         }
       }
     }
     const cols = Array.from(sampleKeys);
     if (cols.length === 0) continue;
 
-    const colSql = cols.map((col) => `"${col.replace(/"/g, '')}"`).join(', ');
+    const colSql = cols.map((col) => `"${col}"`).join(', ');
     const placeholders = cols.map(() => '?').join(', ');
-    const sql = `INSERT OR REPLACE INTO "${safeTbl}" (${colSql}) VALUES (${placeholders})`;
+    const sql = `INSERT OR REPLACE INTO "${tbl}" (${colSql}) VALUES (${placeholders})`;
+    const insertIgnoreSql = `INSERT OR IGNORE INTO "${tbl}" (${colSql}) VALUES (${placeholders})`;
 
     let okCount = 0;
     let skipCount = 0;
-    for (let i = 0; i < rows.length; i += 50) {
-      const chunk = rows.slice(i, i + 50);
+    const batchableRows: Array<Record<string, unknown>> = [];
+
+    for (const r of rows) {
+      const hasRedacted = mode === 'MERGE' && cols.some((col) => r[col] === '[REDACTED]');
+      if (!hasRedacted) {
+        batchableRows.push(r);
+        continue;
+      }
+      // Preserve existing DB secrets when merging a backup exported with excludeSecrets=1
+      const allVals = cols.map((col) => (r[col] === undefined ? null : r[col]));
+      try {
+        await c.env.DB.prepare(insertIgnoreSql).bind(...allVals).run();
+        const safeUpdateCols = cols.filter((col) => r[col] !== '[REDACTED]' && !pkCols.includes(col));
+        if (safeUpdateCols.length > 0 && pkCols.length > 0 && pkCols.every((pk) => r[pk] !== undefined)) {
+          const setSql = safeUpdateCols.map((col) => `"${col.replace(/"/g, '')}" = ?`).join(', ');
+          const whereSql = pkCols.map((pk) => `"${pk.replace(/"/g, '')}" = ?`).join(' AND ');
+          const updVals = [
+            ...safeUpdateCols.map((col) => (r[col] === undefined ? null : r[col])),
+            ...pkCols.map((pk) => r[pk]),
+          ];
+          await c.env.DB.prepare(`UPDATE "${tbl}" SET ${setSql} WHERE ${whereSql}`).bind(...updVals).run();
+        }
+        okCount++;
+      } catch (rowErr) {
+        skipCount++;
+        if (errors.length < 10) {
+          errors.push(`${tbl}: ${rowErr instanceof Error ? rowErr.message : String(rowErr)}`);
+        }
+      }
+    }
+
+    for (let i = 0; i < batchableRows.length; i += 50) {
+      const chunk = batchableRows.slice(i, i + 50);
       const stmts = chunk.map((r) => {
         const vals = cols.map((col) => (r[col] === undefined ? null : r[col]));
         return c.env.DB.prepare(sql).bind(...vals);
@@ -2821,8 +3099,11 @@ adminRoutes.post('/database/restore', async (c) => {
     restoredTables.push({ table: tbl, rows: okCount, ...(skipCount > 0 ? { skipped: skipCount } : {}) });
   }
 
+  invalidateAuthUserCache(c.env.DB);
   invalidateSettingsCache(c.env.DB);
   invalidatePublicCopyTradersCache(c.env.DB);
+  invalidateDbPublicCache(c.env.DB);
+  await invalidateRuntimeSnapshot(c.env.DB);
   await c.env.DB.prepare(
     `INSERT INTO admin_audit_logs (id, actor_user_id, action, target_type, target_id, details_json)
      VALUES (?, ?, 'DATABASE_RESTORE', 'database', 'd1', ?)`
@@ -2864,8 +3145,8 @@ adminRoutes.post('/database/wipe', async (c) => {
 
   if (mode === 'OPERATIONAL_RESET') {
     for (const tbl of OPERATIONAL_RESET_TABLES) {
-      const safeTbl = tbl.replace(/"/g, '');
-      const res = await c.env.DB.prepare(`DELETE FROM "${safeTbl}"`).run().catch(() => null);
+      if (!isValidSqlIdentifier(tbl)) continue;
+      const res = await c.env.DB.prepare(`DELETE FROM "${tbl}"`).run().catch(() => null);
       if (res) {
         deletedRows += res.meta?.changes ?? 0;
         affectedTables.push(tbl);
@@ -2880,7 +3161,7 @@ adminRoutes.post('/database/wipe', async (c) => {
     const allTables = await discoverAllUserTables(c.env.DB);
     const deleteOrder = [...allTables].reverse();
     for (const tbl of deleteOrder) {
-      const safeTbl = tbl.replace(/"/g, '');
+      if (!isValidSqlIdentifier(tbl)) continue;
       if (preserve && tbl === 'system_settings') continue;
       if (preserve && tbl === 'platform_ai_engines') continue;
       if (preserve && tbl === 'subscription_plans') continue;
@@ -2904,7 +3185,17 @@ adminRoutes.post('/database/wipe', async (c) => {
         }
         continue;
       }
-      const res = await c.env.DB.prepare(`DELETE FROM "${safeTbl}"`).run().catch(() => null);
+      if (preserve && tbl === 'exchange_connections') {
+        const res = await c.env.DB.prepare(
+          `DELETE FROM exchange_connections WHERE user_id != ? AND user_id NOT IN (SELECT id FROM users WHERE role = 'owner' OR COALESCE(telegram_id, '') = ?)`
+        ).bind(actor.id, ownerTg).run().catch(() => null);
+        if (res) {
+          deletedRows += res.meta?.changes ?? 0;
+          affectedTables.push('exchange_connections (non-owner)');
+        }
+        continue;
+      }
+      const res = await c.env.DB.prepare(`DELETE FROM "${tbl}"`).run().catch(() => null);
       if (res) {
         deletedRows += res.meta?.changes ?? 0;
         affectedTables.push(tbl);
@@ -2958,8 +3249,11 @@ adminRoutes.post('/database/wipe', async (c) => {
     }
   }
 
+  invalidateAuthUserCache(c.env.DB);
   invalidateSettingsCache(c.env.DB);
   invalidatePublicCopyTradersCache(c.env.DB);
+  invalidateDbPublicCache(c.env.DB);
+  await invalidateRuntimeSnapshot(c.env.DB);
   await c.env.DB.prepare(
     `INSERT INTO admin_audit_logs (id, actor_user_id, action, target_type, target_id, details_json)
      VALUES (?, ?, 'DATABASE_WIPE', 'database', 'd1', ?)`
@@ -3119,9 +3413,23 @@ adminRoutes.post('/fee-report/ledger/:id/decide', async (c) => {
   if (!entry) {
     return c.json({ error: 'رکورد کارمزد یافت نشد.' }, 404);
   }
+  if (entry.status !== 'ACCRUED' && entry.status !== 'PENDING_VERIFY') {
+    return c.json({ ok: false, error: 'این رکورد کارمزد قبلاً تصمیم‌گیری شده است.', status: entry.status }, 409);
+  }
 
   if (approve) {
     if (entry.source === 'PREPAY_CREDIT') {
+      const claimRes = await c.env.DB.prepare(
+        `UPDATE server_fee_ledger
+         SET status = 'SETTLED_PREPAID',
+             note = COALESCE(note, '') || ?
+         WHERE id = ? AND status IN ('ACCRUED', 'PENDING_VERIFY')`
+      )
+        .bind(` [تایید توسط ${actor.username}]`, ledgerId)
+        .run();
+      if (!claimRes.meta?.changes || claimRes.meta.changes < 1) {
+        return c.json({ ok: false, error: 'این رکورد قبلاً تایید یا رد شده است.' }, 409);
+      }
       const split = await settleDebtFirstThenCredit(
         c.env.DB,
         entry.user_id,
@@ -3129,24 +3437,22 @@ adminRoutes.post('/fee-report/ledger/:id/decide', async (c) => {
         entry.tx_hash || `admin_${ledgerId}`,
         { alsoCreditWalletBalance: false }
       );
-      await c.env.DB.prepare(
-        `UPDATE server_fee_ledger
-         SET status = 'SETTLED_PREPAID',
-             fee_usd = ?,
-             note = COALESCE(note, '') || ?
-         WHERE id = ?`
-      )
-        .bind(Number(split.addedCreditUsd || entry.fee_usd || 0), ` [تایید توسط ${actor.username}]`, ledgerId)
-        .run();
+      await c.env.DB.prepare(`UPDATE server_fee_ledger SET fee_usd = ? WHERE id = ?`)
+        .bind(Number(split.addedCreditUsd || entry.fee_usd || 0), ledgerId)
+        .run()
+        .catch(() => {});
     } else {
-      await c.env.DB.prepare(
+      const claimRes = await c.env.DB.prepare(
         `UPDATE server_fee_ledger
          SET status = 'SETTLED_ONCHAIN',
              note = COALESCE(note, '') || ?
-         WHERE id = ?`
+         WHERE id = ? AND status IN ('ACCRUED', 'PENDING_VERIFY')`
       )
         .bind(` [تایید توسط ${actor.username}]`, ledgerId)
         .run();
+      if (!claimRes.meta?.changes || claimRes.meta.changes < 1) {
+        return c.json({ ok: false, error: 'این رکورد قبلاً تایید یا رد شده است.' }, 409);
+      }
     }
     if (entry.tx_hash) {
       await c.env.DB.prepare(
@@ -3159,14 +3465,18 @@ adminRoutes.post('/fee-report/ledger/:id/decide', async (c) => {
         .catch(() => {});
     }
   } else {
-    await c.env.DB.prepare(
+    const rejectRes = await c.env.DB.prepare(
       `UPDATE server_fee_ledger
        SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'REJECTED' ELSE 'ACCRUED' END,
+           tx_hash = CASE WHEN source = 'PREPAY_CREDIT' THEN tx_hash ELSE NULL END,
            note = COALESCE(note, '') || ?
-       WHERE id = ?`
+       WHERE id = ? AND status IN ('ACCRUED', 'PENDING_VERIFY')`
     )
       .bind(` [رد/برگشت توسط ${actor.username}${body.note ? `: ${body.note}` : ''}]`, ledgerId)
       .run();
+    if (!rejectRes.meta?.changes || rejectRes.meta.changes < 1) {
+      return c.json({ ok: false, error: 'این رکورد قبلاً تصمیم‌گیری شده است.' }, 409);
+    }
     if (entry.tx_hash) {
       await c.env.DB.prepare(
         `UPDATE treasury_deposits SET status = 'REJECTED', admin_note = ? WHERE LOWER(tx_hash) = LOWER(?) AND status = 'PENDING_VERIFY'`
@@ -3177,6 +3487,7 @@ adminRoutes.post('/fee-report/ledger/:id/decide', async (c) => {
     }
   }
 
+  invalidateAuthUserCache(c.env.DB, entry.user_id);
   const standing = await evaluateUserFeeStanding(c.env.DB, entry.user_id).catch(() => null);
   await c.env.DB.prepare(
     `INSERT INTO admin_audit_logs (id, actor_user_id, action, target_type, target_id, details_json)

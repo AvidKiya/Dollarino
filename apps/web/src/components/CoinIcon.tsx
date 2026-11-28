@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 
 interface Props {
   symbol: string;
@@ -85,7 +85,7 @@ function extractParts(raw: string): { base: string; quote: string } {
   return { base: (clean || 'COIN').replace(/^1000+/, '') || 'COIN', quote: 'USDT' };
 }
 
-function renderInlineBrandSvg(base: string, size: number) {
+function renderInlineBrandSvg(base: string, size: number, uid = '0') {
   switch (base) {
     case 'BTC':
       return (
@@ -109,20 +109,22 @@ function renderInlineBrandSvg(base: string, size: number) {
           <path fill="#FFF" fillOpacity=".6" d="M8.5 16.22l7.5 4.35v-7.7l-7.5 3.35z" />
         </svg>
       );
-    case 'SOL':
+    case 'SOL': {
+      const solId = `sol_grad_${uid}`;
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} className="shrink-0">
           <defs>
-            <linearGradient id="sol_grad_svg" x1="0" y1="0" x2="1" y2="1">
+            <linearGradient id={solId} x1="0" y1="0" x2="1" y2="1">
               <stop offset="0%" stopColor="#9945FF" />
               <stop offset="50%" stopColor="#19FB9B" />
               <stop offset="100%" stopColor="#00FFA3" />
             </linearGradient>
           </defs>
           <circle cx="16" cy="16" r="16" fill="#0B111E" />
-          <path fill="url(#sol_grad_svg)" d="M9.6 20.5a.8.8 0 0 1 .56-.23h13.5c.36 0 .54.43.28.68l-2.3 2.3a.8.8 0 0 1-.56.23H7.58a.4.4 0 0 1-.28-.68l2.3-2.3zm0-9.6a.8.8 0 0 1 .56-.23h13.5c.36 0 .54.43.28.68l-2.3 2.3a.8.8 0 0 1-.56.23H7.58a.4.4 0 0 1-.28-.68l2.3-2.3zm11.9 4.8a.8.8 0 0 0-.56-.23H7.44a.4.4 0 0 0-.28.68l2.3 2.3a.8.8 0 0 0 .56.23h13.5c.36 0 .54-.43.28-.68l-2.3-2.3z" />
+          <path fill={`url(#${solId})`} d="M9.6 20.5a.8.8 0 0 1 .56-.23h13.5c.36 0 .54.43.28.68l-2.3 2.3a.8.8 0 0 1-.56.23H7.58a.4.4 0 0 1-.28-.68l2.3-2.3zm0-9.6a.8.8 0 0 1 .56-.23h13.5c.36 0 .54.43.28.68l-2.3 2.3a.8.8 0 0 1-.56.23H7.58a.4.4 0 0 1-.28-.68l2.3-2.3zm11.9 4.8a.8.8 0 0 0-.56-.23H7.44a.4.4 0 0 0-.28.68l2.3 2.3a.8.8 0 0 0 .56.23h13.5c.36 0 .54-.43.28-.68l-2.3-2.3z" />
         </svg>
       );
+    }
     case 'BNB':
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} className="shrink-0">
@@ -236,21 +238,23 @@ function renderInlineBrandSvg(base: string, size: number) {
     case 'XAU':
     case 'XAUT':
     case 'PAXG':
-    case 'GOLD':
+    case 'GOLD': {
+      const goldId = `gold_bar_${uid}`;
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} className="shrink-0">
           <defs>
-            <linearGradient id="gold_bar_svg" x1="0" y1="0" x2="1" y2="1">
+            <linearGradient id={goldId} x1="0" y1="0" x2="1" y2="1">
               <stop offset="0%" stopColor="#FDE68A" />
               <stop offset="55%" stopColor="#EAB308" />
               <stop offset="100%" stopColor="#B45309" />
             </linearGradient>
           </defs>
           <circle cx="16" cy="16" r="16" fill="#1C1917" />
-          <path fill="url(#gold_bar_svg)" d="M9.5 19.5l3-7h7l3 7h-13zm3.8-5l-1.5 3.4h8.4l-1.5-3.4h-5.4z" />
+          <path fill={`url(#${goldId})`} d="M9.5 19.5l3-7h7l3 7h-13zm3.8-5l-1.5 3.4h8.4l-1.5-3.4h-5.4z" />
           <path fill="#FEF08A" d="M12.8 11.5l1.2-2.5h4l1.2 2.5h-6.4z" />
         </svg>
       );
+    }
     case 'NVDA':
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} className="shrink-0">
@@ -299,8 +303,9 @@ function renderInlineBrandSvg(base: string, size: number) {
 }
 
 export function CoinIcon({ symbol, size = 28, className = '', imageUrl, showPair = false }: Props) {
+  const uid = useId().replace(/:/g, '');
   const { base, quote } = extractParts(symbol);
-  const inlineSvg = renderInlineBrandSvg(base, size);
+  const inlineSvg = renderInlineBrandSvg(base, size, uid);
 
   const lower = base.toLowerCase();
   const sources: string[] = [];
@@ -396,7 +401,7 @@ export function CoinIcon({ symbol, size = 28, className = '', imageUrl, showPair
   }
 
   const qSize = Math.max(12, Math.round(size * 0.56));
-  const quoteSvg = renderInlineBrandSvg(quote, qSize);
+  const quoteSvg = renderInlineBrandSvg(quote, qSize, `${uid}q`);
   return (
     <div className="relative inline-flex items-center shrink-0" style={{ width: size + Math.round(qSize * 0.45), height: size }}>
       {primaryBadge}

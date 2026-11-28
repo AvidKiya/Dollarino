@@ -91,6 +91,9 @@ export interface AuthUserInfo {
   avatar_custom?: number | boolean;
   phone_number?: string | null;
   phone_verified?: boolean | number;
+  email_verified?: boolean | number;
+  email_verified_at?: string | null;
+  has_google_linked?: boolean | number;
   has_custom_password?: boolean | number;
   display_bio?: string | null;
   referral_code?: string | null;
@@ -202,13 +205,16 @@ export interface PerpDexOrderRow {
   leverage: number;
   margin_usd: number;
   entry_price: number;
+  exit_price?: number | null;
   tp_price?: number | null;
   sl_price?: number | null;
+  pnl_usd?: number | null;
   execution_kind: string;
   external_order_id?: string | null;
   status: string;
   note?: string | null;
   created_at: string;
+  closed_at?: string | null;
   mode?: 'PAPER' | 'LIVE';
   live_price_usd?: number;
   unrealized_pnl_pct?: number;
@@ -227,6 +233,7 @@ export interface ClosedTradeRow {
   entry_price: string;
   exit_price: string;
   realized_pnl: string;
+  exit_reason?: string | null;
   close_reason?: string;
   closed_at: string;
 }
@@ -300,6 +307,9 @@ export interface PendingOrderRow {
   symbol: string;
   direction: 'LONG' | 'SHORT';
   limit_price: string;
+  price?: string;
+  market_type?: 'SPOT' | 'FUTURES';
+  margin_pct?: number | null;
   leverage: number;
   stop_loss: string;
   tp1: string;
@@ -389,8 +399,30 @@ export interface ActiveEngineState {
   activeCopyTradersCount: number;
 }
 
+export interface LiveAccountVerificationStatus {
+  verified: boolean;
+  required: boolean;
+  isPrivileged: boolean;
+  emailVerified: boolean;
+  emailIsPseudo: boolean;
+  emailAddress: string | null;
+  emailOtpConfigured: boolean;
+  googleConfigured: boolean;
+  telegramLinked: boolean;
+  phoneVerified: boolean;
+  telegramPhoneVerified: boolean;
+  phoneNumberMasked: string | null;
+  trustWalletConnected: boolean;
+  trustWalletVerified: boolean;
+  satisfiedMethods: Array<'email' | 'google' | 'telegram_phone' | 'wallet_signature'>;
+  pendingMethods: Array<'email_otp' | 'telegram_phone' | 'wallet_signature'>;
+  botUsername: string;
+}
+
 export interface DashboardPayload {
   activeEngine?: ActiveEngineState;
+  accountVerification?: LiveAccountVerificationStatus;
+  myAiTrained?: boolean;
   riskTermsAcceptedAt?: string | null;
   tradingModeSelected?: boolean;
   sniperEvents?: Array<{
@@ -772,7 +804,7 @@ export interface CopyPositionV2Item {
   pnl_usd: number;
   safety_score: number;
   ai_guard_note: string | null;
-  status: 'PENDING_TRUST_SIGN' | 'OPEN' | 'CLOSED' | 'SKIPPED_SAFETY' | 'SKIPPED_AI';
+  status: 'PENDING_TRUST_SIGN' | 'OPEN' | 'CLOSED' | 'CANCELLED' | 'SKIPPED_SAFETY' | 'SKIPPED_AI';
   trust_dapp_url: string | null;
   tx_hash: string | null;
   opened_at: string;
@@ -874,26 +906,34 @@ export interface ModePortfolioBucket {
 
 export interface PortfolioBreakdownPayload {
   accountMode: 'PAPER' | 'LIVE';
+  tradingMode?: 'PAPER' | 'LIVE';
   freeBalanceUsd: number;
   lockedMarginUsd: number;
   unrealizedPnlUsd: number;
   totalEquityUsd: number;
   realizedPnlUsd: number;
   todayRealizedPnlUsd: number;
-  todayUnrealizedPnlUsd: number;
-  todayTotalPnlUsd: number;
-  totalOpenCount: number;
-  totalPendingCount: number;
-  totalClosedCount: number;
-  winsCount: number;
-  lossesCount: number;
+  todayUnrealizedPnlUsd?: number;
+  todayTotalPnlUsd?: number;
+  todayNetPnlUsd?: number;
+  openPositionsCount?: number;
+  pendingPositionsCount?: number;
+  closedTradesCount?: number;
+  totalOpenCount?: number;
+  totalPendingCount?: number;
+  totalClosedCount?: number;
+  winsCount?: number;
+  lossesCount?: number;
   winRatePct: number;
-  profitFactor: number;
-  totalDepositedUsd: number;
-  totalWithdrawnUsd: number;
-  netAccountReturnUsd: number;
-  netAccountReturnPct: number;
-  isReconciled: boolean;
+  profitFactor?: number;
+  totalDepositedUsd?: number;
+  totalWithdrawnUsd?: number;
+  walletStartingUsd?: number;
+  netAccountReturnUsd?: number;
+  netAccountReturnPct?: number;
+  allTimeReturnPct?: number;
+  isReconciled?: boolean;
+  reconciliationOk?: boolean;
   reconciliationDiffUsd: number;
   modes: Record<PortfolioEngineMode, ModePortfolioBucket>;
 }

@@ -2080,7 +2080,7 @@ Format responses cleanly with bold section headers or short bullet steps. If man
         : `برای استفاده از کیف‌پول Trust Wallet و ترید غیرمتمرکز (DEX) در دلارینو:\n۱. از منوی «تراست‌ولت و DEX» آدرس عمومی شبکه BSC/ETH (با 0x) یا TRON/Solana خود را ثبت کنید (هرگز ۱۲ کلمه بازیابی را وارد نکنید).\n۲. در رادار DexScreener توکن‌های جدید و امتیاز ایمنی آن‌ها را بررسی کنید.\n۳. با دکمه «سوآپ در تراست‌ولت» معامله را مستقیماً داخل اپلیکیشن Trust Wallet خودتان امضا کنید.\n\nاگر نیاز به راهنمایی بیشتر دارید، می‌توانید همین‌جا ادامه دهید یا دکمه «ارتباط با مدیران انسانی» را بزنید.`,
     };
   }
-  if (/toobit|kcex|صرافی|api|اتصال|فیوچرز|اسپات|تراست|trust|ولت|دستی|اتومات/.test(lower)) {
+  if (/api|اتصال|فیوچرز|اسپات|تراست|trust|ولت|دستی|اتومات/.test(lower)) {
     return {
       usedModel: 'Dollarino AI Support Core',
       reply: isEn

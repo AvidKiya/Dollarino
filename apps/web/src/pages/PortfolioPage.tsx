@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
+import { priceDecimalsFor } from '@dollarino/core';
 import {
   ArrowDownRight,
   ArrowUpRight,
+  BarChart3,
   BrainCircuit,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Gamepad2,
   NotebookPen,
   Plus,
@@ -17,7 +21,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { apiFetch, getApiBase, getStoredToken } from '../lib/api';
 import { coinDisplayName, formatTomanEq, getLiveUsdtIrt, setLiveUsdtIrt } from '../lib/format';
 import type { Lang } from '../lib/i18n';
 import { pushFloatingToast } from '../lib/toast';
@@ -26,6 +30,13 @@ import { CoinIcon } from '../components/CoinIcon';
 import { ChainLogo } from '../components/BrandLogos';
 import { DexPortfolioPanel } from '../components/DexPortfolioPanel';
 import { AreaChart } from '../components/DollarinoViz';
+
+function fmtAssetPx(val: number | string | null | undefined): string {
+  const n = Number(val ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  const dec = Math.min(8, Math.max(2, priceDecimalsFor(n)));
+  return n >= 100 ? n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : n.toFixed(dec);
+}
 
 interface AuditLog {
   id: string;
@@ -62,6 +73,64 @@ interface AiSettingProposal {
   patch: Record<string, unknown>;
 }
 
+interface TradeReportPayload {
+  generatedAt: string;
+  summary: {
+    totalClosedTrades: number;
+    openTradesCount: number;
+    wins: number;
+    losses: number;
+    winRatePct: number;
+    grossProfitUsd: number;
+    grossLossUsd: number;
+    totalFeesUsd: number;
+    serverFeeAccruedOrPaidUsd: number;
+    netPnlUsd: number;
+    profitFactor: number;
+    expectancyUsd: number;
+    bestTradeUsd: number;
+    worstTradeUsd: number;
+    maxDrawdownUsd: number;
+    maxDrawdownPct: number;
+    sharpeEstimate: number;
+    totalVolumeUsd: number;
+    avgHoldMinutes: number;
+  };
+  byEngine: Array<{
+    engine: string;
+    labelFa: string;
+    labelEn: string;
+    trades: number;
+    openCount: number;
+    wins: number;
+    losses: number;
+    winRatePct: number;
+    volumeUsd: number;
+    feesUsd: number;
+    netPnlUsd: number;
+  }>;
+  trades: Array<{
+    id: string;
+    engine: string;
+    engineLabelFa: string;
+    engineLabelEn: string;
+    mode: string;
+    symbol: string;
+    direction: string;
+    leverage: number;
+    status: string;
+    entryPrice: number;
+    exitPrice: number | null;
+    marginUsd: number;
+    feesUsd: number;
+    netPnlUsd: number;
+    roePct: number;
+    exitReason: string | null;
+    openedAt: string;
+    closedAt: string | null;
+  }>;
+}
+
 export function PortfolioPage({
   lang,
   iranRate,
@@ -77,7 +146,12 @@ export function PortfolioPage({
 }) {
   const isFa = lang === 'fa';
   const [range, setRange] = useState<'1D' | '1W' | '1M' | 'ALL'>('1W');
-  const [ledgerTab, setLedgerTab] = useState<'open' | 'closed' | 'wallet' | 'logs'>('open');
+  const [ledgerTab, setLedgerTab] = useState<'open' | 'closed' | 'reports' | 'wallet' | 'logs'>('open');
+  const [reportPeriod, setReportPeriod] = useState<'24H' | '7D' | '30D' | '90D' | 'ALL'>('30D');
+  const [reportEngine, setReportEngine] = useState<'ALL' | 'futures' | 'spot' | 'dex' | 'sniper' | 'copy'>('ALL');
+  const [reportStatus, setReportStatus] = useState<'CLOSED' | 'OPEN' | 'ALL'>('ALL');
+  const [reportData, setReportData] = useState<TradeReportPayload | null>(null);
+  const [reportBusy, setReportBusy] = useState(false);
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [walletLedger, setWalletLedger] = useState<WalletLedgerEntry[]>([]);
   const [logCategory, setLogCategory] = useState<string>('ALL');
@@ -114,6 +188,61 @@ export function PortfolioPage({
       .catch(() => {});
   }, []);
 
+  const loadReport = async () => {
+    setReportBusy(true);
+    try {
+      const modeParam = data.config.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
+      const qs = new URLSearchParams({
+        mode: modeParam,
+        engine: reportEngine,
+        period: reportPeriod,
+        status: reportStatus,
+        limit: '150',
+      });
+      const res = await apiFetch<{ ok: boolean; report: TradeReportPayload }>(`/api/trading/reports?${qs.toString()}`);
+      if (res?.report) setReportData(res.report);
+    } catch {
+      // ignore transient error
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
+  const downloadReportExport = async (format: 'csv' | 'json') => {
+    try {
+      const modeParam = data.config.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
+      const qs = new URLSearchParams({
+        format,
+        mode: modeParam,
+        engine: reportEngine,
+        period: reportPeriod,
+        status: reportStatus,
+      });
+      const token = getStoredToken();
+      const base = getApiBase();
+      const res = await fetch(`${base}/api/trading/reports/export?${qs.toString()}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Export failed');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dollarino-report-${modeParam.toLowerCase()}-${reportPeriod.toLowerCase()}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      pushFloatingToast(
+        isFa ? `خروجی ${format.toUpperCase()} آماده دانلود شد` : `${format.toUpperCase()} report downloaded`,
+        'success'
+      );
+    } catch {
+      pushFloatingToast(isFa ? 'خطا در دانلود گزارش' : 'Failed to export report', 'error');
+    }
+  };
+
   useEffect(() => {
     if (ledgerTab === 'logs') {
       void apiFetch<{ logs: AuditLog[] }>('/api/trading/logs')
@@ -123,12 +252,108 @@ export function PortfolioPage({
       void apiFetch<{ ledger: WalletLedgerEntry[] }>('/api/trading/wallet/ledger')
         .then((r) => setWalletLedger(r.ledger || []))
         .catch(() => {});
+    } else if (ledgerTab === 'reports') {
+      void loadReport();
     }
-  }, [ledgerTab]);
+  }, [ledgerTab, reportPeriod, reportEngine, reportStatus, data.config.trading_mode]);
+
+  const unifiedClosedHistory = useMemo(() => {
+    type UnifiedClosedRow = {
+      id: string;
+      symbol: string;
+      coinSymbol: string;
+      engineLabelFa: string;
+      engineLabelEn: string;
+      direction: string;
+      leverage: number;
+      entryPrice: number;
+      exitPrice: number;
+      realizedPnl: number;
+      reason: string;
+      closedAt: string;
+      chainId?: string;
+    };
+    const items: UnifiedClosedRow[] = [];
+    for (const c of data.closedTrades || []) {
+      items.push({
+        id: `cex_${c.id}`,
+        symbol: c.symbol,
+        coinSymbol: c.symbol,
+        engineLabelFa: c.market_type === 'SPOT' ? 'اسپات' : 'فیوچرز',
+        engineLabelEn: c.market_type === 'SPOT' ? 'Spot' : 'Futures',
+        direction: c.direction,
+        leverage: Number(c.leverage || 1),
+        entryPrice: Number(c.entry_price || 0),
+        exitPrice: Number(c.exit_price || c.entry_price || 0),
+        realizedPnl: Number(c.realized_pnl || 0),
+        reason: c.exit_reason ?? c.close_reason ?? 'SETTLED',
+        closedAt: c.closed_at || '',
+      });
+    }
+    for (const d of data.dexTrades || []) {
+      if (d.status !== 'CLOSED') continue;
+      items.push({
+        id: `dex_${d.id}`,
+        symbol: `${d.token_symbol}/${d.chain_id.toUpperCase()}`,
+        coinSymbol: `${d.token_symbol}USDT`,
+        engineLabelFa: d.source_label_fa || 'DEX',
+        engineLabelEn: d.source_label_en || 'DEX',
+        direction: (d.direction || 'BUY').toUpperCase(),
+        leverage: 1,
+        entryPrice: Number(d.entry_price_usd || 0),
+        exitPrice: Number(d.exit_price_usd || d.entry_price_usd || 0),
+        realizedPnl: Number(d.realized_pnl_usd || 0),
+        reason: 'DEX_SETTLED',
+        closedAt: d.closed_at || d.opened_at || '',
+        chainId: d.chain_id,
+      });
+    }
+    for (const cp of data.smartCopyPositions || []) {
+      if (cp.status !== 'CLOSED') continue;
+      items.push({
+        id: `copy_${cp.id}`,
+        symbol: `${cp.token_symbol}/${cp.chain_id.toUpperCase()}`,
+        coinSymbol: `${cp.token_symbol}USDT`,
+        engineLabelFa: cp.source_label_fa || `کپی‌ترید (${cp.trader_label})`,
+        engineLabelEn: cp.source_label_en || `Copy (${cp.trader_label})`,
+        direction: (cp.direction || 'BUY').toUpperCase(),
+        leverage: 1,
+        entryPrice: Number(cp.entry_price_usd || 0),
+        exitPrice: Number(cp.current_price_usd || cp.entry_price_usd || 0),
+        realizedPnl: Number(cp.pnl_usd || 0),
+        reason: 'COPY_SETTLED',
+        closedAt: cp.closed_at || cp.opened_at || '',
+        chainId: cp.chain_id,
+      });
+    }
+    for (const po of data.perpOrders || []) {
+      if (po.status !== 'CLOSED') continue;
+      items.push({
+        id: `perp_${po.id}`,
+        symbol: po.symbol,
+        coinSymbol: po.symbol.replace(/-PERP$/i, '') + 'USDT',
+        engineLabelFa: po.source_label_fa || `Perp (${po.venue})`,
+        engineLabelEn: po.source_label_en || `Perp (${po.venue})`,
+        direction: (po.side || 'LONG').toUpperCase(),
+        leverage: Number(po.leverage || 1),
+        entryPrice: Number(po.entry_price || 0),
+        exitPrice: Number(po.exit_price || po.entry_price || 0),
+        realizedPnl: Number(po.pnl_usd || 0),
+        reason: 'PERP_SETTLED',
+        closedAt: po.closed_at || po.created_at || '',
+      });
+    }
+    items.sort((a, b) => (b.closedAt || '').localeCompare(a.closedAt || ''));
+    return items;
+  }, [data.closedTrades, data.dexTrades, data.smartCopyPositions, data.perpOrders]);
 
   const coachStats = useMemo(() => {
-    const trades = data.closedTrades || [];
-    const openCount = (data.openTrades || []).length;
+    const trades = unifiedClosedHistory;
+    const openCount =
+      (data.openTrades || []).length +
+      (data.dexTrades || []).filter((d) => d.status === 'OPEN').length +
+      (data.smartCopyPositions || []).filter((p) => p.status === 'OPEN').length +
+      (data.perpOrders || []).filter((o) => o.status !== 'CLOSED' && o.status !== 'CANCELLED').length;
     const total = trades.length;
     if (total === 0) {
       return {
@@ -172,7 +397,7 @@ export function PortfolioPage({
     const bySym = new Map<string, number>();
 
     for (const t of trades) {
-      const pnl = Number(t.realized_pnl || 0);
+      const pnl = Number(t.realizedPnl || 0);
       if (pnl > 0) {
         wins += 1;
         winSum += pnl;
@@ -180,7 +405,7 @@ export function PortfolioPage({
         lossCount += 1;
         lossSum += Math.abs(pnl);
       }
-      if (t.direction === 'LONG') {
+      if (t.direction === 'LONG' || t.direction === 'BUY') {
         longCount += 1;
         longPnl += pnl;
         if (pnl > 0) longWins += 1;
@@ -195,7 +420,8 @@ export function PortfolioPage({
     const avgWin = wins > 0 ? winSum / wins : 0;
     const avgLoss = lossCount > 0 ? lossSum / lossCount : 0;
     const rrRatio = avgLoss > 0 ? avgWin / avgLoss : avgWin > 0 ? 2 : 0;
-    const winRate = (wins / total) * 100;
+    const decided = wins + lossCount;
+    const winRate = decided > 0 ? (wins / decided) * 100 : 0;
     const longWinRate = longCount > 0 ? (longWins / longCount) * 100 : 0;
     const shortWinRate = shortCount > 0 ? (shortWins / shortCount) * 100 : 0;
 
@@ -244,7 +470,7 @@ export function PortfolioPage({
       insightFa,
       insightEn,
     };
-  }, [data.closedTrades, data.openTrades]);
+  }, [unifiedClosedHistory, data.openTrades, data.dexTrades, data.smartCopyPositions, data.perpOrders]);
 
   // Actionable setting proposals generated directly from account state & AI performance
   const settingProposals = useMemo<AiSettingProposal[]>(() => {
@@ -677,7 +903,7 @@ export function PortfolioPage({
             </span>
 
             {/* Real / Demo Mode Switcher matching OverviewPage */}
-            <div className="inline-flex items-center rounded-full bg-black/35 p-0.5 border border-white/20 text-[11px] font-black">
+            <div className="inline-flex flex-wrap max-w-full items-center rounded-full bg-black/35 p-0.5 border border-white/20 text-[11px] font-black">
               <button
                 type="button"
                 disabled={busy}
@@ -1086,7 +1312,8 @@ export function PortfolioPage({
           <div className="tab-bar w-full overflow-x-auto">
             {[
               { id: 'open' as const, l: isFa ? `معاملات باز (${totalOpenCount})` : `Open (${totalOpenCount})` },
-              { id: 'closed' as const, l: isFa ? `تاریخچه (${data.closedTrades.length})` : `History (${data.closedTrades.length})` },
+              { id: 'closed' as const, l: isFa ? `تاریخچه (${unifiedClosedHistory.length})` : `History (${unifiedClosedHistory.length})` },
+              { id: 'reports' as const, l: isFa ? 'گزارش مالی & CSV' : 'Reports & CSV' },
               { id: 'wallet' as const, l: isFa ? `کیف‌پول و تراکنش‌ها (${dexTradesAll.length})` : `Wallet & DEX (${dexTradesAll.length})` },
               { id: 'logs' as const, l: isFa ? 'گزارش کار ربات' : 'Work Reports' },
             ].map((t) => (
@@ -1186,7 +1413,7 @@ export function PortfolioPage({
                         </span>
                       </div>
                       <p dir="ltr" className="text-[11px] text-dim tabular mt-0.5">
-                        Size ${Number(d.amount_usd).toFixed(2)} · Entry ${Number(d.entry_price_usd).toPrecision(4)} → Live ${Number(d.live_price_usd).toPrecision(4)}
+                        Size ${Number(d.amount_usd).toFixed(2)} · Entry ${fmtAssetPx(d.entry_price_usd)} → Live ${fmtAssetPx(d.live_price_usd)}
                       </p>
                     </div>
                     <span dir="ltr" className={`ms-auto font-display font-bold text-base tabular ${u >= 0 ? 'text-jade' : 'text-loss'}`}>
@@ -1218,7 +1445,7 @@ export function PortfolioPage({
                         </span>
                       </div>
                       <p dir="ltr" className="text-[11px] text-dim tabular mt-0.5">
-                        Size ${Number(cp.margin_usd).toFixed(2)} · Entry ${Number(cp.entry_price_usd).toPrecision(4)} → Live ${Number(cp.live_price_usd ?? cp.current_price_usd).toPrecision(4)}
+                        Size ${Number(cp.margin_usd).toFixed(2)} · Entry ${fmtAssetPx(cp.entry_price_usd)} → Live ${fmtAssetPx(cp.live_price_usd ?? cp.current_price_usd)}
                       </p>
                     </div>
                     <span dir="ltr" className={`ms-auto font-display font-bold text-base tabular ${u >= 0 ? 'text-jade' : 'text-loss'}`}>
@@ -1273,21 +1500,26 @@ export function PortfolioPage({
         )}
 
         {ledgerTab === 'closed' && (
-          data.closedTrades.length === 0 ? (
+          unifiedClosedHistory.length === 0 ? (
             <div className="py-10 text-center text-xs text-dim">{isFa ? 'هنوز معامله بسته‌شده‌ای ثبت نشده است.' : 'No closed trades yet.'}</div>
           ) : (
             <div className="space-y-2 max-h-[420px] overflow-y-auto">
-              {data.closedTrades.map((c) => {
-                const pnl = Number(c.realized_pnl || 0);
+              {unifiedClosedHistory.map((c) => {
+                const pnl = Number(c.realizedPnl || 0);
                 return (
                   <div key={c.id} className="rounded-2xl bg-[var(--soft)] border hairline px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2.5">
-                      <CoinIcon symbol={c.symbol} size={26} />
+                      {c.chainId ? <ChainLogo chain={c.chainId} size={26} /> : <CoinIcon symbol={c.coinSymbol} size={26} />}
                       <div>
-                        <span className="font-bold text-main">{c.symbol}</span>
-                        <span className="text-dim ms-2">{c.direction} {c.leverage}×</span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-bold text-main">{c.symbol}</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/12 text-brand font-bold">
+                            {isFa ? c.engineLabelFa : c.engineLabelEn}
+                          </span>
+                          <span className="text-dim">{c.direction} {c.leverage > 1 ? `${c.leverage}×` : ''}</span>
+                        </div>
                         <p dir="ltr" className="text-[10px] text-dim tabular">
-                          {c.entry_price} → {c.exit_price} · {c.close_reason ?? 'SETTLED'}
+                          ${fmtAssetPx(c.entryPrice)} → ${fmtAssetPx(c.exitPrice)} · {c.reason}
                         </p>
                       </div>
                     </div>
@@ -1299,6 +1531,194 @@ export function PortfolioPage({
               })}
             </div>
           )
+        )}
+
+        {ledgerTab === 'reports' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['24H', '7D', '30D', '90D', 'ALL'] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setReportPeriod(p)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${reportPeriod === p ? 'btn-gold' : 'surface-soft text-dim'}`}
+                  >
+                    {p}
+                  </button>
+                ))}
+                <select
+                  value={reportEngine}
+                  onChange={(e) => setReportEngine(e.target.value as typeof reportEngine)}
+                  className="field py-1 px-2.5 text-[11px] w-auto"
+                >
+                  <option value="ALL">{isFa ? 'همه موتورها' : 'All Engines'}</option>
+                  <option value="futures">{isFa ? 'فیوچرز / Perp' : 'Futures / Perp'}</option>
+                  <option value="spot">{isFa ? 'اسپات' : 'Spot'}</option>
+                  <option value="dex">{isFa ? 'سوآپ DEX' : 'DEX Swap'}</option>
+                  <option value="sniper">{isFa ? 'اسنایپر' : 'Sniper'}</option>
+                  <option value="copy">{isFa ? 'کپی‌ترید' : 'Copy Trade'}</option>
+                </select>
+                <select
+                  value={reportStatus}
+                  onChange={(e) => setReportStatus(e.target.value as typeof reportStatus)}
+                  className="field py-1 px-2.5 text-[11px] w-auto"
+                >
+                  <option value="ALL">{isFa ? 'همه وضعیت‌ها' : 'All Statuses'}</option>
+                  <option value="CLOSED">{isFa ? 'بسته‌شده' : 'Closed Only'}</option>
+                  <option value="OPEN">{isFa ? 'باز' : 'Open Only'}</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadReport()}
+                  disabled={reportBusy}
+                  className="btn-ghost px-3 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reportBusy ? 'animate-spin' : ''}`} />
+                  <span>{isFa ? 'بروزرسانی' : 'Refresh'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadReportExport('csv')}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500 text-jade hover:text-white border border-emerald-500/30 text-[11px] font-black inline-flex items-center gap-1.5 transition"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>{isFa ? 'خروجی Excel / CSV' : 'Export CSV'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadReportExport('json')}
+                  className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500 text-brand hover:text-white border border-sky-500/30 text-[11px] font-black inline-flex items-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>JSON</span>
+                </button>
+              </div>
+            </div>
+
+            {reportData ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                  <div className="surface-soft rounded-2xl p-3 border hairline">
+                    <p className="text-[10px] text-dim">{isFa ? 'سود/زیان خالص' : 'Net Realized PnL'}</p>
+                    <p dir="ltr" className={`font-num font-black text-base mt-1 ${reportData.summary.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
+                      {reportData.summary.netPnlUsd >= 0 ? '+' : '-'}${Math.abs(reportData.summary.netPnlUsd).toFixed(2)}
+                    </p>
+                    <p className="text-[10px] text-dim mt-0.5">
+                      {isFa ? `کارمزدکل: $${reportData.summary.totalFeesUsd.toFixed(2)}` : `Fees: $${reportData.summary.totalFeesUsd.toFixed(2)}`}
+                    </p>
+                  </div>
+                  <div className="surface-soft rounded-2xl p-3 border hairline">
+                    <p className="text-[10px] text-dim">{isFa ? 'نرخ برد / معاملات' : 'Win Rate / Closed'}</p>
+                    <p dir="ltr" className="font-num font-black text-base text-main mt-1">
+                      {reportData.summary.winRatePct.toFixed(1)}% · {reportData.summary.totalClosedTrades}
+                    </p>
+                    <p dir="ltr" className="text-[10px] text-dim mt-0.5">
+                      W {reportData.summary.wins} / L {reportData.summary.losses}
+                    </p>
+                  </div>
+                  <div className="surface-soft rounded-2xl p-3 border hairline">
+                    <p className="text-[10px] text-dim">{isFa ? 'پرافیت فکتور / شارپ' : 'Profit Factor / Sharpe'}</p>
+                    <p dir="ltr" className="font-num font-black text-base text-main mt-1">
+                      {reportData.summary.profitFactor.toFixed(2)} · {reportData.summary.sharpeEstimate.toFixed(2)}
+                    </p>
+                    <p dir="ltr" className="text-[10px] text-dim mt-0.5">
+                      MaxDD ${reportData.summary.maxDrawdownUsd.toFixed(2)} ({reportData.summary.maxDrawdownPct.toFixed(1)}%)
+                    </p>
+                  </div>
+                  <div className="surface-soft rounded-2xl p-3 border hairline">
+                    <p className="text-[10px] text-dim">{isFa ? 'حجم کل / سهم ۳٪ سرور' : 'Volume / 3% Fee'}</p>
+                    <p dir="ltr" className="font-num font-black text-base text-main mt-1">
+                      ${reportData.summary.totalVolumeUsd.toFixed(0)}
+                    </p>
+                    <p dir="ltr" className="text-[10px] text-amber-400 mt-0.5">
+                      3% Fee: ${reportData.summary.serverFeeAccruedOrPaidUsd.toFixed(2)}
+                    </p>
+                  </div>
+                </div>
+
+                {data.serverFeeSummary && (
+                  <div className="rounded-2xl bg-[var(--soft)] border hairline px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-dim">
+                      {isPaper
+                        ? isFa
+                          ? 'حالت دمو: کارمزد ۳٪ سرور اعمال نمی‌شود ($0).'
+                          : 'Paper mode: 3% profit-share fee is disabled ($0).'
+                        : data.serverFeeSummary.feeExempt
+                          ? isFa
+                            ? 'حساب معاف از کارمزد ۳٪ سرور.'
+                            : 'Account exempt from 3% server profit-share fee.'
+                          : isFa
+                            ? `کارمزد ۳٪ فقط از سود خالص واقعی (پس از ${data.serverFeeSummary.freeTradesLimit ?? 3} معامله سودده رایگان — باقیمانده: ${data.serverFeeSummary.freeTradesRemaining ?? 0})`
+                            : `3% fee applies to LIVE net profits only (${data.serverFeeSummary.freeTradesRemaining ?? 0}/${data.serverFeeSummary.freeTradesLimit ?? 3} free wins left)`}
+                    </span>
+                    <span dir="ltr" className="font-num font-bold text-main">
+                      Due ${(data.serverFeeSummary.enforcement?.totalDueUsd ?? data.serverFeeSummary.accruedFeeUsd ?? 0).toFixed(2)} · Credit ${(data.serverFeeSummary.enforcement?.prepaidCreditUsd ?? 0).toFixed(2)}
+                    </span>
+                  </div>
+                )}
+
+                {reportData.byEngine.length > 0 && (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                    {reportData.byEngine.map((eng) => (
+                      <div key={eng.engine} className="rounded-2xl bg-[var(--soft)] border hairline p-3 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-black text-[11px] text-main">{isFa ? eng.labelFa : eng.labelEn}</span>
+                          <BarChart3 className="w-3.5 h-3.5 text-dim" />
+                        </div>
+                        <p dir="ltr" className={`font-num font-bold text-sm ${eng.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
+                          {eng.netPnlUsd >= 0 ? '+' : '-'}${Math.abs(eng.netPnlUsd).toFixed(2)}
+                        </p>
+                        <p dir="ltr" className="text-[10px] text-dim">
+                          {eng.trades} closed · {eng.openCount} open · WR {eng.winRatePct.toFixed(0)}%
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="space-y-2 max-h-[380px] overflow-y-auto">
+                  {reportData.trades.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-dim">
+                      {isFa ? 'معامله‌ای در این فیلتر یافت نشد.' : 'No trades match the selected filters.'}
+                    </div>
+                  ) : (
+                    reportData.trades.map((tr) => (
+                      <div key={`${tr.engine}_${tr.id}`} className="rounded-2xl bg-[var(--soft)] border hairline px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2.5">
+                          <CoinIcon symbol={tr.symbol} size={24} />
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-bold text-main">{tr.symbol}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-brand font-bold">
+                                {isFa ? tr.engineLabelFa : tr.engineLabelEn}
+                              </span>
+                              <span className="text-[10px] text-dim">{tr.direction} {tr.leverage}× · {tr.status}</span>
+                            </div>
+                            <p dir="ltr" className="text-[10px] text-dim tabular">
+                              ${fmtAssetPx(tr.entryPrice)} {tr.exitPrice ? `→ $${fmtAssetPx(tr.exitPrice)}` : ''} · Fee ${tr.feesUsd.toFixed(2)} · {tr.exitReason ?? tr.openedAt.slice(0, 16)}
+                            </p>
+                          </div>
+                        </div>
+                        <div dir="ltr" className="text-end font-num">
+                          <span className={`font-bold ${tr.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
+                            {tr.netPnlUsd >= 0 ? '+' : '-'}${Math.abs(tr.netPnlUsd).toFixed(2)}
+                          </span>
+                          <p className="text-[10px] text-dim">ROE {tr.roePct >= 0 ? '+' : ''}{tr.roePct.toFixed(1)}%</p>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="py-8 text-center text-xs text-dim">
+                {reportBusy ? (isFa ? 'در حال بارگذاری گزارش جامع...' : 'Loading unified report...') : isFa ? 'داده‌ای یافت نشد.' : 'No report data.'}
+              </div>
+            )}
+          </div>
         )}
 
         {ledgerTab === 'wallet' && (

@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import { cors } from 'hono/cors';
 import { authRoutes, requireAuth, type AppVariables } from './auth.js';
-import { hmacSha256Hex, verifyJwt } from './crypto.js';
+import { hmacSha256Hex, resolveCardHmacSecret, verifyJwt } from './crypto.js';
 import { TradingBotCoordinator } from './engine/bot-do.js';
 import { runAlwaysOnAiIntel, runAlwaysOnSignalRadar } from './engine/market-intel.js';
 import { pollWatchedWalletsForNewTrades, reconcileCopyPositionsV2 } from './dex/smart-copy.js';
@@ -61,11 +61,35 @@ app.use('*', cors({
   credentials: true,
 }));
 
+const PRIVATE_NO_STORE_PREFIXES = [
+  '/api/auth/',
+  '/api/admin/',
+  '/api/connections/',
+  '/api/subscriptions/',
+  '/api/mobile/',
+  '/api/trading/',
+  '/api/copy-trade/',
+  '/api/dex/',
+  '/api/trustwallet/',
+  '/api/my-ai/',
+  '/api/ai-assistant/',
+  '/api/chart-ai/',
+  '/api/support/',
+];
+
 app.use('/api/*', async (c, next) => {
   await next();
   c.res.headers.set('X-Content-Type-Options', 'nosniff');
   c.res.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   c.res.headers.set('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  const reqPath = c.req.path;
+  if (
+    !c.res.headers.has('Cache-Control') &&
+    (PRIVATE_NO_STORE_PREFIXES.some((p) => reqPath.startsWith(p)) ||
+      Boolean(c.req.header('Authorization') || c.req.header('X-Dollarino-Token') || c.req.header('X-Dollarino-Extension-Key')))
+  ) {
+    c.res.headers.set('Cache-Control', 'no-store');
+  }
 });
 
 const MAINTENANCE_OPEN_PREFIXES = [
@@ -153,7 +177,7 @@ app.get('/api/public/site-status', async (c) => {
 
 app.onError((err, c) => {
   const msg = err instanceof Error ? err.message : String(err);
-  if (/D1_ERROR|daily row read limit|quota|exceeded/i.test(msg)) {
+  if (/daily row read limit|quota.*exceeded|exceeded.*(?:read|limit)|too many requests/i.test(msg)) {
     return c.json(
       {
         error:
@@ -421,7 +445,7 @@ app.get('/api/public/verify-card/:cardId', async (c) => {
     parsedPayload = {};
   }
 
-  const cardSecret = c.env.SESSION_JWT_SECRET || c.env.MASTER_ENCRYPTION_KEY || 'dollarino-card-hmac-secret';
+  const cardSecret = resolveCardHmacSecret(c.env);
   const expectedCanonical = buildVerifiedCardCanonicalPayload({
     id: row.id,
     userId: row.user_id,

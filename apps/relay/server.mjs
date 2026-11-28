@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { forwardToobitRequest } from './lib/forward.mjs';
+import { forwardToobitRequest, verifyRelaySecret } from './lib/forward.mjs';
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -14,7 +14,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (SECRET && req.headers['x-relay-secret'] !== SECRET) {
+  if (!verifyRelaySecret(SECRET, req.headers['x-relay-secret'])) {
     res.writeHead(401, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Unauthorized relay request' }));
     return;

@@ -1,4 +1,6 @@
 import { randomId } from '../crypto.js';
+import { hasIdentityUsedFreeLiveTrades } from './account-verification.js';
+import { getBatchSystemSettings } from './settings-cache.js';
 
 export const SERVER_PROFIT_FEE_PCT = 3.0;
 export const FREE_PROFITABLE_LIVE_TRADES = 3;
@@ -48,16 +50,15 @@ async function isUserFeeExempt(db: D1Database, userId: string): Promise<boolean>
 const LIVE_TRADE_SOURCES = `'PERP_LIVE', 'COPY_V2_LIVE', 'DEX_LIVE', 'SNIPER_LIVE'`;
 
 export async function getFeePolicyConfig(db: D1Database): Promise<FeePolicyConfig> {
-  const rows = await db
-    .prepare(
-      `SELECT key, value FROM system_settings
-       WHERE key IN ('profit_share_pct', 'free_profitable_live_trades', 'fee_grace_limit_usd', 'fee_grace_hours', 'fee_late_penalty_pct', 'fee_auto_lock_enabled')`
-    )
-    .all<{ key: string; value: string }>()
-    .catch(() => ({ results: [] }));
-
-  const map: Record<string, string> = {};
-  for (const r of rows.results) map[r.key] = r.value;
+  const cachedMap = await getBatchSystemSettings(db, [
+    'profit_share_pct',
+    'free_profitable_live_trades',
+    'fee_grace_limit_usd',
+    'fee_grace_hours',
+    'fee_late_penalty_pct',
+    'fee_auto_lock_enabled',
+  ]);
+  const map: Record<string, string> = Object.fromEntries(cachedMap.entries());
 
   return {
     feePct: Math.max(0, Math.min(20, Number(map.profit_share_pct ?? SERVER_PROFIT_FEE_PCT) || SERVER_PROFIT_FEE_PCT)),
@@ -259,7 +260,7 @@ export async function evaluateUserFeeStanding(db: D1Database, userId: string): P
       feeExempt: true,
     };
   }
-  const [policy, agg, uRow] = await Promise.all([
+  const [policy, agg, uRow, identityReusedFree] = await Promise.all([
     getFeePolicyConfig(db),
     db
       .prepare(
@@ -290,13 +291,15 @@ export async function evaluateUserFeeStanding(db: D1Database, userId: string): P
         fee_grace_deadline: string | null;
       }>()
       .catch(() => null),
+    hasIdentityUsedFreeLiveTrades(db, userId),
   ]);
 
+  const effectiveFreeLimit = identityReusedFree ? 0 : policy.freeProfitableTrades;
   const accruedUsd = Number((agg?.accrued_usd || 0).toFixed(4));
   const pendingVerifyUsd = Number((agg?.pending_verify_usd || 0).toFixed(4));
   const liveProfCount = Number(agg?.live_prof_count || 0);
-  const freeTradesUsed = Math.min(policy.freeProfitableTrades, liveProfCount);
-  const freeTradesRemaining = Math.max(0, policy.freeProfitableTrades - liveProfCount);
+  const freeTradesUsed = Math.min(effectiveFreeLimit, liveProfCount);
+  const freeTradesRemaining = Math.max(0, effectiveFreeLimit - liveProfCount);
 
   let penaltyUsd = Number((uRow?.penalty_usd || 0).toFixed(4));
   const prepaidCreditUsd = Number((uRow?.prepaid_credit || 0).toFixed(4));
@@ -328,7 +331,7 @@ export async function evaluateUserFeeStanding(db: D1Database, userId: string): P
       latePenaltyPct: policy.latePenaltyPct,
       autoLockEnabled: policy.autoLockEnabled,
       freeTradesUsed,
-      freeTradesLimit: policy.freeProfitableTrades,
+      freeTradesLimit: effectiveFreeLimit,
       freeTradesRemaining,
     };
   }
@@ -401,7 +404,7 @@ export async function evaluateUserFeeStanding(db: D1Database, userId: string): P
     latePenaltyPct: policy.latePenaltyPct,
     autoLockEnabled: policy.autoLockEnabled,
     freeTradesUsed,
-    freeTradesLimit: policy.freeProfitableTrades,
+    freeTradesLimit: effectiveFreeLimit,
     freeTradesRemaining,
   };
 }
@@ -468,7 +471,7 @@ export async function unlockTradingReferralFeeCredit(
     db
       .prepare(
         `SELECT COALESCE(MAX(margin_usd), 0) AS perp_equity
-         FROM perp_dex_orders WHERE user_id = ? AND execution_kind != 'PAPER'`
+         FROM perp_dex_orders WHERE user_id = ? AND COALESCE(execution_kind, 'LIVE') NOT IN ('PAPER', 'PAPER_SIMULATOR')`
       )
       .bind(referredUserId)
       .first<{ perp_equity: number }>()
@@ -698,10 +701,12 @@ export async function recordProfitShareServerFee(
     return { recorded: false, feeUsd: 0, feePct: policy.feePct };
   }
 
-  const trial = await getUserFreeTrialProgress(db, params.userId, policy.freeProfitableTrades);
-  if (trial.totalProfitableLiveTrades < policy.freeProfitableTrades) {
+  const identityReusedFree = await hasIdentityUsedFreeLiveTrades(db, params.userId);
+  const effectiveFreeLimit = identityReusedFree ? 0 : policy.freeProfitableTrades;
+  const trial = await getUserFreeTrialProgress(db, params.userId, effectiveFreeLimit);
+  if (trial.totalProfitableLiveTrades < effectiveFreeLimit) {
     const tradeNumber = trial.totalProfitableLiveTrades + 1;
-    const freeRemaining = Math.max(0, policy.freeProfitableTrades - tradeNumber);
+    const freeRemaining = Math.max(0, effectiveFreeLimit - tradeNumber);
     await db
       .prepare(
         `INSERT INTO server_fee_ledger (id, user_id, trade_id, source, symbol, realized_pnl_usd, fee_pct, fee_usd, status, note)
@@ -714,7 +719,7 @@ export async function recordProfitShareServerFee(
         params.source,
         params.symbol,
         Number(positivePnl.toFixed(4)),
-        `هدیه معامله سودده رایگان (${tradeNumber} از ${policy.freeProfitableTrades}) · ۰٪ کارمزد روی ${params.symbol}`
+        `هدیه معامله سودده رایگان (${tradeNumber} از ${effectiveFreeLimit}) · ۰٪ کارمزد روی ${params.symbol}`
       )
       .run()
       .catch(() => {});

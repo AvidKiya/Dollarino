@@ -30,6 +30,7 @@ export function VerifyCardPage({ cardId, lang, onBackHome }: { cardId: string; l
           setErr(json.error || 'Card record not found');
         } else {
           setValid(Boolean(json.valid));
+          if (!json.valid && json.error) setErr(json.error);
           setCard(json.card);
         }
       })
@@ -105,60 +106,60 @@ export function VerifyCardPage({ cardId, lang, onBackHome }: { cardId: string; l
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'تریدر' : 'Trader'}</span>
-                <span className="font-black text-main text-sm">{card.displayName}</span>
+                <span dir="ltr" className="font-black text-main text-sm block truncate" title={card.displayName}>{card.displayName}</span>
               </div>
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'صرافی / شبکه و دوره' : 'Venue & Period'}</span>
-                <span className="font-black text-main text-sm">{card.exchangeProvider} · {card.period}</span>
+                <span dir="ltr" className="font-black text-main text-sm block truncate" title={`${card.exchangeProvider} · ${card.period}`}>{card.exchangeProvider} · {card.period}</span>
               </div>
               {card.symbol && (
-                <div className="surface-soft rounded-2xl p-3 col-span-2 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                <div className="surface-soft rounded-2xl p-3 col-span-2 flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
                     <CoinIcon symbol={card.baseSymbol || card.symbol} size={28} imageUrl={card.tokenImageUrl} />
-                    <div>
+                    <div className="min-w-0">
                       <span className="text-dim block">{isFa ? 'جفت‌ارز / توکن معامله' : 'Traded Pair'}</span>
-                      <span dir="ltr" className="font-black text-main text-sm">
+                      <span dir="ltr" className="font-black text-main text-sm block truncate">
                         {card.symbol} ({card.direction || 'LONG'}{card.leverage && card.leverage > 1 ? ` ${card.leverage}x` : ''})
                       </span>
                     </div>
                   </div>
-                  <div className="text-end font-mono-num" dir="ltr">
+                  <div className="text-end font-mono-num shrink-0" dir="ltr">
                     <span className="text-dim block">Entry → Exit</span>
                     <span className="font-black text-main">{fmtVerifyPrice(card.entryPrice)} → {fmtVerifyPrice(card.exitPrice)}</span>
                   </div>
                 </div>
               )}
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'موتور فعال' : 'Engine'}</span>
-                <span className="font-black text-main text-xs">{card.strategyName}</span>
+                <span className="font-black text-main text-xs block truncate">{card.strategyName}</span>
               </div>
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'منبع سیگنال' : 'Signal Origin'}</span>
-                <span className="font-black text-main text-xs">{card.signalName || card.strategyName}</span>
+                <span className="font-black text-main text-xs block truncate">{card.signalName || card.strategyName}</span>
               </div>
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'بازده واقعی' : 'Verified ROI'}</span>
-                <span dir="ltr" className={`font-display font-bold text-lg ${card.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
+                <span dir="ltr" className={`font-display font-bold text-lg block truncate ${card.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
                   {card.roiPct >= 0 ? '+' : ''}{card.roiPct.toFixed(2)}%
                 </span>
               </div>
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'سود/زیان خالص' : 'Net PnL'}</span>
-                <span dir="ltr" className={`font-display font-bold text-lg ${card.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
+                <span dir="ltr" className={`font-display font-bold text-lg block truncate ${card.netPnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
                   {card.netPnlUsd >= 0 ? '+' : '-'}${Math.abs(card.netPnlUsd).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">{isFa ? 'تعداد معاملات / وین‌ریت' : 'Trades / Win Rate'}</span>
-                <span dir="ltr" className="font-mono-num font-bold text-main">
+                <span dir="ltr" className="font-mono-num font-bold text-main block truncate">
                   {card.tradesCount} · {card.winRate.toFixed(1)}%
                 </span>
               </div>
-              <div className="surface-soft rounded-2xl p-3">
+              <div className="surface-soft rounded-2xl p-3 min-w-0">
                 <span className="text-dim block">Profit Factor</span>
-                <span dir="ltr" className="font-mono-num font-bold text-main">{card.profitFactor.toFixed(2)}</span>
+                <span dir="ltr" className="font-mono-num font-bold text-main block truncate">{card.profitFactor.toFixed(2)}</span>
               </div>
             </div>
 

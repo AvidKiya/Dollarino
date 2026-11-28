@@ -3,9 +3,9 @@ import {
   Activity,
   Bot,
   Brain,
-  CheckCircle2,
   Cpu,
   ImagePlus,
+  PauseCircle,
   Play,
   RotateCcw,
   Send,
@@ -14,7 +14,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import { pushFloatingToast } from '../lib/toast';
 import type { NavTab } from '../lib/types';
@@ -45,12 +45,12 @@ interface MyAiMessage {
 
 export function MyAiPage({
   lang,
-  hasPaidPlan,
+  hasPaidPlan: _hasPaidPlan,
   onNavigate,
   onRefresh,
 }: {
   lang: Lang;
-  hasPaidPlan: boolean;
+  hasPaidPlan?: boolean;
   onNavigate: (tab: NavTab) => void;
   onRefresh: () => Promise<void>;
 }) {
@@ -58,6 +58,8 @@ export function MyAiPage({
   const [agentName, setAgentName] = useState('هوش مصنوعی شخصی من');
   const [rules, setRules] = useState<TrainedAIRules | null>(null);
   const [isActive, setIsActive] = useState(false);
+  const [isTrained, setIsTrained] = useState(false);
+  const [testSymbol, setTestSymbol] = useState('BTCUSDT');
   const [messages, setMessages] = useState<MyAiMessage[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -66,17 +68,7 @@ export function MyAiPage({
 
   useEffect(() => {
     if (!notice) return;
-    pushFloatingToast(
-      notice.text,
-      notice.ok ? 'success' : 'warn',
-      undefined,
-      !notice.ok
-        ? {
-            label: isFa ? 'مشاهده پلن‌ها' : 'View Plans',
-            onClick: () => onNavigate('dex'),
-          }
-        : undefined
-    );
+    pushFloatingToast(notice.text, notice.ok ? 'success' : 'warn');
     setNotice(null);
   }, [notice, isFa, onNavigate]);
   const [testResult, setTestResult] = useState<{
@@ -97,12 +89,27 @@ export function MyAiPage({
   const load = async () => {
     try {
       const res = await apiFetch<{
-        agent: { name: string; is_active_for_trading: number; rules: TrainedAIRules };
+        agent: {
+          name: string;
+          is_active_for_trading: number;
+          isTrained?: boolean;
+          last_trained_at?: string | null;
+          training_notes?: string;
+          rules: TrainedAIRules;
+        };
         messages: MyAiMessage[];
       }>('/api/my-ai');
       setAgentName(res.agent.name);
       setRules(res.agent.rules);
       setIsActive(Boolean(res.agent.is_active_for_trading));
+      setIsTrained(
+        typeof res.agent.isTrained === 'boolean'
+          ? res.agent.isTrained
+          : Boolean(res.agent.last_trained_at || String(res.agent.training_notes || '').trim().length > 0)
+      );
+      if (res.agent.rules?.symbols?.length) {
+        setTestSymbol((prev) => (res.agent.rules.symbols.includes(prev) ? prev : res.agent.rules.symbols[0]!));
+      }
       setMessages(res.messages);
     } catch (e) {
       setNotice({ ok: false, text: e instanceof Error ? e.message : 'Failed to load My AI' });
@@ -130,6 +137,7 @@ export function MyAiPage({
     try {
       const res = await apiFetch<{
         ok: boolean;
+        isTrained?: boolean;
         reply: string;
         rules: TrainedAIRules;
       }>('/api/my-ai/chat', {
@@ -141,6 +149,7 @@ export function MyAiPage({
         }),
       });
       setRules(res.rules);
+      setIsTrained(res.isTrained ?? true);
       await load();
     } catch (e) {
       setNotice({ ok: false, text: e instanceof Error ? e.message : 'Error teaching AI' });
@@ -165,7 +174,7 @@ export function MyAiPage({
         } | null;
       }>('/api/my-ai/test', {
         method: 'POST',
-        body: JSON.stringify({ symbol: rules?.symbols[0] || 'BTCUSDT' }),
+        body: JSON.stringify({ symbol: testSymbol || rules?.symbols[0] || 'BTCUSDT' }),
       });
       setTestResult(res);
     } catch (e) {
@@ -175,23 +184,31 @@ export function MyAiPage({
     }
   };
 
-  const toggleActivate = async (startBot: boolean) => {
+  const toggleActivate = async (targetActive: boolean) => {
+    if (targetActive && !isTrained) {
+      setNotice({
+        ok: false,
+        text: isFa
+          ? 'ابتدا حداقل یک دستورالعمل یا استراتژی در چت به هوش مصنوعی خود آموزش دهید، سپس فعال‌سازی کنید.'
+          : 'Please teach at least one strategy rule in chat before activating My AI.',
+      });
+      return;
+    }
     setBusy(true);
     setNotice(null);
     try {
-      const nextActive = startBot ? true : !isActive;
       await apiFetch('/api/my-ai/activate', {
         method: 'POST',
-        body: JSON.stringify({ active: nextActive, startBot }),
+        body: JSON.stringify({ active: targetActive, startBot: targetActive }),
       });
-      setIsActive(nextActive);
+      setIsActive(targetActive);
       await onRefresh();
       setNotice({
         ok: true,
-        text: nextActive
+        text: targetActive
           ? isFa
-            ? 'هوش مصنوعی شخصی شما فعال شد! (سایر موتورهای ترید و کپی‌ترید برای جلوگیری از تداخل متوقف شدند)'
-            : 'Your personal AI is active (other trading engines/copy-trade paused)!'
+            ? 'هوش مصنوعی شخصی شما فعال شد و همزمان با قوانین مدیریت ریسک شما آماده ترید است!'
+            : 'Your personal AI is active and synced with your multi-engine bot!'
           : isFa
             ? 'هوش مصنوعی شخصی متوقف شد.'
             : 'Personal AI paused.',
@@ -210,12 +227,15 @@ export function MyAiPage({
     setBusy(true);
     setNotice(null);
     try {
-      const res = await apiFetch<{ ok: boolean; rules: TrainedAIRules }>('/api/my-ai/reset', { method: 'POST' });
+      const res = await apiFetch<{ ok: boolean; isTrained?: boolean; rules: TrainedAIRules }>('/api/my-ai/reset', { method: 'POST' });
       setRules(res.rules);
       setIsActive(false);
+      setIsTrained(false);
       setTestResult(null);
       await load();
       setNotice({ ok: true, text: isFa ? 'هوش مصنوعی به حالت خام اولیه برگشت.' : 'Reset to blank AI state.' });
+    } catch (e) {
+      setNotice({ ok: false, text: e instanceof Error ? e.message : 'Reset failed' });
     } finally {
       setBusy(false);
     }
@@ -269,12 +289,23 @@ export function MyAiPage({
             <RotateCcw className="w-3.5 h-3.5" />
             <span>{isFa ? 'ریست به هوش خام' : 'Reset Blank AI'}</span>
           </button>
+          {isActive && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void toggleActivate(false)}
+              className="btn-ghost px-4 py-2.5 rounded-2xl text-xs font-black text-loss border border-rose-500/30 inline-flex items-center gap-1.5"
+            >
+              <PauseCircle className="w-4 h-4" />
+              <span>{isFa ? 'توقف هوش من' : 'Pause My AI'}</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}
             onClick={() => void toggleActivate(true)}
             className={`px-5 py-2.5 rounded-2xl text-xs font-black inline-flex items-center gap-1.5 ${
-              isActive ? 'btn-emerald' : 'btn-lime'
+              isActive ? 'btn-emerald' : isTrained ? 'btn-lime' : 'btn-ghost border hairline opacity-80'
             }`}
           >
             <Zap className="w-4 h-4" />
@@ -470,15 +501,30 @@ export function MyAiPage({
               </div>
             )}
 
-            <button
-              type="button"
-              disabled={testBusy}
-              onClick={() => void runTest()}
-              className="btn-cobalt w-full py-3 rounded-2xl text-xs font-black inline-flex items-center justify-center gap-2"
-            >
-              <Play className="w-4 h-4" />
-              <span>{testBusy ? '...' : isFa ? 'تست و شبیه‌سازی روی بازار زنده' : 'Test on Live Market Candles'}</span>
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2">
+              {rules && rules.symbols.length > 0 && (
+                <select
+                  value={testSymbol}
+                  onChange={(e) => setTestSymbol(e.target.value)}
+                  aria-label={isFa ? 'نماد تست' : 'Backtest symbol'}
+                  className="field py-2.5 px-3 text-xs font-num font-bold sm:w-36"
+                  dir="ltr"
+                >
+                  {rules.symbols.map((sym) => (
+                    <option key={sym} value={sym}>{sym}</option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                disabled={testBusy}
+                onClick={() => void runTest()}
+                className="btn-cobalt flex-1 py-3 rounded-2xl text-xs font-black inline-flex items-center justify-center gap-2"
+              >
+                <Play className="w-4 h-4" />
+                <span>{testBusy ? '...' : isFa ? 'تست و شبیه‌سازی روی بازار زنده' : 'Test on Live Market Candles'}</span>
+              </button>
+            </div>
           </div>
 
           {testResult && (

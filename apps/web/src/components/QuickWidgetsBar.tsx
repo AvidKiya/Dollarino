@@ -72,7 +72,11 @@ export function QuickWidgetsBar({
   const [busy, setBusy] = useState(false);
 
   const isRunning = dashboard.config.bot_state.startsWith('RUNNING');
-  const openPnl = dashboard.openTrades.reduce((acc, t) => acc + Number(t.unrealized_pnl || 0), 0);
+  const pb = dashboard.portfolioBreakdown;
+  const liveTotalEq = pb ? pb.totalEquityUsd : Number(dashboard.balance.total || 0);
+  const openPnl = pb
+    ? pb.unrealizedPnlUsd
+    : (dashboard.stats.unrealizedPnl ?? dashboard.openTrades.reduce((acc, t) => acc + Number(t.unrealized_pnl || 0), 0));
 
   const persistWidgets = async (next: WidgetId[]) => {
     setWidgets(next);
@@ -201,7 +205,7 @@ export function QuickWidgetsBar({
                   <span className="text-[10px] text-dim">{isFa ? 'موجودی / سود باز' : 'Bal / Open PnL'}</span>
                 </div>
                 <p dir="ltr" className="text-xs font-num font-black text-main mt-1.5">
-                  ${Number(dashboard.balance.total || 0).toFixed(0)}{' '}
+                  ${liveTotalEq.toFixed(0)}{' '}
                   <span className={openPnl >= 0 ? 'text-jade' : 'text-loss'}>
                     ({openPnl >= 0 ? `+$${openPnl.toFixed(1)}` : `-$${Math.abs(openPnl).toFixed(1)}`})
                   </span>
@@ -414,7 +418,11 @@ export function QuickLauncherModal({
   if (!action || typeof document === 'undefined') return null;
   const isFa = lang === 'fa';
   const isRunning = dashboard.config.bot_state.startsWith('RUNNING');
-  const openPnl = dashboard.openTrades.reduce((a, t) => a + Number(t.unrealized_pnl || 0), 0);
+  const pb = dashboard.portfolioBreakdown;
+  const liveTotalEq = pb ? pb.totalEquityUsd : Number(dashboard.balance.total || 0);
+  const openPnl = pb
+    ? pb.unrealizedPnlUsd
+    : (dashboard.stats.unrealizedPnl ?? dashboard.openTrades.reduce((a, t) => a + Number(t.unrealized_pnl || 0), 0));
 
   return createPortal(
     <div dir={isFa ? 'rtl' : 'ltr'} className="fixed inset-0 z-[200] bg-black/70 backdrop-blur-md p-4 grid place-items-center" onClick={onClose}>
@@ -435,7 +443,7 @@ export function QuickLauncherModal({
             <strong className={isRunning ? 'text-jade' : 'text-loss'}>{isRunning ? (isFa ? 'فعال' : 'Running') : isFa ? 'متوقف' : 'Stopped'}</strong>
           </p>
           <p className="text-dim">
-            {isFa ? 'موجودی:' : 'Balance:'} <strong dir="ltr" className="text-main">${Number(dashboard.balance.total || 0).toFixed(2)}</strong> ·{' '}
+            {isFa ? 'موجودی:' : 'Balance:'} <strong dir="ltr" className="text-main">${liveTotalEq.toFixed(2)}</strong> ·{' '}
             {isFa ? 'سود باز:' : 'Open PnL:'}{' '}
             <strong dir="ltr" className={openPnl >= 0 ? 'text-jade' : 'text-loss'}>
               {openPnl >= 0 ? `+$${openPnl.toFixed(2)}` : `-$${Math.abs(openPnl).toFixed(2)}`}

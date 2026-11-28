@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { CoinIcon } from './CoinIcon';
 import { TpSlModeSwitch } from './TpSlModeSwitch';
-import { apiFetch } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import { pushFloatingToast } from '../lib/toast';
 import { calcPctFromPrice, calcPriceFromPct, calcRoePct, formatLevelPrice, type TpSlInputMode } from '../lib/tpsl';
@@ -51,6 +51,8 @@ export function PerpDexPanel({
       size_usd: number;
       leverage: number;
       entry_price?: number;
+      exit_price?: number | null;
+      pnl_usd?: number | null;
       tp_price?: number | null;
       sl_price?: number | null;
       status: string;
@@ -143,6 +145,9 @@ export function PerpDexPanel({
       if (r.dappRedirectUrl) window.open(r.dappRedirectUrl, '_blank', 'noopener,noreferrer');
       await onAfterChange?.();
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'LIVE_VERIFICATION_REQUIRED') {
+        window.dispatchEvent(new CustomEvent('dollarino:open-live-verify'));
+      }
       pushFloatingToast(e instanceof Error ? e.message : 'Order failed', 'error');
     } finally {
       setPerpBusy(false);
@@ -646,24 +651,41 @@ export function PerpDexPanel({
             <div className="panel rounded-3xl p-4 space-y-2 text-xs">
               <p className="font-black text-main">{isFa ? 'سفارش‌ها و پوزیشن‌های فیوچرز کیف‌پول' : 'Wallet Perp Orders'}</p>
               <div className="space-y-1.5 max-h-56 overflow-y-auto">
-                {perpAccount.orders.slice(0, 10).map((o) => (
-                  <div key={o.id} className="surface-soft rounded-xl px-3 py-2 flex items-center justify-between gap-2">
-                    <div>
-                      <strong>{o.symbol}</strong> · <span className={o.side === 'LONG' ? 'text-jade' : 'text-loss'}>{o.side}</span> · {o.leverage}x (${o.size_usd})
-                      <span className="block text-[10px] text-dim">{o.status}</span>
+                {perpAccount.orders.slice(0, 10).map((o) => {
+                  const pnl = Number(o.pnl_usd ?? 0);
+                  const showPnl = o.status === 'CLOSED' && o.pnl_usd !== null && o.pnl_usd !== undefined;
+                  return (
+                    <div key={o.id} className="surface-soft rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <strong>{o.symbol}</strong> · <span className={o.side === 'LONG' ? 'text-jade' : 'text-loss'}>{o.side}</span> · {o.leverage}x (${o.size_usd})
+                          {showPnl && (
+                            <span dir="ltr" className={`font-num font-black text-[10px] ${pnl >= 0 ? 'text-jade' : 'text-loss'}`}>
+                              {pnl >= 0 ? '+' : '-'}${Math.abs(pnl).toFixed(2)}
+                            </span>
+                          )}
+                        </div>
+                        <span dir="ltr" className="block text-[10px] text-dim font-num">
+                          {o.status}
+                          {o.entry_price ? ` · Entry $${Number(o.entry_price).toLocaleString('en-US', { maximumFractionDigits: 4 })}` : ''}
+                          {o.exit_price ? ` → Exit $${Number(o.exit_price).toLocaleString('en-US', { maximumFractionDigits: 4 })}` : ''}
+                          {o.tp_price ? ` · TP $${formatLevelPrice(o.tp_price)}` : ''}
+                          {o.sl_price ? ` · SL $${formatLevelPrice(o.sl_price)}` : ''}
+                        </span>
+                      </div>
+                      {o.status !== 'CLOSED' && o.status !== 'CANCELLED' && (
+                        <button
+                          type="button"
+                          disabled={perpBusy}
+                          onClick={() => void closePerpOrder(o.id)}
+                          className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-loss text-[10px] font-black hover:bg-rose-500 hover:text-white transition shrink-0"
+                        >
+                          {isFa ? 'بستن' : 'Close'}
+                        </button>
+                      )}
                     </div>
-                    {o.status !== 'CLOSED' && o.status !== 'CANCELLED' && (
-                      <button
-                        type="button"
-                        disabled={perpBusy}
-                        onClick={() => void closePerpOrder(o.id)}
-                        className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-loss text-[10px] font-black hover:bg-rose-500 hover:text-white transition"
-                      >
-                        {isFa ? 'بستن' : 'Close'}
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

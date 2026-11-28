@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { requireAuth, type AppVariables } from '../auth.js';
+import { invalidateAuthUserCache, requireAuth, type AppVariables } from '../auth.js';
+import { runWithUserExecutionLock } from '../services/paper-wallet.js';
 import { generateReferralCode, randomId } from '../crypto.js';
 import { logAudit } from '../engine/executor.js';
 import type { AuthUser, Env } from '../env.js';
@@ -20,6 +21,7 @@ import {
 } from '../services/server-fee.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import {
+  applyConfirmedTreasuryCredit,
   autoDetectUserTransferOnchain,
   buildExplorerTxUrl,
   buildInvoiceNumber,
@@ -763,12 +765,15 @@ subscriptionRoutes.post('/admin/orders/:id/review', async (c) => {
      FROM user_subscriptions us
      LEFT JOIN subscription_plans sp ON sp.code = us.plan_code
      WHERE us.id = ?`
-  ).bind(id).first<{ id: string; user_id: string; plan_code: string; amount_usd: number; duration_days: number | null }>();
+  ).bind(id).first<{ id: string; user_id: string; plan_code: string; status: string; amount_usd: number; duration_days: number | null }>();
   if (!order) return c.json({ error: 'Order not found' }, 404);
+  if (order.status !== 'PENDING_REVIEW') {
+    return c.json({ error: `Order is already ${order.status}` }, 409);
+  }
 
   if (body.decision === 'APPROVE') {
     const days = Math.max(1, order.duration_days ?? 30);
-    await c.env.DB.prepare(
+    const claim = await c.env.DB.prepare(
       `UPDATE user_subscriptions
        SET status = 'ACTIVE',
            started_at = datetime('now'),
@@ -776,8 +781,12 @@ subscriptionRoutes.post('/admin/orders/:id/review', async (c) => {
            reviewed_by = ?,
            reviewed_at = datetime('now'),
            admin_note = ?
-       WHERE id = ?`
+       WHERE id = ? AND status = 'PENDING_REVIEW'`
     ).bind(days, actor.id, body.adminNote || 'Approved', id).run();
+    if (!claim.meta?.changes || claim.meta.changes < 1) {
+      return c.json({ error: 'Order was already reviewed concurrently' }, 409);
+    }
+    invalidateAuthUserCache(c.env.DB, order.user_id);
     await rewardReferrerIfEligible(c.env, order.user_id, order.id, Number(order.amount_usd || 0)).catch(() => {});
     await logAudit(c.env.DB, order.user_id, 'SYSTEM', 'INFO', `Subscription ${order.plan_code} approved for ${days} days`);
     await publishTransactionEvent(c.env, {
@@ -790,11 +799,15 @@ subscriptionRoutes.post('/admin/orders/:id/review', async (c) => {
       details: `تایید شده توسط ${actor.username} به مدت ${days} روز`,
     }).catch(() => {});
   } else {
-    await c.env.DB.prepare(
+    const claim = await c.env.DB.prepare(
       `UPDATE user_subscriptions
        SET status = 'REJECTED', reviewed_by = ?, reviewed_at = datetime('now'), admin_note = ?
-       WHERE id = ?`
+       WHERE id = ? AND status = 'PENDING_REVIEW'`
     ).bind(actor.id, body.adminNote || 'Rejected', id).run();
+    if (!claim.meta?.changes || claim.meta.changes < 1) {
+      return c.json({ error: 'Order was already reviewed concurrently' }, 409);
+    }
+    invalidateAuthUserCache(c.env.DB, order.user_id);
     await publishTransactionEvent(c.env, {
       eventType: 'ORDER',
       status: 'REJECTED',
@@ -828,6 +841,7 @@ subscriptionRoutes.post('/admin/grant', async (c) => {
      VALUES (?, ?, ?, 'ACTIVE', 'ADMIN_GRANT', 'OWNER_DIRECT_GRANT', 0, datetime('now'), datetime('now', '+' || ? || ' days'), ?, datetime('now'), ?)`
   ).bind(id, userRow.id, planCode, days, actor.id, body.note || `Granted ${days}d by owner`).run();
 
+  invalidateAuthUserCache(c.env.DB, userRow.id);
   return c.json({ ok: true, id, userId: userRow.id, email: userRow.email, days });
 });
 
@@ -1224,8 +1238,10 @@ subscriptionRoutes.post('/redeem-gift', async (c) => {
     `SELECT * FROM gift_codes WHERE code = ? AND is_active = 1`
   ).bind(code).first<{
     code: string;
+    code_type?: string | null;
     plan_code: string;
     duration_days: number;
+    credit_usdt?: number | null;
     max_uses: number;
     uses_count: number;
     expires_at: string | null;
@@ -1250,9 +1266,43 @@ subscriptionRoutes.post('/redeem-gift', async (c) => {
     return c.json({ error: 'Gift code usage limit reached' }, 400);
   }
 
-  const subId = randomId('sub');
   const redId = randomId('red');
   await c.env.DB.prepare(`INSERT INTO gift_redemptions (id, code, user_id) VALUES (?, ?, ?)`).bind(redId, code, user.id).run();
+
+  const creditUsdt = Number(gift.credit_usdt || 0);
+  const codeType = String(gift.code_type || 'SUBSCRIPTION').toUpperCase();
+  if (codeType === 'WALLET' && creditUsdt > 0) {
+    const split = await settleDebtFirstThenCredit(c.env.DB, user.id, creditUsdt, `GIFT:${code}`, {
+      alsoCreditWalletBalance: false,
+    });
+    await c.env.DB.prepare(
+      `INSERT INTO server_fee_ledger (id, user_id, trade_id, source, symbol, realized_pnl_usd, fee_pct, fee_usd, status, note)
+       VALUES (?, ?, ?, 'GIFT_FEE_CREDIT', 'USDT', 0, 0, ?, 'SETTLED_PREPAID', ?)`
+    )
+      .bind(
+        randomId('fee_gift'),
+        user.id,
+        `gift:${code}:${user.id}`,
+        Number(split.addedCreditUsd || creditUsdt),
+        `اعتبار هدیه کارمزد ۳٪ (${code})`
+      )
+      .run()
+      .catch(() => {});
+    const enforcement = await evaluateUserFeeStanding(c.env.DB, user.id).catch(() => null);
+    await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Redeemed fee-credit gift code ${code} ($${creditUsdt.toFixed(2)})`);
+    return c.json({
+      ok: true,
+      codeType: 'WALLET',
+      creditUsd: creditUsdt,
+      settledDebtUsd: split.settledDebtUsd,
+      addedCreditUsd: split.addedCreditUsd,
+      durationDays: gift.duration_days,
+      planCode: gift.plan_code,
+      enforcement,
+    });
+  }
+
+  const subId = randomId('sub');
   await c.env.DB.prepare(
     `INSERT INTO user_subscriptions (id, user_id, plan_code, status, payment_method, payment_reference, amount_usd, started_at, expires_at, admin_note)
      VALUES (?, ?, ?, 'ACTIVE', 'ADMIN_GRANT', ?, 0, datetime('now'), datetime('now', '+' || ? || ' days'), 'Gift code redeemed')`
@@ -1260,21 +1310,30 @@ subscriptionRoutes.post('/redeem-gift', async (c) => {
 
   // Free gift codes activate subscription only; they do not unlock USD referral commissions (anti-farming)
   await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Redeemed gift code ${code} (${gift.duration_days}d)`);
-  return c.json({ ok: true, durationDays: gift.duration_days, planCode: gift.plan_code });
+  return c.json({ ok: true, codeType: 'SUBSCRIPTION', creditUsd: 0, durationDays: gift.duration_days, planCode: gift.plan_code });
 });
 
 subscriptionRoutes.post('/admin/gift-codes', async (c) => {
   if (!(await isAdmin(c))) return c.json({ error: 'Admin access required' }, 403);
   const actor = c.get('user');
-  const body = await c.req.json<{ code?: string; planCode?: string; durationDays?: number; maxUses?: number }>();
+  const body = await c.req.json<{
+    code?: string;
+    codeType?: 'SUBSCRIPTION' | 'WALLET';
+    creditUsdt?: number;
+    planCode?: string;
+    durationDays?: number;
+    maxUses?: number;
+  }>();
   const code = (body.code || `DLR${Math.random().toString(36).slice(2, 8)}`).trim().toUpperCase();
+  const codeType = body.codeType === 'WALLET' || Number(body.creditUsdt || 0) > 0 ? 'WALLET' : 'SUBSCRIPTION';
+  const creditUsdt = codeType === 'WALLET' ? Math.max(0.5, Math.min(1000, Number(body.creditUsdt ?? 5))) : 0;
   const durationDays = Math.max(1, Math.min(365, Number(body.durationDays ?? 30)));
   const maxUses = Math.max(1, Math.min(1000, Number(body.maxUses ?? 1)));
   await c.env.DB.prepare(
-    `INSERT OR REPLACE INTO gift_codes (code, plan_code, duration_days, max_uses, is_active, created_by)
-     VALUES (?, ?, ?, ?, 1, ?)`
-  ).bind(code, body.planCode || 'free_1pct_profit', durationDays, maxUses, actor.id).run();
-  return c.json({ ok: true, code, durationDays, maxUses }, 201);
+    `INSERT OR REPLACE INTO gift_codes (code, code_type, plan_code, duration_days, credit_usdt, max_uses, is_active, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
+  ).bind(code, codeType, body.planCode || 'free_1pct_profit', durationDays, creditUsdt, maxUses, actor.id).run();
+  return c.json({ ok: true, code, codeType, creditUsdt, durationDays, maxUses }, 201);
 });
 
 subscriptionRoutes.get('/server-fees', async (c) => {
@@ -1664,13 +1723,14 @@ subscriptionRoutes.post('/server-fees/prepay', async (c) => {
 
   await c.env.DB.prepare(
     `INSERT OR IGNORE INTO treasury_deposits (id, user_id, category, asset, network, receiver_address, sender_address, amount_usd, tx_hash, status, verified_onchain, credited_to_wallet, admin_note, confirmed_at)
-     VALUES (?, ?, 'CREDIT_TOPUP', ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, 'CREDIT_TOPUP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       feePreId,
       user.id,
       asset,
       net,
+      expectedRcv || '',
       body.senderAddress?.trim() || null,
       Number(amountUsd.toFixed(4)),
       txHash,
@@ -1719,7 +1779,7 @@ subscriptionRoutes.post('/server-fees/prepay', async (c) => {
       asset,
       amountUsd: Number(amountUsd.toFixed(4)),
       senderAddress: body.senderAddress?.trim() || null,
-      receiverAddress: null,
+      receiverAddress: expectedRcv || null,
       txHash,
       explorerUrl: buildExplorerTxUrl(net, txHash),
       status: autoConfirm ? ('CONFIRMED' as const) : ('PENDING_VERIFY' as const),
@@ -1765,65 +1825,134 @@ subscriptionRoutes.get('/admin/server-fees', async (c) => {
   return c.json({ policy, accounts: accounts.results, pendingEntries: pendingEntries.results });
 });
 
+async function stopLiveBotIfNoOpenPositions(db: D1Database, userId: string): Promise<void> {
+  const [trd, v2, perp] = await Promise.all([
+    db.prepare(`SELECT COUNT(*) AS cnt FROM trades WHERE user_id = ? AND mode = 'LIVE' AND status = 'OPEN'`).bind(userId).first<{ cnt: number }>().catch(() => ({ cnt: 0 })),
+    db.prepare(`SELECT COUNT(*) AS cnt FROM copy_positions_v2 WHERE user_id = ? AND mode = 'LIVE' AND status = 'OPEN'`).bind(userId).first<{ cnt: number }>().catch(() => ({ cnt: 0 })),
+    db.prepare(`SELECT COUNT(*) AS cnt FROM perp_dex_orders WHERE user_id = ? AND COALESCE(execution_kind, 'LIVE') NOT IN ('PAPER', 'PAPER_SIMULATOR') AND status IN ('OPEN', 'PENDING', 'SUBMITTED')`).bind(userId).first<{ cnt: number }>().catch(() => ({ cnt: 0 })),
+  ]);
+  const openCount = Number(trd?.cnt || 0) + Number(v2?.cnt || 0) + Number(perp?.cnt || 0);
+  if (openCount === 0) {
+    await db
+      .prepare(`UPDATE bot_configs SET bot_state = 'STOPPED' WHERE user_id = ? AND trading_mode = 'LIVE'`)
+      .bind(userId)
+      .run()
+      .catch(() => {});
+  }
+}
+
 subscriptionRoutes.post('/admin/server-fees/:userId/action', async (c) => {
   if (!(await isAdmin(c))) return c.json({ error: 'Admin access required' }, 403);
   const targetUserId = c.req.param('userId');
+  const userExists = await c.env.DB.prepare(`SELECT id, username FROM users WHERE id = ?`).bind(targetUserId).first<{ id: string; username: string }>();
+  if (!userExists) return c.json({ error: 'کاربر یافت نشد.' }, 404);
+
   const body = await c.req.json<{
     action: 'APPROVE_SETTLEMENT' | 'REJECT_TX' | 'APPLY_PENALTY' | 'LOCK' | 'UNLOCK' | 'GRANT_CREDIT';
     amountUsd?: number;
   }>();
 
-  if (body.action === 'APPROVE_SETTLEMENT') {
-    const prepayRows = await c.env.DB.prepare(
-      `SELECT COALESCE(SUM(fee_usd), 0) AS sum_pre FROM server_fee_ledger WHERE user_id = ? AND source = 'PREPAY_CREDIT' AND status = 'PENDING_VERIFY'`
-    ).bind(targetUserId).first<{ sum_pre: number }>().catch(() => ({ sum_pre: 0 }));
-    const prepaySum = Number(prepayRows?.sum_pre || 0);
-
-    if (prepaySum > 0) {
-      await c.env.DB.prepare(
-        `UPDATE server_fee_ledger SET status = 'SETTLED_PREPAID' WHERE user_id = ? AND source = 'PREPAY_CREDIT' AND status = 'PENDING_VERIFY'`
-      ).bind(targetUserId).run();
-      await settleDebtFirstThenCredit(c.env.DB, targetUserId, prepaySum, 'ADMIN_APPROVED');
+  if (body.action === 'APPLY_PENALTY' || body.action === 'GRANT_CREDIT') {
+    const rawAmt = body.amountUsd;
+    if (rawAmt !== undefined && (!Number.isFinite(Number(rawAmt)) || Number(rawAmt) <= 0 || Number(rawAmt) > 100_000)) {
+      return c.json({ error: 'مبلغ باید عددی مثبت و تا ۱۰۰٬۰۰۰ دلار باشد.' }, 400);
     }
-
-    await c.env.DB.prepare(
-      `UPDATE server_fee_ledger SET status = 'SETTLED_ONCHAIN' WHERE user_id = ? AND status IN ('PENDING_VERIFY', 'ACCRUED') AND COALESCE(source, '') != 'PREPAY_CREDIT'`
-    ).bind(targetUserId).run();
-    await c.env.DB.prepare(
-      `UPDATE users SET fee_lock_status = 'ACTIVE', fee_penalty_usd = 0, fee_grace_deadline = NULL WHERE id = ?`
-    ).bind(targetUserId).run();
-  } else if (body.action === 'REJECT_TX') {
-    await c.env.DB.prepare(
-      `UPDATE server_fee_ledger SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'REJECTED' ELSE 'ACCRUED' END WHERE user_id = ? AND status = 'PENDING_VERIFY'`
-    ).bind(targetUserId).run();
-    await c.env.DB.prepare(
-      `UPDATE users SET fee_lock_status = 'LOCKED' WHERE id = ?`
-    ).bind(targetUserId).run();
-    await c.env.DB.prepare(
-      `UPDATE bot_configs SET bot_state = 'STOPPED' WHERE user_id = ? AND trading_mode = 'LIVE'`
-    ).bind(targetUserId).run().catch(() => {});
-  } else if (body.action === 'APPLY_PENALTY') {
-    const penalty = Math.max(0.5, Number(body.amountUsd || 1));
-    await c.env.DB.prepare(
-      `UPDATE users SET fee_penalty_usd = ROUND(COALESCE(fee_penalty_usd, 0) + ?, 4), fee_lock_status = 'LOCKED' WHERE id = ?`
-    ).bind(penalty, targetUserId).run();
-    await c.env.DB.prepare(
-      `UPDATE bot_configs SET bot_state = 'STOPPED' WHERE user_id = ? AND trading_mode = 'LIVE'`
-    ).bind(targetUserId).run().catch(() => {});
-  } else if (body.action === 'LOCK') {
-    await c.env.DB.prepare(`UPDATE users SET fee_lock_status = 'LOCKED' WHERE id = ?`).bind(targetUserId).run();
-    await c.env.DB.prepare(`UPDATE bot_configs SET bot_state = 'STOPPED' WHERE user_id = ? AND trading_mode = 'LIVE'`).bind(targetUserId).run().catch(() => {});
-  } else if (body.action === 'UNLOCK') {
-    await c.env.DB.prepare(`UPDATE users SET fee_lock_status = 'ACTIVE', fee_penalty_usd = 0, fee_grace_deadline = NULL WHERE id = ?`).bind(targetUserId).run();
-  } else if (body.action === 'GRANT_CREDIT') {
-    const credit = Math.max(1, Number(body.amountUsd || 5));
-    await c.env.DB.prepare(
-      `UPDATE users SET fee_prepaid_credit_usd = ROUND(COALESCE(fee_prepaid_credit_usd, 0) + ?, 4) WHERE id = ?`
-    ).bind(credit, targetUserId).run();
   }
 
+  await runWithUserExecutionLock(targetUserId, async () => {
+    if (body.action === 'APPROVE_SETTLEMENT') {
+      const prepayRows = await c.env.DB.prepare(
+        `SELECT COALESCE(SUM(fee_usd), 0) AS sum_pre FROM server_fee_ledger WHERE user_id = ? AND source = 'PREPAY_CREDIT' AND status = 'PENDING_VERIFY'`
+      ).bind(targetUserId).first<{ sum_pre: number }>().catch(() => ({ sum_pre: 0 }));
+      const prepaySum = Number(prepayRows?.sum_pre || 0);
+
+      if (prepaySum > 0) {
+        await c.env.DB.prepare(
+          `UPDATE server_fee_ledger SET status = 'SETTLED_PREPAID' WHERE user_id = ? AND source = 'PREPAY_CREDIT' AND status = 'PENDING_VERIFY'`
+        ).bind(targetUserId).run();
+        await settleDebtFirstThenCredit(c.env.DB, targetUserId, prepaySum, 'ADMIN_APPROVED', {
+          alsoCreditWalletBalance: false,
+        });
+      }
+
+      await c.env.DB.prepare(
+        `UPDATE server_fee_ledger SET status = 'SETTLED_ONCHAIN' WHERE user_id = ? AND status IN ('PENDING_VERIFY', 'ACCRUED') AND COALESCE(source, '') != 'PREPAY_CREDIT'`
+      ).bind(targetUserId).run();
+
+      // Mark any pending treasury FEE_SETTLEMENT or linked CREDIT_TOPUP rows as CONFIRMED so cron/treasury never double-credit
+      await c.env.DB.prepare(
+        `UPDATE treasury_deposits
+         SET status = 'CONFIRMED',
+             credited_to_wallet = 1,
+             confirmed_at = COALESCE(confirmed_at, datetime('now')),
+             admin_note = COALESCE(admin_note, 'تایید شده در پنل تسویه کارمزد')
+         WHERE user_id = ?
+           AND status IN ('PENDING_VERIFY', 'PENDING')
+           AND (
+             category = 'FEE_SETTLEMENT'
+             OR (category = 'CREDIT_TOPUP' AND LOWER(tx_hash) IN (
+               SELECT LOWER(tx_hash) FROM server_fee_ledger WHERE user_id = ? AND tx_hash IS NOT NULL
+             ))
+           )`
+      )
+        .bind(targetUserId, targetUserId)
+        .run()
+        .catch(() => {});
+
+      // Any remaining standalone pending CREDIT_TOPUP submitted via /treasury/deposit
+      const remainingTopups = await c.env.DB.prepare(
+        `SELECT id FROM treasury_deposits WHERE user_id = ? AND category = 'CREDIT_TOPUP' AND status IN ('PENDING_VERIFY', 'PENDING')`
+      )
+        .bind(targetUserId)
+        .all<{ id: string }>()
+        .catch(() => ({ results: [] }));
+      for (const dep of remainingTopups.results) {
+        await applyConfirmedTreasuryCredit(c.env.DB, dep.id, 'تایید خودکار هم‌زمان با تایید کارمزد').catch(() => {});
+      }
+
+      await c.env.DB.prepare(
+        `UPDATE users SET fee_lock_status = 'ACTIVE', fee_penalty_usd = 0, fee_grace_deadline = NULL WHERE id = ?`
+      ).bind(targetUserId).run();
+    } else if (body.action === 'REJECT_TX') {
+      await c.env.DB.prepare(
+        `UPDATE server_fee_ledger
+         SET status = CASE WHEN source = 'PREPAY_CREDIT' THEN 'REJECTED' ELSE 'ACCRUED' END,
+             tx_hash = CASE WHEN source = 'PREPAY_CREDIT' THEN tx_hash ELSE NULL END
+         WHERE user_id = ? AND status = 'PENDING_VERIFY'`
+      ).bind(targetUserId).run();
+      await c.env.DB.prepare(
+        `UPDATE treasury_deposits
+         SET status = 'REJECTED', admin_note = COALESCE(admin_note, 'تراکنش توسط مدیر رد شد')
+         WHERE user_id = ? AND category IN ('FEE_SETTLEMENT', 'CREDIT_TOPUP') AND status IN ('PENDING_VERIFY', 'PENDING')`
+      )
+        .bind(targetUserId)
+        .run()
+        .catch(() => {});
+      await c.env.DB.prepare(
+        `UPDATE users SET fee_lock_status = 'LOCKED' WHERE id = ?`
+      ).bind(targetUserId).run();
+      await stopLiveBotIfNoOpenPositions(c.env.DB, targetUserId);
+    } else if (body.action === 'APPLY_PENALTY') {
+      const penalty = Math.max(0.5, Number(body.amountUsd ?? 1));
+      await c.env.DB.prepare(
+        `UPDATE users SET fee_penalty_usd = ROUND(COALESCE(fee_penalty_usd, 0) + ?, 4), fee_lock_status = 'LOCKED' WHERE id = ?`
+      ).bind(penalty, targetUserId).run();
+      await stopLiveBotIfNoOpenPositions(c.env.DB, targetUserId);
+    } else if (body.action === 'LOCK') {
+      await c.env.DB.prepare(`UPDATE users SET fee_lock_status = 'LOCKED' WHERE id = ?`).bind(targetUserId).run();
+      await stopLiveBotIfNoOpenPositions(c.env.DB, targetUserId);
+    } else if (body.action === 'UNLOCK') {
+      await c.env.DB.prepare(`UPDATE users SET fee_lock_status = 'ACTIVE', fee_penalty_usd = 0, fee_grace_deadline = NULL WHERE id = ?`).bind(targetUserId).run();
+    } else if (body.action === 'GRANT_CREDIT') {
+      const credit = Math.max(1, Number(body.amountUsd ?? 5));
+      await c.env.DB.prepare(
+        `UPDATE users SET fee_prepaid_credit_usd = ROUND(COALESCE(fee_prepaid_credit_usd, 0) + ?, 4) WHERE id = ?`
+      ).bind(credit, targetUserId).run();
+    }
+    invalidateAuthUserCache(c.env.DB, targetUserId);
+  });
+
   const standing = await evaluateUserFeeStanding(c.env.DB, targetUserId);
-  const targetMeta = await c.env.DB.prepare(`SELECT username FROM users WHERE id = ?`).bind(targetUserId).first<{ username: string }>().catch(() => null);
   await publishTransactionEvent(c.env, {
     eventType: 'SERVER_FEE',
     status:
@@ -1833,7 +1962,7 @@ subscriptionRoutes.post('/admin/server-fees/:userId/action', async (c) => {
           ? 'REJECTED'
           : 'LOCKED',
     title: `عملیات مدیریتی کارمزد (${body.action})`,
-    username: targetMeta?.username || targetUserId,
+    username: userExists.username || targetUserId,
     userId: targetUserId,
     amountUsd: typeof body.amountUsd === 'number' ? body.amountUsd : Number(standing.totalDueUsd || 0),
     dueAt: standing.graceDeadline || null,

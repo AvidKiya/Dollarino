@@ -3,16 +3,19 @@ import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { ensureUserDefaults, requireAuth } from '../auth.js';
 import { randomId } from '../crypto.js';
-import { buildTrustWalletSwapLinks, getDexTokenPools } from '../dex/screener.js';
+import { buildTrustWalletSwapLinks, getDexTokenPools, normalizeDexChainId } from '../dex/screener.js';
 import {
   buildUnsignedSolanaTransferTx,
   ensureUserCopyVault,
   estimateSolPriceUsd,
 } from '../dex/smart-copy.js';
+import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import type { AuthUser, Env } from '../env.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
+import { enforceLiveVerificationOrFail, getLiveAccountVerificationStatus } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
-import { isPaperDexTradeRow, isSniperDexTradeRow } from '../services/portfolio-accounting.js';
+import { isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
+import { atomicCreditPaperBalance, atomicDebitPaperBalance, recordPaperWalletLedger, runWithUserExecutionLock } from '../services/paper-wallet.js';
 import { fetchTrustWalletLivePortfolio } from '../services/trustwallet-universe.js';
 import { invalidateLiveTicksCache } from './trading.js';
 import { getBatchSystemSettings, getCachedSystemSetting } from '../services/settings-cache.js';
@@ -375,6 +378,27 @@ trustWalletRoutes.post('/connect', async (c) => {
     )
       .bind(nonceRow.nonce)
       .run();
+
+    // Anti-Sybil: prevent one verified personal wallet from verifying/unlocking multiple fake accounts
+    const boundElsewhere = await c.env.DB.prepare(
+      `SELECT id FROM users
+       WHERE id != ? AND COALESCE(trust_wallet_verified, 0) = 1 AND LOWER(COALESCE(trust_wallet_address, '')) = LOWER(?)
+       LIMIT 1`
+    )
+      .bind(user.id, evm)
+      .first<{ id: string }>()
+      .catch(() => null);
+    if (boundElsewhere) {
+      return c.json(
+        {
+          ok: false,
+          code: 'WALLET_ALREADY_BOUND',
+          error:
+            'این کیف‌پول قبلاً با امضای رمزنگاری به حساب دیگری متصل و تایید شده است. برای جلوگیری از سوءاستفاده، هر کیف‌پول تاییدشده فقط به یک حساب متصل می‌شود.',
+        },
+        409
+      );
+    }
     verified = 1;
   }
 
@@ -517,7 +541,7 @@ trustWalletRoutes.get('/dex-trades', async (c) => {
   }>();
 
   const filtered = rows.results.filter((t) => {
-    const isPaper = Boolean(t.tx_hash && t.tx_hash.startsWith('PAPER_'));
+    const isPaper = isPaperDexTradeRow(t);
     if (modeFilter === 'PAPER') return isPaper;
     if (modeFilter === 'LIVE') return !isPaper;
     return true;
@@ -543,7 +567,7 @@ trustWalletRoutes.get('/dex-trades', async (c) => {
     const livePx = livePrices.get(`${t.chain_id}:${t.token_address}`) ?? t.entry_price_usd;
     const unrealizedPct = t.entry_price_usd > 0 ? ((livePx - t.entry_price_usd) / t.entry_price_usd) * 100 : 0;
     const unrealizedUsd = (t.amount_usd * unrealizedPct) / 100;
-    const isPaper = Boolean(t.tx_hash && t.tx_hash.startsWith('PAPER_'));
+    const isPaper = isPaperDexTradeRow(t);
     return {
       ...t,
       mode: isPaper ? 'PAPER' : 'LIVE',
@@ -577,13 +601,16 @@ trustWalletRoutes.post('/dex-trades', async (c) => {
   if (!body.chainId || !body.tokenAddress || !body.tokenSymbol) {
     return c.json({ error: 'chainId, tokenAddress و tokenSymbol الزامی هستند.' }, 400);
   }
+  await ensureUserDefaults(c.env.DB, user.id).catch(() => {});
+
+  const normalizedChain = normalizeDexChainId(body.chainId);
   const amountUsd = Math.max(5, Number(body.amountUsd || 50));
   let entryPx = Number(body.entryPriceUsd || 0);
   let pairAddr = body.pairAddress || body.tokenAddress;
   let dexId = body.dexId || 'dex';
 
   if (entryPx <= 0) {
-    const pools = await getDexTokenPools(body.chainId, body.tokenAddress);
+    const pools = await getDexTokenPools(normalizedChain, body.tokenAddress);
     if (pools[0]?.priceUsd) {
       entryPx = Number(pools[0].priceUsd);
       pairAddr = pools[0].pairAddress;
@@ -594,49 +621,162 @@ trustWalletRoutes.post('/dex-trades', async (c) => {
     return c.json({ error: 'امکان دریافت قیمت لحظه‌ای توکن از DexScreener میسر نشد.' }, 400);
   }
 
-  const u = await c.env.DB.prepare(
-    `SELECT trust_wallet_address, trust_wallet_solana FROM users WHERE id = ?`
-  ).bind(user.id).first<{ trust_wallet_address: string | null; trust_wallet_solana: string | null }>();
+  const [cfgRow, u] = await Promise.all([
+    c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+      .bind(user.id)
+      .first<{ trading_mode: string }>()
+      .catch(() => null),
+    c.env.DB.prepare(
+      `SELECT trust_wallet_address, trust_wallet_tron, trust_wallet_solana, trust_wallet_ton FROM users WHERE id = ?`
+    )
+      .bind(user.id)
+      .first<{
+        trust_wallet_address: string | null;
+        trust_wallet_tron: string | null;
+        trust_wallet_solana: string | null;
+        trust_wallet_ton: string | null;
+      }>(),
+  ]);
 
-  const walletAddress = body.chainId === 'solana' ? u?.trust_wallet_solana : u?.trust_wallet_address;
+  const tradingMode: 'PAPER' | 'LIVE' = cfgRow?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
   const tokenQty = amountUsd / entryPx;
   const slUsd = body.stopLossUsd && body.stopLossUsd > 0 ? body.stopLossUsd : Number((entryPx * 0.85).toPrecision(6));
   const tp1Usd = body.tp1Usd && body.tp1Usd > 0 ? body.tp1Usd : Number((entryPx * 1.3).toPrecision(6));
-  const status = body.txHash?.trim() ? 'OPEN' : 'PENDING_SIGN';
   const id = randomId('dext');
+  const twLinks = buildTrustWalletSwapLinks(normalizedChain, body.tokenAddress);
+
+  if (tradingMode === 'PAPER' && !body.txHash?.trim()) {
+    const paperRes = await runWithUserExecutionLock(user.id, async () => {
+      const debit = await atomicDebitPaperBalance(c.env.DB, user.id, amountUsd);
+      if (!debit.ok) {
+        return {
+          ok: false as const,
+          error: `موجودی کیف‌پول دمو ($${debit.balanceAfter.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.`,
+        };
+      }
+      try {
+        await c.env.DB.prepare(
+          `INSERT INTO dex_trades (
+            id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
+            direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, 'PAPER_SIMULATOR', ?, 'OPEN', ?)`
+        )
+          .bind(
+            id,
+            user.id,
+            normalizedChain,
+            dexId,
+            pairAddr,
+            body.tokenAddress,
+            body.tokenSymbol!.toUpperCase(),
+            body.quoteSymbol || 'USDT',
+            amountUsd,
+            tokenQty,
+            entryPx,
+            entryPx,
+            slUsd,
+            tp1Usd,
+            `PAPER_${id}`,
+            body.note || 'معامله دمو DEX (شبیه‌ساز کیف‌پول)'
+          )
+          .run();
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: 'DEX_OPEN',
+          amountUsd: -round2(amountUsd),
+          balanceAfter: debit.balanceAfter,
+          note: `خرید دمو DEX ${body.tokenSymbol!.toUpperCase()} ($${round2(amountUsd)})`,
+        });
+        invalidateLiveTicksCache(c.env.DB, user.id);
+        return { ok: true as const, balanceAfter: debit.balanceAfter };
+      } catch (err) {
+        await atomicCreditPaperBalance(c.env.DB, user.id, amountUsd).catch(() => {});
+        throw err;
+      }
+    });
+    if (!paperRes.ok) {
+      return c.json({ error: paperRes.error }, 400);
+    }
+    return c.json({
+      ok: true,
+      mode: 'PAPER',
+      tradeId: id,
+      status: 'OPEN',
+      entryPriceUsd: entryPx,
+      tokenQty,
+      paperBalanceUsd: paperRes.balanceAfter,
+      trustWallet: twLinks,
+    });
+  }
+
+  // LIVE mode (or explicit live txHash): enforce onboarding gate, verification & overdue 3% fee check
+  const gate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+  if (!gate.ok) {
+    return c.json({ error: gate.error, code: gate.code }, 403);
+  }
+  const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+  if (!liveVer.ok) {
+    return c.json({ error: liveVer.errorFa, code: liveVer.code, verification: liveVer.status }, 403);
+  }
+  const feeCheck = await checkLiveFeeEnforcement(c.env.DB, user.id);
+  if (!feeCheck.allowed) {
+    return c.json(
+      {
+        error: feeCheck.reasonFa || `حساب واقعی به دلیل بدهی معوق کارمزد ۳٪ ($${feeCheck.totalDueUsd.toFixed(2)}) موقتاً قفل شده است.`,
+        code: 'FEE_SETTLEMENT_REQUIRED',
+      },
+      402
+    );
+  }
+
+  const walletAddress =
+    normalizedChain === 'solana'
+      ? u?.trust_wallet_solana
+      : normalizedChain === 'ton'
+        ? u?.trust_wallet_ton
+        : normalizedChain === 'tron'
+          ? u?.trust_wallet_tron
+          : u?.trust_wallet_address;
+  const status = body.txHash?.trim() ? 'OPEN' : 'PENDING_SIGN';
 
   await c.env.DB.prepare(
     `INSERT INTO dex_trades (
       id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
-      direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(
-    id,
-    user.id,
-    body.chainId.toLowerCase(),
-    dexId,
-    pairAddr,
-    body.tokenAddress,
-    body.tokenSymbol.toUpperCase(),
-    body.quoteSymbol || 'USDT',
-    amountUsd,
-    tokenQty,
-    entryPx,
-    slUsd,
-    tp1Usd,
-    walletAddress ?? null,
-    body.txHash?.trim() || null,
-    status,
-    body.note || 'معامله توکن DEX با Trust Wallet'
-  ).run();
+      direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      id,
+      user.id,
+      normalizedChain,
+      dexId,
+      pairAddr,
+      body.tokenAddress,
+      body.tokenSymbol.toUpperCase(),
+      body.quoteSymbol || 'USDT',
+      amountUsd,
+      tokenQty,
+      entryPx,
+      entryPx,
+      slUsd,
+      tp1Usd,
+      walletAddress ?? null,
+      body.txHash?.trim() || null,
+      status,
+      body.note || 'معامله توکن DEX با Trust Wallet'
+    )
+    .run();
+
+  invalidateLiveTicksCache(c.env.DB, user.id);
 
   return c.json({
     ok: true,
+    mode: 'LIVE',
     tradeId: id,
     status,
     entryPriceUsd: entryPx,
     tokenQty,
-    trustWallet: buildTrustWalletSwapLinks(body.chainId, body.tokenAddress),
+    trustWallet: twLinks,
   });
 });
 
@@ -644,9 +784,29 @@ trustWalletRoutes.post('/dex-trades/:id/confirm', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
   const body = (await c.req.json().catch(() => ({}))) as { txHash?: string };
-  await c.env.DB.prepare(
-    `UPDATE dex_trades SET status = 'OPEN', tx_hash = COALESCE(?, tx_hash) WHERE id = ? AND user_id = ?`
-  ).bind(body.txHash?.trim() || null, id, user.id).run();
+  const row = await c.env.DB.prepare(
+    `SELECT id, status, tx_hash FROM dex_trades WHERE id = ? AND user_id = ? LIMIT 1`
+  )
+    .bind(id, user.id)
+    .first<{ id: string; status: string; tx_hash: string | null }>();
+  if (!row) return c.json({ error: 'معامله یافت نشد.' }, 404);
+  if (row.status === 'OPEN') {
+    return c.json({ ok: true, id, status: 'OPEN', alreadyOpen: true, txHash: row.tx_hash });
+  }
+  if (row.status !== 'PENDING_SIGN') {
+    return c.json({ error: `امکان تایید معامله با وضعیت ${row.status} وجود ندارد.` }, 409);
+  }
+  const upd = await c.env.DB.prepare(
+    `UPDATE dex_trades
+     SET status = 'OPEN', tx_hash = COALESCE(?, tx_hash)
+     WHERE id = ? AND user_id = ? AND status = 'PENDING_SIGN'`
+  )
+    .bind(body.txHash?.trim() || null, id, user.id)
+    .run();
+  if (!upd.meta?.changes || upd.meta.changes < 1) {
+    return c.json({ error: 'وضعیت معامله هم‌زمان تغییر کرده است.' }, 409);
+  }
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({ ok: true, id, status: 'OPEN' });
 });
 
@@ -686,6 +846,7 @@ trustWalletRoutes.patch('/dex-trades/:id', async (c) => {
     )
     .run();
 
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({ ok: true, id, stopLossUsd: sl, tp1Usd: tp1 });
 });
 
@@ -693,7 +854,7 @@ trustWalletRoutes.post('/dex-trades/:id/close', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
   const body = (await c.req.json().catch(() => ({}))) as { exitPriceUsd?: number; txHash?: string };
-  const row = await c.env.DB.prepare(
+  const preRow = await c.env.DB.prepare(
     `SELECT * FROM dex_trades WHERE id = ? AND user_id = ?`
   ).bind(id, user.id).first<{
     id: string;
@@ -710,106 +871,156 @@ trustWalletRoutes.post('/dex-trades/:id/close', async (c) => {
     realized_pnl_pct: number;
     exit_price_usd: number | null;
   }>();
-  if (!row) return c.json({ error: 'معامله یافت نشد.' }, 404);
-  if (row.status === 'CLOSED' || row.status === 'CANCELLED') {
+  if (!preRow) return c.json({ error: 'معامله یافت نشد.' }, 404);
+  if (preRow.status === 'CLOSED' || preRow.status === 'CANCELLED') {
     return c.json({
       ok: true,
       id,
-      status: row.status,
-      exitPriceUsd: row.exit_price_usd ?? row.entry_price_usd,
-      realizedPnlUsd: row.realized_pnl_usd,
-      realizedPnlPct: row.realized_pnl_pct,
+      status: preRow.status,
+      exitPriceUsd: preRow.exit_price_usd ?? preRow.entry_price_usd,
+      realizedPnlUsd: preRow.realized_pnl_usd,
+      realizedPnlPct: preRow.realized_pnl_pct,
     });
   }
 
-  if (row.status === 'PENDING_SIGN') {
-    await c.env.DB.prepare(
+  // Fetch live DexScreener quote outside user lock so slow network does not block concurrent ops
+  let prefetchedExitPx = Number(body.exitPriceUsd || 0);
+  if (preRow.status !== 'PENDING_SIGN' && prefetchedExitPx <= 0) {
+    const pools = await getDexTokenPools(preRow.chain_id, preRow.token_address).catch(() => []);
+    prefetchedExitPx = Number(pools[0]?.priceUsd || preRow.entry_price_usd);
+  }
+
+  const closeRes = await runWithUserExecutionLock(user.id, async () => {
+    const row = await c.env.DB.prepare(
+      `SELECT * FROM dex_trades WHERE id = ? AND user_id = ?`
+    ).bind(id, user.id).first<typeof preRow>();
+    if (!row) return { kind: 'NOT_FOUND' as const };
+    if (row.status === 'CLOSED' || row.status === 'CANCELLED') {
+      return {
+        kind: 'ALREADY_CLOSED' as const,
+        status: row.status,
+        exitPriceUsd: row.exit_price_usd ?? row.entry_price_usd,
+        realizedPnlUsd: row.realized_pnl_usd,
+        realizedPnlPct: row.realized_pnl_pct,
+      };
+    }
+
+    if (row.status === 'PENDING_SIGN') {
+      const cancelUpd = await c.env.DB.prepare(
+        `UPDATE dex_trades
+         SET status = 'CANCELLED', realized_pnl_usd = 0, realized_pnl_pct = 0, closed_at = datetime('now')
+         WHERE id = ? AND user_id = ? AND status = 'PENDING_SIGN'`
+      ).bind(id, user.id).run();
+      if (!cancelUpd.meta?.changes || cancelUpd.meta.changes < 1) {
+        return {
+          kind: 'ALREADY_CLOSED' as const,
+          status: 'CANCELLED',
+          exitPriceUsd: row.entry_price_usd,
+          realizedPnlUsd: 0,
+          realizedPnlPct: 0,
+        };
+      }
+      invalidateLiveTicksCache(c.env.DB, user.id);
+      return {
+        kind: 'CANCELLED' as const,
+        exitPriceUsd: row.entry_price_usd,
+      };
+    }
+
+    const exitPx = prefetchedExitPx > 0 ? prefetchedExitPx : row.entry_price_usd;
+    const pnlPct = row.entry_price_usd > 0 ? ((exitPx - row.entry_price_usd) / row.entry_price_usd) * 100 : 0;
+    const pnlUsd = (row.amount_usd * pnlPct) / 100;
+
+    // Atomic status transition inside user lock ensures concurrent double-close cannot credit paper_balance twice
+    const dexCloseRes = await c.env.DB.prepare(
       `UPDATE dex_trades
-       SET status = 'CANCELLED', realized_pnl_usd = 0, realized_pnl_pct = 0, closed_at = datetime('now')
-       WHERE id = ? AND user_id = ?`
-    ).bind(id, user.id).run();
+       SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?,
+           tx_hash = COALESCE(?, tx_hash), closed_at = datetime('now')
+       WHERE id = ? AND user_id = ? AND status NOT IN ('CLOSED', 'CANCELLED')`
+    ).bind(exitPx, Number(pnlUsd.toFixed(2)), Number(pnlPct.toFixed(2)), body.txHash?.trim() || null, id, user.id).run();
+
+    if (!dexCloseRes.meta?.changes || dexCloseRes.meta.changes < 1) {
+      return {
+        kind: 'ALREADY_CLOSED' as const,
+        status: 'CLOSED',
+        exitPriceUsd: exitPx,
+        realizedPnlUsd: Number(pnlUsd.toFixed(2)),
+        realizedPnlPct: Number(pnlPct.toFixed(2)),
+      };
+    }
+
+    let updatedPaperBalanceUsd: number | null = null;
+    const isPaper = isPaperDexTradeRow(row);
+    if (isPaper) {
+      const returnUsd = Math.max(0, row.amount_usd + pnlUsd);
+      const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, returnUsd);
+      updatedPaperBalanceUsd = nextBal;
+      await recordPaperWalletLedger(c.env.DB, {
+        userId: user.id,
+        eventType: 'DEX_CLOSE',
+        amountUsd: Number(pnlUsd.toFixed(2)),
+        balanceAfter: nextBal,
+        note: `بستن موقعیت ${row.token_symbol} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`,
+      });
+    } else {
+      const isSniper = isSniperDexTradeRow(row);
+      await recordProfitShareServerFee(c.env.DB, {
+        userId: user.id,
+        tradeId: id,
+        source: isSniper ? 'SNIPER_LIVE' : 'DEX_LIVE',
+        symbol: row.token_symbol,
+        mode: 'LIVE',
+        realizedPnlUsd: Number(pnlUsd.toFixed(2)),
+        tradeAmountUsd: row.amount_usd,
+        note: `بستن معامله DEX/اسنایپر ${row.token_symbol} (${row.chain_id.toUpperCase()})`,
+      }).catch(() => {});
+    }
+
+    invalidateLiveTicksCache(c.env.DB, user.id);
+
+    return {
+      kind: 'CLOSED_NOW' as const,
+      exitPriceUsd: exitPx,
+      realizedPnlUsd: Number(pnlUsd.toFixed(2)),
+      realizedPnlPct: Number(pnlPct.toFixed(2)),
+      paperBalanceUsd: updatedPaperBalanceUsd,
+    };
+  });
+
+  if (closeRes.kind === 'NOT_FOUND') {
+    return c.json({ error: 'معامله یافت نشد.' }, 404);
+  }
+  if (closeRes.kind === 'ALREADY_CLOSED') {
+    return c.json({
+      ok: true,
+      id,
+      status: closeRes.status,
+      alreadyClosed: true,
+      exitPriceUsd: closeRes.exitPriceUsd,
+      realizedPnlUsd: closeRes.realizedPnlUsd,
+      realizedPnlPct: closeRes.realizedPnlPct,
+    });
+  }
+  if (closeRes.kind === 'CANCELLED') {
     return c.json({
       ok: true,
       id,
       status: 'CANCELLED',
       cancelled: true,
-      exitPriceUsd: row.entry_price_usd,
+      exitPriceUsd: closeRes.exitPriceUsd,
       realizedPnlUsd: 0,
       realizedPnlPct: 0,
     });
   }
 
-  let exitPx = Number(body.exitPriceUsd || 0);
-  if (exitPx <= 0) {
-    const pools = await getDexTokenPools(row.chain_id, row.token_address).catch(() => []);
-    exitPx = Number(pools[0]?.priceUsd || row.entry_price_usd);
-  }
-  const pnlPct = row.entry_price_usd > 0 ? ((exitPx - row.entry_price_usd) / row.entry_price_usd) * 100 : 0;
-  const pnlUsd = (row.amount_usd * pnlPct) / 100;
-
-  // Atomic status transition ensures concurrent double-close cannot credit paper_balance twice
-  const dexCloseRes = await c.env.DB.prepare(
-    `UPDATE dex_trades
-     SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?,
-         tx_hash = COALESCE(?, tx_hash), closed_at = datetime('now')
-     WHERE id = ? AND user_id = ? AND status NOT IN ('CLOSED', 'CANCELLED')`
-  ).bind(exitPx, Number(pnlUsd.toFixed(2)), Number(pnlPct.toFixed(2)), body.txHash?.trim() || null, id, user.id).run();
-
-  if (!dexCloseRes.meta?.changes || dexCloseRes.meta.changes < 1) {
-    return c.json({
-      ok: true,
-      id,
-      status: 'CLOSED',
-      alreadyClosed: true,
-      exitPriceUsd: exitPx,
-      realizedPnlUsd: Number(pnlUsd.toFixed(2)),
-      realizedPnlPct: Number(pnlPct.toFixed(2)),
-    });
-  }
-
-  let updatedPaperBalanceUsd: number | null = null;
-  const isPaper = isPaperDexTradeRow(row);
-  if (isPaper) {
-    const balRow = await c.env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-      .bind(user.id)
-      .first<{ paper_balance: string }>()
-      .catch(() => null);
-    const curBal = Number(balRow?.paper_balance ?? 0);
-    const returnUsd = Math.max(0, row.amount_usd + pnlUsd);
-    const nextBal = Number((curBal + returnUsd).toFixed(2));
-    updatedPaperBalanceUsd = nextBal;
-    await c.env.DB.prepare(`UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`)
-      .bind(String(nextBal), user.id)
-      .run()
-      .catch(() => {});
-    await c.env.DB.prepare(
-      `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-       VALUES (?, ?, 'PAPER', 'DEX_CLOSE', ?, ?, ?)`
-    )
-      .bind(randomId('wl'), user.id, Number(pnlUsd.toFixed(2)), nextBal, `بستن موقعیت ${row.token_symbol} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`)
-      .run()
-      .catch(() => {});
-  } else {
-    const isSniper = isSniperDexTradeRow(row);
-    await recordProfitShareServerFee(c.env.DB, {
-      userId: user.id,
-      tradeId: id,
-      source: isSniper ? 'SNIPER_LIVE' : 'DEX_LIVE',
-      symbol: row.token_symbol,
-      mode: 'LIVE',
-      realizedPnlUsd: Number(pnlUsd.toFixed(2)),
-      tradeAmountUsd: row.amount_usd,
-      note: `بستن معامله DEX/اسنایپر ${row.token_symbol} (${row.chain_id.toUpperCase()})`,
-    }).catch(() => {});
-  }
-
   return c.json({
     ok: true,
     id,
-    exitPriceUsd: exitPx,
-    realizedPnlUsd: Number(pnlUsd.toFixed(2)),
-    realizedPnlPct: Number(pnlPct.toFixed(2)),
-    paperBalanceUsd: updatedPaperBalanceUsd,
+    status: 'CLOSED',
+    exitPriceUsd: closeRes.exitPriceUsd,
+    realizedPnlUsd: closeRes.realizedPnlUsd,
+    realizedPnlPct: closeRes.realizedPnlPct,
+    paperBalanceUsd: closeRes.paperBalanceUsd,
   });
 });
 
@@ -1099,6 +1310,7 @@ trustWalletRoutes.post('/execution-mode', async (c) => {
   let liveReady = true;
   let warningCode: string | undefined;
   let liveNoticeMsg: string | undefined;
+  const verStatus = await getLiveAccountVerificationStatus(c.env, user.id);
 
   if (body.tradingMode === 'LIVE' || body.tradingMode === 'PAPER') {
     if (body.tradingMode === 'LIVE') {
@@ -1112,14 +1324,21 @@ trustWalletRoutes.post('/execution-mode', async (c) => {
       }
       const readiness = await getTrustWalletLiveTotalUsd(c.env.DB, user.id);
       liveBalanceUsd = readiness.totalUsd;
-      liveReady = readiness.hasWallet && readiness.meetsMinimum;
+      liveReady = readiness.hasWallet && readiness.meetsMinimum && verStatus.verified;
       if (!readiness.hasWallet) {
         warningCode = 'NO_TRUST_WALLET';
-        liveNoticeMsg = 'حالت کیف‌پول واقعی انتخاب شد (موجودی واقعی: $0.00). برای معامله واقعی، آدرس Trust Wallet خود را متصل کنید.';
+        liveNoticeMsg = !verStatus.verified
+          ? 'حالت کیف‌پول واقعی انتخاب شد (موجودی: $0.00). برای معامله واقعی ابتدا هویت حساب (ایمیل، تلگرام یا امضای کیف‌پول) را تایید و کیف‌پول خود را متصل کنید.'
+          : 'حالت کیف‌پول واقعی انتخاب شد (موجودی واقعی: $0.00). برای معامله واقعی، آدرس Trust Wallet خود را متصل کنید.';
         sets.push(`bot_state = 'STOPPED'`);
       } else if (!readiness.meetsMinimum) {
         warningCode = 'MIN_BALANCE_10_USD';
         liveNoticeMsg = `حالت کیف‌پول واقعی انتخاب شد — موجودی واقعی Trust Wallet: $${readiness.totalUsd.toFixed(2)} (برای استارت خودکار ربات حداقل $${readiness.minRequiredUsd} لازم است).`;
+        sets.push(`bot_state = 'STOPPED'`);
+      } else if (!verStatus.verified) {
+        warningCode = 'LIVE_VERIFICATION_REQUIRED';
+        liveNoticeMsg =
+          'حالت واقعی انتخاب شد، اما برای امنیت حساب‌های واقعی باید ابتدا هویتتان را تایید کنید (کد ایمیل، تلگرام + شماره تماس، یا امضای کیف‌پول). دمو همیشه آزاد است!';
         sets.push(`bot_state = 'STOPPED'`);
       } else {
         liveNoticeMsg = `کیف‌پول واقعی Trust Wallet فعال شد — موجودی واقعی: $${readiness.totalUsd.toFixed(2)} ✅`;
@@ -1156,6 +1375,8 @@ trustWalletRoutes.post('/execution-mode', async (c) => {
     liveBalanceUsd: body.tradingMode === 'LIVE' ? liveBalanceUsd : undefined,
     liveReady: body.tradingMode === 'LIVE' ? liveReady : undefined,
     minRequiredUsd: body.tradingMode === 'LIVE' ? 10 : undefined,
+    accountVerified: verStatus.verified,
+    verification: verStatus,
     warningCode,
     message:
       liveNoticeMsg ||
@@ -1436,7 +1657,7 @@ trustWalletRoutes.get('/playbook', async (c) => {
         titleEn: 'Ultra-Fresh Listing & Meme Sniper',
         ready: tradingMode === 'PAPER' || trustConnected || vaultFunded,
         howItWorksFa:
-          'موتور شکارچی هر ۵ دقیقه (و آنی با دکمه اسکن فوری) استخرهای زیر ۷ روز روی DEXها و لیستینگ‌های تازه CEX را اسکن کرده و فقط توکن‌هایی را که از فیلترهای نقدینگی، نسبت خرید/فروش و امنیت عبور کنند شکار می‌کند.',
+          'موتور شکارچی هر ۵ دقیقه (و آنی با دکمه اسکن فوری) استخرهای زیر ۷ روز روی DEXها و لیستینگ‌های پرجهش بازار را اسکن کرده و فقط توکن‌هایی را که از فیلترهای نقدینگی، نسبت خرید/فروش و امنیت عبور کنند شکار می‌کند.',
         stepsFa: [
           'شبکه‌های هدف (Solana, BSC, Base, Ethereum, Arbitrum, Polygon, Optimism) و بودجه هر شکار را تنظیم کنید.',
           'حد سود (TP) و حد ضرر (SL) را تعیین کنید؛ موتور باز کردن و بستن خودکار را در دمو و لایو مدیریت می‌کند.',

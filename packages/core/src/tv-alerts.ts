@@ -15,6 +15,7 @@ import {
   supertrend,
   vwap,
 } from './indicators.js';
+import { priceDecimalsFor } from './tpsl.js';
 import type { Candle, Direction, DollarinoSignal, Timeframe } from './types.js';
 
 export type TradingViewAlertRuleId =
@@ -327,6 +328,7 @@ export function evaluateIndicatorAlertRule(input: {
   const tp2 = direction === 'LONG' ? curClose + tpDist2 : curClose - tpDist2;
   const tp3 = direction === 'LONG' ? curClose + tpDist3 : curClose - tpDist3;
 
+  const dp = priceDecimalsFor(curClose);
   return {
     triggered: true,
     direction,
@@ -337,12 +339,12 @@ export function evaluateIndicatorAlertRule(input: {
       symbol,
       direction,
       timeframe: String(timeframe),
-      price: curClose.toFixed(curClose > 100 ? 2 : 4),
-      stopLoss: stopLoss.toFixed(curClose > 100 ? 2 : 4),
+      price: curClose.toFixed(dp),
+      stopLoss: stopLoss.toFixed(dp),
       leverage,
-      tp1: tp1.toFixed(curClose > 100 ? 2 : 4),
-      tp2: tp2.toFixed(curClose > 100 ? 2 : 4),
-      tp3: tp3.toFixed(curClose > 100 ? 2 : 4),
+      tp1: tp1.toFixed(dp),
+      tp2: tp2.toFixed(dp),
+      tp3: tp3.toFixed(dp),
       channelHandle: '@Dollarino_official',
       engineLabel: `TradingView Alert (${input.ruleId})`,
     },

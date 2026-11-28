@@ -1,4 +1,5 @@
 import { resolveEngineDisplayLabel } from '@dollarino/core';
+import { isPaperCopyPositionRow, isPaperDexTradeRow } from './portfolio-accounting.js';
 
 export type ProfitCardPeriod = '24H' | '7D' | '30D' | '3M' | '6M' | '1Y' | 'ALL' | 'TRADE';
 export type ProfitCardTradeSource = 'ALL' | 'PERP' | 'DEX' | 'COPY';
@@ -137,7 +138,7 @@ export async function listUnifiedClosedTrades(
   const includeDex = tradeSource === 'ALL' || tradeSource === 'DEX';
   const includeCopy = tradeSource === 'ALL' || tradeSource === 'COPY';
 
-  const [perpRows, dexRows, copyRows] = await Promise.all([
+  const [perpRows, perpDexRows, dexRows, copyRows] = await Promise.all([
     includePerp
       ? db
           .prepare(
@@ -165,6 +166,32 @@ export async function listUnifiedClosedTrades(
             closed_at: string;
             signal_source: string | null;
             signal_engine: string | null;
+          }>()
+          .catch(() => ({ results: [] }))
+      : Promise.resolve({ results: [] }),
+
+    includePerp
+      ? db
+          .prepare(
+            `SELECT id, venue, symbol, side, leverage, margin_usd, entry_price, exit_price, pnl_usd, execution_kind, note, closed_at
+             FROM perp_dex_orders
+             WHERE user_id = ? AND status = 'CLOSED'
+             ORDER BY closed_at DESC LIMIT ?`
+          )
+          .bind(userId, limit)
+          .all<{
+            id: string;
+            venue: string;
+            symbol: string;
+            side: string;
+            leverage: number;
+            margin_usd: number;
+            entry_price: number;
+            exit_price: number | null;
+            pnl_usd: number | null;
+            execution_kind: string;
+            note: string | null;
+            closed_at: string;
           }>()
           .catch(() => ({ results: [] }))
       : Promise.resolve({ results: [] }),
@@ -263,10 +290,37 @@ export async function listUnifiedClosedTrades(
     });
   }
 
+  for (const po of perpDexRows.results || []) {
+    const isPaper = po.execution_kind === 'PAPER' || po.execution_kind === 'PAPER_SIMULATOR';
+    const mode: 'LIVE' | 'PAPER' = isPaper ? 'PAPER' : 'LIVE';
+    const margin = Math.max(0, Number(po.margin_usd || 0));
+    const pnl = Number(po.pnl_usd || 0);
+    const roi = margin > 0 ? (pnl / margin) * 100 : 0;
+    const base = extractBaseCoin(po.symbol);
+    out.push({
+      id: po.id,
+      tradeSource: 'PERP',
+      mode,
+      symbol: po.symbol,
+      baseSymbol: base,
+      direction: (po.side || 'LONG').toUpperCase(),
+      leverage: Math.max(1, Number(po.leverage || 1)),
+      entryPrice: Number(po.entry_price || 0),
+      exitPrice: Number(po.exit_price || po.entry_price || 0),
+      marginUsd: margin,
+      realizedPnlUsd: pnl,
+      roiPct: Number(roi.toFixed(2)),
+      exchangeProvider: `${(po.venue || 'HYPERLIQUID').toUpperCase()} PERP DEX`,
+      engineKey: `perp_${String(po.venue || 'hyperliquid').toLowerCase()}`,
+      engineLabel: `Perp DEX (${String(po.venue || 'hyperliquid').toUpperCase()})`,
+      signalName: po.note ? String(po.note).slice(0, 48) : `Perp DEX · ${po.venue}`,
+      tokenImageUrl: buildTokenDisplayIconUrl(base),
+      closedAt: po.closed_at,
+    });
+  }
+
   for (const d of dexRows.results || []) {
-    const isPaper =
-      Boolean(d.tx_hash && d.tx_hash.startsWith('PAPER_')) ||
-      /PAPER|DEMO|دمو|شبیه‌ساز/i.test(String(d.note || ''));
+    const isPaper = isPaperDexTradeRow(d);
     const mode: 'LIVE' | 'PAPER' = isPaper ? 'PAPER' : 'LIVE';
     const margin = Math.max(0, Number(d.amount_usd || 0));
     const pnl = Number(d.realized_pnl_usd || 0);
@@ -301,9 +355,7 @@ export async function listUnifiedClosedTrades(
   }
 
   for (const cp of copyRows.results || []) {
-    const isPaper =
-      cp.execution_mode === 'PAPER_SIM' ||
-      Boolean(cp.tx_hash && cp.tx_hash.startsWith('PAPER_'));
+    const isPaper = isPaperCopyPositionRow(cp);
     const mode: 'LIVE' | 'PAPER' = isPaper ? 'PAPER' : 'LIVE';
     const margin = Math.max(0, Number(cp.margin_usd || 0));
     const pnl = Number(cp.pnl_usd || 0);

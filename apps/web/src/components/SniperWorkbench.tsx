@@ -455,11 +455,18 @@ export function SniperWorkbench({
       }
       await Promise.all([loadSniperState(true), onRefreshDashboard()]);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        onRequireOnboardingGate?.();
-        window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+      if (err instanceof ApiError) {
+        if (err.code === 'LIVE_VERIFICATION_REQUIRED') {
+          window.dispatchEvent(new CustomEvent('dollarino:open-live-verify'));
+        } else if (err.status === 403) {
+          onRequireOnboardingGate?.();
+          window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+        }
       }
-      pushFloatingToast(err instanceof Error ? err.message : 'Scan failed', err instanceof ApiError && err.status === 403 ? 'warn' : 'error');
+      pushFloatingToast(
+        err instanceof Error ? err.message : 'Scan failed',
+        err instanceof ApiError && (err.status === 403 || err.status === 402) ? 'warn' : 'error'
+      );
     } finally {
       setScanning(false);
     }
@@ -497,11 +504,18 @@ export function SniperWorkbench({
         await Promise.all([loadSniperState(), onRefreshDashboard()]);
       }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        onRequireOnboardingGate?.();
-        window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+      if (err instanceof ApiError) {
+        if (err.code === 'LIVE_VERIFICATION_REQUIRED') {
+          window.dispatchEvent(new CustomEvent('dollarino:open-live-verify'));
+        } else if (err.status === 403) {
+          onRequireOnboardingGate?.();
+          window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+        }
       }
-      pushFloatingToast(err instanceof Error ? err.message : 'Buy failed', err instanceof ApiError && err.status === 403 ? 'warn' : 'error');
+      pushFloatingToast(
+        err instanceof Error ? err.message : 'Buy failed',
+        err instanceof ApiError && (err.status === 403 || err.status === 402) ? 'warn' : 'error'
+      );
     } finally {
       setBuyingAddr(null);
     }
@@ -540,8 +554,8 @@ export function SniperWorkbench({
             </div>
             <p className="text-xs text-dim leading-relaxed">
               {isFa
-                ? 'کشف لحظه‌ای استخرهای تازه‌لانچ DEX (از ۱ دقیقه به بالا) از GeckoTerminal & DexScreener و لیستینگ‌های CEX با فیلتر فشار خرید، حجم ۵ دقیقه و امنیت ضدراگ.'
-                : 'Discover newly created 1m–72h DEX pools via GeckoTerminal & DexScreener plus CEX listings with 5m volume, buy/sell pressure, and anti-rug checks.'}
+                ? 'کشف لحظه‌ای استخرهای تازه‌لانچ DEX (از ۱ دقیقه به بالا) از GeckoTerminal & DexScreener و لیستینگ‌های پرجهش بازار با فیلتر فشار خرید، حجم ۵ دقیقه و امنیت ضدراگ.'
+                : 'Discover newly created 1m–72h DEX pools via GeckoTerminal & DexScreener plus fresh high-momentum market listings with 5m volume, buy/sell pressure, and anti-rug checks.'}
             </p>
           </div>
         </div>
@@ -631,10 +645,10 @@ export function SniperWorkbench({
             {
               id: 'CEX_EARLY' as const,
               icon: Sparkles,
-              titleFa: 'لیستینگ صرافی‌ها 🏦',
-              titleEn: 'CEX New Listings',
-              subFa: 'ارزهای تازه لیست‌شده صرافی‌های متمرکز (24h)',
-              subEn: 'Fresh CEX spot listings & early momentum',
+              titleFa: 'لیستینگ‌های جدید بازار 🏦',
+              titleEn: 'Fresh Market Listings',
+              subFa: 'جفت‌ارزهای پرحجم تازه‌لیست‌شده ۲۴ ساعته',
+              subEn: 'Fresh high-volume 24h market listings & early momentum',
               cls: 'border-violet-500/40 bg-violet-500/10 text-violet-400',
             },
           ].map((pr) => {
@@ -711,7 +725,7 @@ export function SniperWorkbench({
               {(
                 [
                   { id: 'BOTH', fa: 'ترکیبی (همه)', en: 'Both' },
-                  { id: 'CEX_NEW_LISTING', fa: 'لیست صرافی‌ها', en: 'CEX Listings' },
+                  { id: 'CEX_NEW_LISTING', fa: 'لیستینگ‌های جدید', en: 'New Listings' },
                   { id: 'DEX_BOOM_MEME', fa: 'میم‌کوین DEX', en: 'DEX Memes' },
                 ] as const
               ).map((opt) => (

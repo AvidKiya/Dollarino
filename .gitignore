@@ -9,3 +9,6 @@ build/
 *.local
 coverage/
 .DS_Store
+
+# Local copies downloaded from Google Drive (never commit release zips/docs)
+google_drive/

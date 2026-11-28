@@ -195,7 +195,7 @@ export function DexTrustPage({
           ? `کیف‌پول چندزنجیره‌ای متصل شد: ${conn.connectedFamilies.join(' + ')}`
           : `Multi-chain wallet connected: ${conn.connectedFamilies.join(' + ')}`
       );
-      await Promise.all([loadWalletStatus(), onUserRefresh()]);
+      await Promise.all([loadWalletStatus(), loadPortfolio(), onUserRefresh()]);
     } catch (e) {
       const code = e instanceof Error ? e.message : '';
       if (code === 'NO_INJECTED_WALLET') {
@@ -268,7 +268,7 @@ export function DexTrustPage({
         }),
       });
       flash(res.message);
-      await Promise.all([loadWalletStatus(), onUserRefresh()]);
+      await Promise.all([loadWalletStatus(), loadPortfolio(), onUserRefresh()]);
     } catch (e2) {
       flash(e2 instanceof Error ? e2.message : 'Save failed', true);
     } finally {
@@ -298,8 +298,9 @@ export function DexTrustPage({
       setSolInput('');
       setTonInput('');
       setBalances(null);
+      setPortfolio(null);
       flash(isFa ? 'اتصال کیف‌پول قطع شد.' : 'Wallet disconnected.');
-      await Promise.all([loadWalletStatus(), onUserRefresh()]);
+      await Promise.all([loadWalletStatus(), loadPortfolio(), onUserRefresh()]);
     } finally {
       setWalletBusy(false);
     }

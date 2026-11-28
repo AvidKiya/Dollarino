@@ -591,7 +591,7 @@ export function StrategyIdePanel({
                   </div>
                   <div className="space-y-2">
                     {list.map((rule, idx) => (
-                      <div key={rule.id} className="p-2.5 rounded-xl bg-[var(--panel)] border hairline grid grid-cols-[1fr_70px_70px_auto] gap-1.5 items-center">
+                      <div key={rule.id} className="p-2.5 rounded-xl bg-[var(--panel)] border hairline grid grid-cols-1 sm:grid-cols-[1fr_70px_70px_auto] gap-1.5 items-center">
                         <select
                           value={rule.kind}
                           onChange={(e) => {
@@ -743,7 +743,7 @@ export function StrategyIdePanel({
                   <AreaChart
                     values={evalRes.backtestSummary.equityCurve.map((p) => p.equity)}
                     points={evalRes.backtestSummary.equityCurve.map((p) => ({ time: p.time, equity: p.equity }))}
-                    baseline={1000}
+                    baseline={evalRes.backtestSummary.equityCurve[0]?.equity ?? 10000}
                     height={180}
                   />
                 </div>

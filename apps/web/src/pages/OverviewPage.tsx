@@ -64,6 +64,7 @@ import { PromoBannerCarousel } from '../components/PromoBannerCarousel';
 import { SetupWizardModal } from '../components/SetupWizardModal';
 import { SymbolPicker, type ExchangeMarket } from '../components/SymbolPickerModal';
 import { TrustWalletConnectInline } from '../components/TrustWalletConnectInline';
+import { LiveVerificationModal } from '../components/LiveVerificationModal';
 import { TrustWalletTradePlaybook } from '../components/TrustWalletTradePlaybook';
 import { TpSlModeSwitch } from '../components/TpSlModeSwitch';
 import { calcPctFromPrice, calcPriceFromPct, calcRoePct, formatLevelPrice, type TpSlInputMode } from '../lib/tpsl';
@@ -116,6 +117,7 @@ interface AiScanResultItem {
   rrRatio: number;
   thesis: string;
   executed?: boolean;
+  pendingConfirm?: boolean;
   executeNote?: string;
 }
 
@@ -168,6 +170,7 @@ export function OverviewPage({
   );
   const [pendingStartAction, setPendingStartAction] = useState<(() => Promise<void>) | null>(null);
   const [paperResetOpen, setPaperResetOpen] = useState(false);
+  const [closeOpenOnDemoReset, setCloseOpenOnDemoReset] = useState(false);
   const [customPaperInput, setCustomPaperInput] = useState(() =>
     String(Math.round(Number(data.config.custom_paper_balance || data.config.paper_balance || 10000)))
   );
@@ -251,6 +254,7 @@ export function OverviewPage({
     setSimpleModel(deriveModelFromStrategy(data.config.strategy_key || 'ai_autonomous_agent'));
   }, [data.config.strategy_key]);
   const [trustDrawerOpen, setTrustDrawerOpen] = useState(false);
+  const [liveVerifyOpen, setLiveVerifyOpen] = useState(false);
   const [cardModalOpen, setCardModalOpen] = useState(false);
   const [siteTraders, setSiteTraders] = useState<Array<{
     id: string;
@@ -260,15 +264,18 @@ export function OverviewPage({
     roi_30d_pct: number;
     followers_count: number;
     is_following?: boolean;
+    following?: boolean;
   }>>([]);
 
   useEffect(() => {
-    if (simpleModel === 'copy' && siteTraders.length === 0) {
+    const hasCopyEngine =
+      simpleModel === 'copy' || Boolean(data.activeEngine?.activeEngines?.includes('COPY_TRADE'));
+    if (hasCopyEngine && siteTraders.length === 0) {
       apiFetch<{ traders: typeof siteTraders }>('/api/copy-trade/traders')
         .then((res) => setSiteTraders(res.traders || []))
         .catch(() => {});
     }
-  }, [simpleModel, siteTraders.length]);
+  }, [simpleModel, data.activeEngine?.activeEngines, siteTraders.length]);
 
   const [onboardingDismissed, setOnboardingDismissed] = useState(() => {
     try {
@@ -304,17 +311,22 @@ export function OverviewPage({
       });
       setAiScanResults(res.results || []);
       const executedCount = (res.results || []).filter((r) => r.executed).length;
+      const queuedCount = (res.results || []).filter((r) => r.pendingConfirm).length;
       const actionable = (res.results || []).filter((r) => r.action === 'LONG' || r.action === 'SHORT').length;
       toastMsg(
         autoExecute && executedCount > 0
           ? isFa
             ? `${executedCount} معامله هوشمند با AI هم‌اکنون باز شد.`
             : `${executedCount} AI trade(s) executed live.`
-          : isFa
-            ? `اسکن هوش مصنوعی روی ۵ نماد اصلی انجام شد (${actionable} سیگنال فعال کشف شد).`
-            : `AI scan finished across 5 top pairs (${actionable} actionable setups).`
+          : autoExecute && queuedCount > 0
+            ? isFa
+              ? `${queuedCount} سیگنال AI در صف تایید دستی شما قرار گرفت.`
+              : `${queuedCount} AI signal(s) queued for manual confirmation.`
+            : isFa
+              ? `اسکن هوش مصنوعی روی ۵ نماد اصلی انجام شد (${actionable} سیگنال فعال کشف شد).`
+              : `AI scan finished across 5 top pairs (${actionable} actionable setups).`
       );
-      if (autoExecute && executedCount > 0) await onRefresh();
+      if (autoExecute && (executedCount > 0 || queuedCount > 0)) await onRefresh();
     } catch (e) {
       if (e instanceof ApiError && e.status === 403) {
         runWithRiskCheck(async () => {
@@ -430,7 +442,7 @@ export function OverviewPage({
     [data.perpOrders]
   );
   const totalOpenPositionsCount = pb
-    ? pb.totalOpenCount
+    ? (pb.openPositionsCount ?? pb.totalOpenCount ?? (data.openTrades.length + openDexTrades.length + openSmartCopy.length + openPerpOrders.length))
     : data.openTrades.length + openDexTrades.length + openSmartCopy.length + openPerpOrders.length;
 
   const openPnlBreakdown = useMemo(() => {
@@ -586,14 +598,16 @@ export function OverviewPage({
         balance?: number;
         balanceAfter?: number;
         customPaperBalance?: number;
+        closedPaperCount?: number;
         message?: string;
       }>('/api/trading/wallet/reset', {
         method: 'POST',
-        body: JSON.stringify({ balance: clean }),
+        body: JSON.stringify({ balance: clean, closeOpenPaper: closeOpenOnDemoReset }),
       });
       const finalBal = Number(res.balance ?? res.balanceAfter ?? res.customPaperBalance ?? clean);
       setCustomPaperInput(String(finalBal));
       setPaperResetOpen(false);
+      setCloseOpenOnDemoReset(false);
       toastMsg(
         res.message ||
           (isFa
@@ -603,6 +617,32 @@ export function OverviewPage({
       await onRefresh();
     } catch (e) {
       toastMsg(e instanceof Error ? e.message : 'Demo reset failed', true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pendingConfirmSignals = useMemo(
+    () => (data.recentSignals || []).filter((s) => s.status === 'PENDING_CONFIRM'),
+    [data.recentSignals]
+  );
+
+  const handlePendingSignalAction = async (signalId: string, action: 'confirm' | 'dismiss') => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/trading/signals/${signalId}/${action}`, { method: 'POST' });
+      toastMsg(
+        action === 'confirm'
+          ? isFa
+            ? 'سیگنال تایید شد و معامله اجرا گردید'
+            : 'Signal confirmed and trade executed'
+          : isFa
+            ? 'سیگنال رد شد'
+            : 'Signal dismissed'
+      );
+      await onRefresh();
+    } catch (e) {
+      toastMsg(e instanceof Error ? e.message : 'Signal action failed', true);
     } finally {
       setBusy(false);
     }
@@ -621,10 +661,23 @@ export function OverviewPage({
 
   const onReqRiskRef = useRef<() => void>(() => {});
   onReqRiskRef.current = () => {
+    if (activeEngines.length === 0) {
+      toastMsg(
+        isFa
+          ? 'لطفاً ابتدا حداقل یک موتور معاملاتی (مثل هوش مصنوعی یا اسنایپر) را روشن کنید.'
+          : 'Please turn ON at least one trading engine first.',
+        true
+      );
+      return;
+    }
     runWithRiskCheck(async () => {
       await apiFetch('/api/trading/bot/start', {
         method: 'POST',
-        body: JSON.stringify({ scanScope: data.config.scan_scope || 'ALL_MARKET' }),
+        body: JSON.stringify({
+          scanScope: data.config.scan_scope || 'ALL_MARKET',
+          activeEngines,
+          acceptRiskTerms: true,
+        }),
       });
       await onRefresh();
     });
@@ -668,7 +721,7 @@ export function OverviewPage({
       if (applyRecommended) {
         const res = await apiFetch<{ message?: string }>('/api/trading/config/reset-defaults', {
           method: 'POST',
-          body: JSON.stringify({ preset: 'balanced', budgetMode: budgetModeInput, budgetUsd: cleanUsd, budgetPct: cleanPct }),
+          body: JSON.stringify({ preset: currentPresetId, budgetMode: budgetModeInput, budgetUsd: cleanUsd, budgetPct: cleanPct }),
         });
         toastMsg(res.message || (isFa ? 'سقف سرمایه و تنظیمات پویای مدیریت سرمایه اعمال شد' : 'Capital cap & dynamic defaults applied'));
       } else {
@@ -693,7 +746,7 @@ export function OverviewPage({
       const res = await apiFetch<{
         ok: boolean;
         message: string;
-        warningCode?: 'NO_TRUST_WALLET' | 'MIN_BALANCE_10_USD';
+        warningCode?: 'NO_TRUST_WALLET' | 'MIN_BALANCE_10_USD' | 'LIVE_VERIFICATION_REQUIRED';
       }>('/api/trustwallet/execution-mode', {
         method: 'POST',
         body: JSON.stringify({
@@ -702,7 +755,9 @@ export function OverviewPage({
           syncCopyRules: true,
         }),
       });
-      if (res.warningCode) {
+      if (res.warningCode === 'LIVE_VERIFICATION_REQUIRED') {
+        setLiveVerifyOpen(true);
+      } else if (res.warningCode) {
         pushFloatingToast(res.message, 'warn', 5500, {
           label: isFa ? 'اتصال Trust Wallet' : 'Connect Wallet',
           onClick: () => setTrustDrawerOpen(true),
@@ -857,6 +912,9 @@ export function OverviewPage({
         toastMsg(isFa ? 'ربات با موفقیت روشن شد و اسکن زنده آغاز گردید' : 'Bot started — scanning markets');
         await onRefresh();
       } catch (e) {
+        if (e instanceof ApiError && e.code === 'LIVE_VERIFICATION_REQUIRED') {
+          setLiveVerifyOpen(true);
+        }
         toastMsg(e instanceof Error ? e.message : 'Start failed', true);
       } finally {
         setBusy(false);
@@ -1038,8 +1096,8 @@ export function OverviewPage({
         body: JSON.stringify({
           stopLoss: editForm.stopLoss,
           tp1: editForm.tp1,
-          tp2: editForm.tp2 || undefined,
-          tp3: editForm.tp3 || undefined,
+          tp2: editForm.tp2.trim() || null,
+          tp3: editForm.tp3.trim() || null,
         }),
       });
       setEditPos(null);
@@ -1292,7 +1350,7 @@ export function OverviewPage({
             <h3 className="font-display font-bold text-sm sm:text-base text-main">
               {isFa ? 'تراز یکپارچه ۵ موتور سرمایه‌گذاری' : 'Unified 5-Mode Portfolio Accounting'}
             </h3>
-            {pb.isReconciled && (
+            {(pb.reconciliationOk ?? pb.isReconciled) && (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-500/15 text-jade inline-flex items-center gap-1">
                 <CheckCircle2 className="w-3 h-3" />
                 <span>{isFa ? 'تطبیق دقیق حسابداری ✓' : 'Reconciled ✓'}</span>
@@ -1472,6 +1530,15 @@ export function OverviewPage({
 
   const renderSharedModals = () => (
     <>
+      <LiveVerificationModal
+        open={liveVerifyOpen}
+        lang={lang}
+        initialStatus={data.accountVerification}
+        onClose={() => setLiveVerifyOpen(false)}
+        onVerified={async () => {
+          await onRefresh();
+        }}
+      />
       {wizardOpen && (
         <SetupWizardModal
           lang={lang}
@@ -1763,15 +1830,36 @@ export function OverviewPage({
                 <button type="button" onClick={() => void handleConfirmStop(false)} className="btn-gold w-full py-3 rounded-xl text-xs">
                   {isFa ? 'توقف اسکن جدید (بازها بمانند)' : 'Pause Bot Only'}
                 </button>
-                {data.openTrades.length > 0 && (
+                {totalOpenPositionsCount > 0 && (
                   <button type="button" onClick={() => void handleConfirmStop(true)} className="w-full py-3 rounded-xl bg-rose-500 text-white text-xs font-black">
-                    {isFa ? 'توقف و بستن همه معاملات باز' : 'Stop & Close Open Positions'}
+                    {isFa ? `توقف و بستن همه معاملات باز (${totalOpenPositionsCount})` : `Stop & Close Open Positions (${totalOpenPositionsCount})`}
                   </button>
                 )}
                 <button type="button" onClick={() => setStopConfirmOpen(false)} className="btn-ghost w-full py-2.5 rounded-xl text-xs font-bold">
                   {isFa ? 'انصراف' : 'Cancel'}
                 </button>
               </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {trustDrawerOpen &&
+        uiMode === 'pro' &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div dir={isFa ? 'rtl' : 'ltr'} className="fixed inset-0 z-[210] bg-black/75 backdrop-blur-sm grid place-items-center p-4 overflow-y-auto" onClick={() => setTrustDrawerOpen(false)}>
+            <div className="pop-in panel rounded-[28px] w-full max-w-2xl p-5 sm:p-6 space-y-4 border border-sky-500/35 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-center justify-between border-b hairline pb-3">
+                <h3 className="font-display font-bold text-base sm:text-lg text-main flex items-center gap-2">
+                  <WalletLogo wallet="trustwallet" size={22} />
+                  <span>{isFa ? 'اتصال کیف‌پول Trust Wallet (حالت حرفه‌ای)' : 'Connect Trust Wallet'}</span>
+                </h3>
+                <button type="button" onClick={() => setTrustDrawerOpen(false)} className="btn-ghost p-1.5 rounded-xl">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <TrustWalletConnectInline lang={lang} onMsg={toastMsg} onRefresh={onRefresh} />
             </div>
           </div>,
           document.body
@@ -1897,6 +1985,94 @@ export function OverviewPage({
         )}
     </>
   );
+
+  const renderMyAiUntrainedBanner = () => {
+    if (!activeEngines.includes('MY_AI') || data.myAiTrained !== false) return null;
+    return (
+      <div className="rounded-2xl p-3.5 border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-start gap-2.5 text-xs">
+          <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-black text-main">
+              {isFa ? 'هوش مصنوعی شخصی شما هنوز آموزش ندیده است' : 'Your Personal AI has not been trained yet'}
+            </p>
+            <p className="text-[11px] text-sub mt-0.5">
+              {isFa
+                ? 'برای امنیت سرمایه و جلوگیری از ترید تصادفی، «هوش من» تا زمانی که استراتژی خود را آموزش ندهید معامله‌ای باز نمی‌کند.'
+                : 'To protect your capital, My Personal AI skips trading until you teach it your rules.'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onNavigate('myai')}
+          className="btn-gold px-3.5 py-2 rounded-xl text-[11px] font-black shrink-0"
+        >
+          {isFa ? 'آموزش هوش من' : 'Train My AI'}
+        </button>
+      </div>
+    );
+  };
+
+  const renderPendingConfirmSection = () => {
+    if (pendingConfirmSignals.length === 0) return null;
+    return (
+      <section className="panel rounded-[26px] p-4 sm:p-5 border border-amber-500/40 bg-amber-500/8 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Hand className="w-4 h-4 text-amber-400 shrink-0" />
+            <h3 className="font-display font-bold text-sm text-main">
+              {isFa
+                ? `سیگنال‌های در انتظار تایید شما (${pendingConfirmSignals.length})`
+                : `Signals Awaiting Your Confirmation (${pendingConfirmSignals.length})`}
+            </h3>
+          </div>
+          <span className="text-[11px] text-dim font-bold">
+            {isFa ? 'حالت «قبلش بپرسه / تایید دستی» فعال است' : 'Ask-First Confirmation Mode'}
+          </span>
+        </div>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {pendingConfirmSignals.slice(0, 6).map((sig) => (
+            <div key={sig.id} className="surface-card rounded-2xl p-3.5 border hairline flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span dir="ltr" className="font-num font-black text-xs text-main">{sig.symbol}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                      sig.direction === 'LONG' ? 'bg-emerald-500/15 text-profit' : 'bg-rose-500/15 text-loss'
+                    }`}
+                  >
+                    {sig.direction}
+                  </span>
+                </div>
+                <p dir="ltr" className="text-[11px] font-num text-dim mt-0.5 truncate">
+                  Entry: {sig.price}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handlePendingSignalAction(sig.id, 'confirm')}
+                  className="px-3 py-1.5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-[11px] font-black"
+                >
+                  {isFa ? 'تایید' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handlePendingSignalAction(sig.id, 'dismiss')}
+                  className="px-2.5 py-1.5 rounded-xl surface-soft hover:bg-rose-500/15 text-dim hover:text-loss text-[11px] font-black border hairline"
+                >
+                  {isFa ? 'رد' : 'Skip'}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    );
+  };
 
   const renderPreTradeOnboardingBanner = () => {
     if (onboardingGateComplete) return null;
@@ -2160,6 +2336,28 @@ export function OverviewPage({
                 )}
               </div>
               {!hideBal && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                  <span className="px-2.5 py-1 rounded-xl bg-black/25 border border-white/15 text-white/90 inline-flex items-center gap-1">
+                    <span>{isFa ? 'آزاد:' : 'Free:'}</span>
+                    <span dir="ltr" className="font-num font-black text-white">${freeBal.toLocaleString('en-US', { maximumFractionDigits: 2 })}</span>
+                  </span>
+                  <span className="px-2.5 py-1 rounded-xl bg-black/25 border border-white/15 text-white/90 inline-flex items-center gap-1">
+                    <span>{isFa ? 'در معامله:' : 'Locked:'}</span>
+                    <span dir="ltr" className="font-num font-black text-amber-200">${usedBal.toLocaleString('en-US', { maximumFractionDigits: 2 })}</span>
+                  </span>
+                  <span
+                    className={`px-2.5 py-1 rounded-xl bg-black/25 border border-white/15 inline-flex items-center gap-1 ${
+                      unrealized >= 0 ? 'text-emerald-200' : 'text-rose-200'
+                    }`}
+                  >
+                    <span>{isFa ? 'سود/زیان باز:' : 'Unrealized:'}</span>
+                    <span dir="ltr" className="font-num font-black">
+                      {unrealized >= 0 ? `+$${unrealized.toFixed(2)}` : `-$${Math.abs(unrealized).toFixed(2)}`}
+                    </span>
+                  </span>
+                </div>
+              )}
+              {!hideBal && (
                 <div className="flex flex-wrap items-center gap-2 text-xs text-white/90 font-semibold leading-relaxed">
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -2223,6 +2421,21 @@ export function OverviewPage({
                       {isFa ? 'اعمال موجودی دمو' : 'Apply'}
                     </button>
                   </div>
+                  {totalOpenPositionsCount > 0 && (
+                    <label className="flex items-center gap-2 text-[11px] text-amber-200 font-bold cursor-pointer select-none pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={closeOpenOnDemoReset}
+                        onChange={(e) => setCloseOpenOnDemoReset(e.target.checked)}
+                        className="accent-emerald-400 rounded"
+                      />
+                      <span>
+                        {isFa
+                          ? `بستن خودکار ${totalOpenPositionsCount} معامله باز دمو و ریست کامل موجودی`
+                          : `Close ${totalOpenPositionsCount} open demo trade(s) and fully reset balance`}
+                      </span>
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -2340,6 +2553,9 @@ export function OverviewPage({
                       toastMsg(isFa ? `عالی! ربات با ${activeEngines.length} موتور فعال روشن شد` : 'Bot started');
                       await onRefresh();
                     } catch (e) {
+                      if (e instanceof ApiError && e.code === 'LIVE_VERIFICATION_REQUIRED') {
+                        setLiveVerifyOpen(true);
+                      }
                       toastMsg(e instanceof Error ? e.message : 'Start failed', true);
                     } finally {
                       setBusy(false);
@@ -2383,6 +2599,34 @@ export function OverviewPage({
             </div>
           </div>
         </section>
+
+        {/* Unverified Account Banner in LIVE Mode */}
+        {data.config.trading_mode === 'LIVE' && data.accountVerification && !data.accountVerification.verified && (
+          <section className="rounded-[24px] p-4 border border-amber-500/40 bg-amber-500/12 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs leading-relaxed">
+                <p className="font-black text-main">
+                  {isFa
+                    ? 'برای معامله با پول واقعی (LIVE)، ابتدا هویت حساب را تایید کنید'
+                    : 'Verify your account before real-money LIVE trading'}
+                </p>
+                <p className="text-sub text-[11px] mt-0.5">
+                  {isFa
+                    ? 'یک مورد کافی است: کد ۶ رقمی ایمیل، اتصال تلگرام + شماره تماس، یا امضای کیف‌پول. (حساب دمو $10,000 همیشه آزاد است!)'
+                    : 'Complete any 1 option: Email OTP, Telegram + Phone KYC, or Wallet signature. ($10,000 Demo stays unlocked!)'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLiveVerifyOpen(true)}
+              className="btn-gold px-4 py-2 rounded-xl text-xs font-black shrink-0"
+            >
+              {isFa ? 'تایید حساب واقعی' : 'Verify Account'}
+            </button>
+          </section>
+        )}
 
         {/* Expandable Inline Trust Wallet Drawer */}
         {trustDrawerOpen && (
@@ -2557,9 +2801,11 @@ export function OverviewPage({
             })}
           </div>
 
-          {/* Simple Controls for the Chosen Mode */}
+          {/* Simple Controls for Chosen Modes (Always preserves Step 2!) */}
           <div className="pt-4 border-t hairline space-y-4">
-            {simpleModel === 'copy' ? (
+            {renderMyAiUntrainedBanner()}
+
+            {(activeEngines.includes('COPY_TRADE') || simpleModel === 'copy') && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <p className="text-xs font-black text-main">
@@ -2573,8 +2819,26 @@ export function OverviewPage({
                     {isFa ? 'مشاهده ولت‌های نهنگ و تنظیمات بیشتر →' : 'Explore Whale Wallets →'}
                   </button>
                 </div>
+                {siteTraders.length === 0 ? (
+                  <div className="surface-soft rounded-2xl p-3.5 border hairline text-xs text-sub flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {isFa
+                        ? 'هنوز تریدر عمومی پروموت نشده است — می‌توانید از بخش کپی‌ترید ولت‌های نهنگ را رصد و کپی کنید.'
+                        : 'No public site traders promoted yet — explore Whale Wallets in Copy-Trade.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('copy')}
+                      className="px-3 py-1.5 rounded-xl bg-[#0D47A1] text-white text-[11px] font-black shrink-0"
+                    >
+                      {isFa ? 'شروع کپی ولت‌ها' : 'Open Copy-Trade'}
+                    </button>
+                  </div>
+                ) : (
                 <div className="grid sm:grid-cols-3 gap-2.5">
-                  {siteTraders.slice(0, 6).map((t) => (
+                  {siteTraders.slice(0, 6).map((t) => {
+                    const isFollowing = Boolean(t.following ?? t.is_following);
+                    return (
                     <div key={t.id} className="surface-soft rounded-2xl p-3.5 flex items-center justify-between gap-2 border hairline">
                       <div className="min-w-0">
                         <p className="text-xs font-black text-main truncate flex items-center gap-1">
@@ -2591,11 +2855,12 @@ export function OverviewPage({
                         onClick={async () => {
                           setBusy(true);
                           try {
-                            await apiFetch('/api/copy-trade/follow', {
+                            const res = await apiFetch<{ following?: boolean }>('/api/copy-trade/follow', {
                               method: 'POST',
-                              body: JSON.stringify({ traderId: t.id }),
+                              body: JSON.stringify({ traderId: t.id, follow: !isFollowing }),
                             });
-                            setSiteTraders((prev) => prev.map((x) => (x.id === t.id ? { ...x, is_following: !x.is_following } : x)));
+                            const nextFollow = res.following ?? !isFollowing;
+                            setSiteTraders((prev) => prev.map((x) => (x.id === t.id ? { ...x, following: nextFollow, is_following: nextFollow } : x)));
                             toastMsg(isFa ? `وضعیت فالو برای ${t.display_name} بروزرسانی شد` : `Updated ${t.display_name}`);
                             await onRefresh();
                           } catch (e) {
@@ -2605,17 +2870,20 @@ export function OverviewPage({
                           }
                         }}
                         className={`px-3 py-1.5 rounded-xl text-[11px] font-black shrink-0 ${
-                          t.is_following ? 'bg-[#059669] text-white' : 'bg-[#0D47A1] text-white'
+                          isFollowing ? 'bg-[#059669] text-white' : 'bg-[#0D47A1] text-white'
                         }`}
                       >
-                        {t.is_following ? (isFa ? 'فالو شده ✓' : 'Following ✓') : isFa ? 'فالو' : 'Follow'}
+                        {isFollowing ? (isFa ? 'فالو شده ✓' : 'Following ✓') : isFa ? 'فالو' : 'Follow'}
                       </button>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
+                )}
               </div>
-            ) : (
-              <div className="space-y-3">
+            )}
+
+            <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-black text-main">
                     {isFa ? (
@@ -2698,10 +2966,11 @@ export function OverviewPage({
                     </div>
                   </div>
                 )}
-              </div>
-            )}
+            </div>
           </div>
         </section>
+
+        {renderPendingConfirmSection()}
 
         {/* 3. ULTRA-CLEAN OPEN TRADES & HISTORY (PLAIN LANGUAGE WITH TOMAN!) */}
         <section className="panel rounded-[26px] p-5 space-y-4">
@@ -3034,8 +3303,8 @@ export function OverviewPage({
       {renderPreTradeOnboardingBanner()}
 
       {/* 1. Signature Overview Hero + Live Royal Blue & Gold 3D Glass Equity Card */}
-      <section className="grid lg:grid-cols-[1.05fr_1fr] gap-8 items-center">
-        <div>
+      <section className="grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] gap-6 lg:gap-8 items-center">
+        <div className="min-w-0">
           <div className="inline-flex items-center gap-2 panel rounded-full px-4 py-1.5 text-[10px] font-black tracking-[0.12em] mb-4" style={{ color: 'var(--gold-soft)' }}>
             <span className={`h-2 w-2 rounded-full ${isRunning ? 'live-dot bg-jade' : 'live-gold bg-gold'}`} />
             <span>
@@ -3121,35 +3390,35 @@ export function OverviewPage({
             </button>
           </div>
 
-          <div className="mt-7 grid grid-cols-4 gap-2 max-w-lg">
+          <div className="mt-7 grid grid-cols-2 sm:grid-cols-4 gap-2 max-w-lg">
             {[
               { v: `${markets.length || '800+'}`, l: isFa ? 'جفت‌ارز زنده' : 'Pairs' },
               { v: String(totalOpenPositionsCount), l: isFa ? 'معامله باز' : 'Open Now' },
               { v: `${data.stats.winRate.toFixed(0)}%`, l: isFa ? 'وین‌ریت' : 'Win Rate' },
               { v: `${data.config.max_leverage}×`, l: isFa ? 'سقف اهرم' : 'Max Lev' },
             ].map((s) => (
-              <div key={s.l} className="panel rounded-2xl px-2 py-3 text-center">
-                <p dir="ltr" className="font-display font-bold text-lg sm:text-xl tabular" style={{ color: 'var(--gold-soft)' }}>
+              <div key={s.l} className="panel rounded-2xl px-2 py-3 text-center min-w-0">
+                <p dir="ltr" className="font-display font-bold text-lg sm:text-xl tabular truncate" style={{ color: 'var(--gold-soft)' }}>
                   {s.v}
                 </p>
-                <p className="text-[10px] text-dim font-semibold mt-0.5">{s.l}</p>
+                <p className="text-[10px] text-dim font-semibold mt-0.5 truncate">{s.l}</p>
               </div>
             ))}
           </div>
         </div>
 
         {/* Live Royal Blue & Gold 3D Glass Wallet & Equity Card */}
-        <div className="relative">
-          <div className="ios-wallet-card rounded-[28px] p-5 sm:p-6 shadow-2xl space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[10px] font-black tracking-widest text-white/85">
+        <div className="relative min-w-0">
+          <div className="ios-wallet-card rounded-[28px] p-4 sm:p-6 shadow-2xl space-y-4 min-w-0 max-w-full overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 text-[10px] font-black tracking-widest text-white/85 min-w-0">
                 <LiveDot size={7} color={isRunning ? '#10d9a3' : '#fbbf24'} />
                 <WalletLogo wallet="trustwallet" size={16} />
-                <span>{data.config.trading_mode === 'PAPER' ? (isFa ? 'شبیه‌ساز دمو تراست‌ولت' : 'TRUST WALLET SIM') : 'TRUST WALLET LIVE'}</span>
+                <span className="truncate">{data.config.trading_mode === 'PAPER' ? (isFa ? 'شبیه‌ساز دمو تراست‌ولت' : 'TRUST WALLET SIM') : 'TRUST WALLET LIVE'}</span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <div className="inline-flex p-0.5 rounded-xl bg-black/30 backdrop-blur-md border border-white/20 text-[10px] font-black">
+              <div className="flex flex-wrap items-center gap-1.5 max-w-full min-w-0">
+                <div className="inline-flex flex-wrap max-w-full p-0.5 rounded-xl bg-black/30 backdrop-blur-md border border-white/20 text-[10px] font-black">
                   <button
                     type="button"
                     disabled={busy}
@@ -3268,6 +3537,21 @@ export function OverviewPage({
                         {isFa ? 'اعمال' : 'Apply'}
                       </button>
                     </div>
+                    {totalOpenPositionsCount > 0 && (
+                      <label className="flex items-center gap-1.5 text-[10px] text-amber-200 font-bold cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={closeOpenOnDemoReset}
+                          onChange={(e) => setCloseOpenOnDemoReset(e.target.checked)}
+                          className="accent-emerald-400 rounded"
+                        />
+                        <span>
+                          {isFa
+                            ? `بستن ${totalOpenPositionsCount} معامله باز دمو`
+                            : `Close ${totalOpenPositionsCount} open demo trade(s)`}
+                        </span>
+                      </label>
+                    )}
                   </div>
                 )}
               </div>
@@ -3285,6 +3569,28 @@ export function OverviewPage({
 
             {renderBotBudgetCard('glass')}
 
+            {data.config.trading_mode === 'LIVE' && data.accountVerification && !data.accountVerification.verified && (
+              <div className="rounded-2xl bg-amber-500/20 border border-amber-300/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 backdrop-blur-md">
+                <div className="text-xs text-white leading-relaxed">
+                  <strong className="font-black text-amber-200">
+                    {isFa ? 'تایید هویت واقعی (LIVE) تکمیل نشده:' : 'LIVE Verification Pending:'}
+                  </strong>{' '}
+                  <span className="text-white/90">
+                    {isFa
+                      ? 'برای محافظت در برابر حساب‌های جعلی، قبل از اجرای معاملات واقعی یکی از روش‌ها را تایید کنید.'
+                      : 'Complete one verification step (Email OTP, Telegram Phone, or Wallet Signature) to unlock LIVE orders.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLiveVerifyOpen(true)}
+                  className="px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-[11px] font-black shadow-sm hover:opacity-90 transition shrink-0"
+                >
+                  {isFa ? 'تایید فوری حساب' : 'Verify Account'}
+                </button>
+              </div>
+            )}
+
             <div className="h-48 rounded-2xl bg-black/35 backdrop-blur-md border border-white/15 p-2.5">
               <AreaChart
                 values={equitySeries}
@@ -3295,18 +3601,19 @@ export function OverviewPage({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {[
                 { icon: Wallet, l: isFa ? 'موجودی آزاد' : 'Free Cash', v: hideBal ? '•••' : `$${freeBal.toLocaleString('en-US', { minimumFractionDigits: freeBal < 1000 ? 2 : 0, maximumFractionDigits: 2 })}`, cls: 'text-emerald-300' },
-                { icon: Trophy, l: isFa ? 'سود کل' : 'Total PnL', v: data.stats.totalPnl >= 0 ? `+$${data.stats.totalPnl.toFixed(2)}` : `-$${Math.abs(data.stats.totalPnl).toFixed(2)}`, cls: 'text-amber-300' },
-                { icon: ShieldCheck, l: isFa ? 'اهرم فعلی' : 'Max Lev', v: `${data.config.max_leverage}×`, cls: 'text-sky-300' },
+                { icon: Lock, l: isFa ? 'در معامله' : 'Locked', v: hideBal ? '•••' : `$${usedBal.toLocaleString('en-US', { minimumFractionDigits: usedBal > 0 && usedBal < 1000 ? 2 : 0, maximumFractionDigits: 2 })}`, cls: 'text-amber-300' },
+                { icon: Flame, l: isFa ? 'سود/زیان باز' : 'Open uPnL', v: hideBal ? '•••' : (unrealized >= 0 ? `+$${unrealized.toFixed(2)}` : `-$${Math.abs(unrealized).toFixed(2)}`), cls: unrealized >= 0 ? 'text-emerald-300' : 'text-rose-300' },
+                { icon: Trophy, l: isFa ? 'سود کل' : 'Total PnL', v: hideBal ? '•••' : (data.stats.totalPnl >= 0 ? `+$${data.stats.totalPnl.toFixed(2)}` : `-$${Math.abs(data.stats.totalPnl).toFixed(2)}`), cls: 'text-sky-300' },
               ].map((c) => {
                 const Icon = c.icon;
                 return (
-                  <div key={c.l} className="ios-glass-stat rounded-2xl p-3">
-                    <Icon className={`w-4 h-4 mb-1 ${c.cls}`} />
-                    <p dir="ltr" className="font-num font-bold text-sm tabular text-white">{c.v}</p>
-                    <p className="text-[10px] text-white/75 font-semibold mt-0.5">{c.l}</p>
+                  <div key={c.l} className="ios-glass-stat rounded-2xl p-2.5 sm:p-3">
+                    <Icon className={`w-3.5 h-3.5 sm:w-4 sm:h-4 mb-1 ${c.cls}`} />
+                    <p dir="ltr" className="font-num font-bold text-xs sm:text-sm tabular text-white truncate">{c.v}</p>
+                    <p className="text-[10px] text-white/75 font-semibold mt-0.5 truncate">{c.l}</p>
                   </div>
                 );
               })}
@@ -3453,7 +3760,7 @@ export function OverviewPage({
               roundedImg: false,
               code: isFa ? 'شکار لیستینگ' : 'SNIPER',
               title: isFa ? 'اسنایپر لیستینگ و میم‌کوین' : 'New Listing & Meme Sniper',
-              desc: isFa ? 'شکار خودکار ارزهای تازه‌لیست‌شده صرافی‌ها و میم‌کوین‌های انفجاری ایمن DEX.' : 'Auto-snipes fresh CEX listings & safe booming DEX meme tokens.',
+              desc: isFa ? 'شکار خودکار لیستینگ‌های پرجهش بازار و میم‌کوین‌های انفجاری ایمن DEX.' : 'Auto-snipes fresh booming market listings & safe DEX meme tokens.',
               win: 81,
               color: '#f97316',
               onClick: () => void toggleEngineChoice('LISTING_SNIPER'),
@@ -3639,15 +3946,25 @@ export function OverviewPage({
                   </div>
                   <p className="text-[10px] text-dim line-clamp-2">{r.thesis}</p>
                   {(r.action === 'LONG' || r.action === 'SHORT') && (
-                    <div className="flex items-center justify-between pt-1 text-[10px] font-num" dir="ltr">
-                      <span className="text-main">EN ${r.entry} · SL ${r.stopLoss}</span>
-                      <button
-                        type="button"
-                        onClick={() => onSelectTerminalSymbol(r.symbol)}
-                        className="text-[var(--gold)] font-black hover:underline"
-                      >
-                        {isFa ? 'پایانه' : 'Trade'}
-                      </button>
+                    <div className="flex items-center justify-between gap-1.5 pt-1 text-[10px] font-num" dir="ltr">
+                      <span className="text-main truncate">EN ${r.entry} · SL ${r.stopLoss}</span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void executeScanSetupInline(r)}
+                          className="px-2 py-0.5 rounded-md bg-emerald-500/20 hover:bg-emerald-500 text-jade hover:text-white font-black transition"
+                        >
+                          {isFa ? 'اجرا' : 'Exec'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSelectTerminalSymbol(r.symbol)}
+                          className="text-[var(--gold)] font-black hover:underline"
+                        >
+                          {isFa ? 'پایانه' : 'Chart'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -3655,11 +3972,13 @@ export function OverviewPage({
             </div>
           )}
         </div>
+
+        {renderMyAiUntrainedBanner()}
       </section>
 
       {/* 4. Dynamic Capital-Aware Risk Shield Preset + Market Scope */}
-      <section className="grid lg:grid-cols-2 gap-4">
-        <div className="panel rounded-[26px] p-5 space-y-3.5">
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="panel rounded-[26px] p-5 space-y-3.5 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="font-display font-bold text-lg text-main">
@@ -3719,8 +4038,8 @@ export function OverviewPage({
           {renderLeverageControl()}
         </div>
 
-        <div className="panel rounded-[26px] p-5 space-y-4">
-          <div className="flex items-center justify-between">
+        <div className="panel rounded-[26px] p-5 space-y-4 min-w-0">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <h3 className="font-display font-bold text-lg text-main">
               {isFa ? '۳. ارزها، نوع بازار و جهت ربات' : '3. Market Scope & Direction'}
             </h3>
@@ -3833,9 +4152,11 @@ export function OverviewPage({
         </div>
       </section>
 
+      {renderPendingConfirmSection()}
+
       {/* 5. Open Positions (with Inline Edit TP/SL & Reconcile) + Pending Limit Orders + Consensus */}
-      <section className="grid lg:grid-cols-[1fr_300px] gap-4">
-        <div className="panel rounded-[26px] p-5 space-y-4">
+      <section className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
+        <div className="panel rounded-[26px] p-5 space-y-4 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-display font-bold text-lg text-main flex items-center gap-2">
               <Zap className="w-4 h-4 text-jade" />

@@ -23,10 +23,11 @@ import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { getExchangeMarkets, MAJOR_LIQUID_COINS } from '../exchanges/markets.js';
 import { compileTrainedRulesToVisualDef, DEFAULT_TRAINED_RULES, type TrainedAIRules } from '../routes/my-ai.js';
 import { publishSignalBroadcast, publishSignalClosedCard } from '../telegram/publisher.js';
-import { checkLiveFeeEnforcement } from '../services/server-fee.js';
+import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { checkPreTradeOnboardingGate } from './onboarding-gate.js';
 import { parseActiveEnginesFromConfig, type TradingEngineChoice } from './exclusive-engine.js';
 import { reconcileCopyPositionsV2 } from '../dex/smart-copy.js';
+import { atomicCreditPaperBalance, recordPaperWalletLedger } from '../services/paper-wallet.js';
 import { runNewListingAndMemeSniperForUser } from './listing-sniper.js';
 import {
   executeSignalForUser,
@@ -38,6 +39,8 @@ import {
 } from './executor.js';
 
 export class TradingBotCoordinator implements DurableObject {
+  private activeUserTicks = new Map<string, Promise<void>>();
+
   constructor(
     private state: DurableObjectState,
     private env: Env
@@ -260,6 +263,31 @@ export class TradingBotCoordinator implements DurableObject {
       prefetchedCfg?: UserBotConfigRow;
     }
   ) {
+    const existing = this.activeUserTicks.get(userId);
+    if (existing) {
+      await existing.catch(() => {});
+      return;
+    }
+    const tickPromise = this.runUserTickInner(userId, hints).finally(() => {
+      if (this.activeUserTicks.get(userId) === tickPromise) {
+        this.activeUserTicks.delete(userId);
+      }
+    });
+    this.activeUserTicks.set(userId, tickPromise);
+    await tickPromise;
+  }
+
+  private async runUserTickInner(
+    userId: string,
+    hints?: {
+      isBotRunning?: boolean;
+      hasOpenTrades?: boolean;
+      hasOpenCopy?: boolean;
+      hasPendingOrders?: boolean;
+      hasAlerts?: boolean;
+      prefetchedCfg?: UserBotConfigRow;
+    }
+  ) {
     // 1. Only query & reconcile open positions/pending orders when present (or manual /tick trigger)
     if (!hints || hints.hasOpenTrades || hints.hasPendingOrders) {
       await reconcileOpenPositionsForUser(this.env, userId, {
@@ -417,15 +445,17 @@ export class TradingBotCoordinator implements DurableObject {
               entry_price: string;
               current_stop_loss: string;
               tp1: string;
+              initial_quantity?: string;
               remaining_quantity: string;
               margin_used: string;
               realized_pnl: string;
+              fees_paid?: string;
               mode: string;
               market_type?: MarketType;
             }>,
           })
         : this.env.DB.prepare(
-            `SELECT id, symbol, direction, entry_price, current_stop_loss, tp1, remaining_quantity, margin_used, realized_pnl, mode, market_type
+            `SELECT id, symbol, direction, entry_price, current_stop_loss, tp1, initial_quantity, remaining_quantity, margin_used, realized_pnl, fees_paid, mode, market_type
              FROM trades WHERE user_id = ? AND status = 'OPEN'`
           ).bind(userId).all<{
             id: string;
@@ -434,16 +464,20 @@ export class TradingBotCoordinator implements DurableObject {
             entry_price: string;
             current_stop_loss: string;
             tp1: string;
+            initial_quantity: string;
             remaining_quantity: string;
             margin_used: string;
             realized_pnl: string;
+            fees_paid: string;
             mode: string;
             market_type?: MarketType;
           }>(),
       runMyAi
-        ? this.env.DB.prepare(`SELECT name, system_rules_json FROM user_ai_agents WHERE user_id = ? LIMIT 1`)
+        ? this.env.DB.prepare(
+            `SELECT name, training_notes, system_rules_json, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+          )
             .bind(userId)
-            .first<{ name: string; system_rules_json: string }>()
+            .first<{ name: string; training_notes: string; system_rules_json: string; last_trained_at: string | null }>()
             .catch(() => null)
         : Promise.resolve(null),
       runStrategy && cfg.active_custom_strategy_id &&
@@ -454,6 +488,28 @@ export class TradingBotCoordinator implements DurableObject {
             .catch(() => null)
         : Promise.resolve(null),
     ]);
+
+    const myAiTrained = Boolean(
+      prefetchedAgent &&
+        (prefetchedAgent.last_trained_at || String(prefetchedAgent.training_notes || '').trim().length > 0)
+    );
+    let effectiveRunMyAi = runMyAi;
+    if (runMyAi && !myAiTrained) {
+      effectiveRunMyAi = false;
+      const warnKey = `myai_untrained_warn_${userId}`;
+      const lastWarn = (await this.state.storage.get<number>(warnKey)) ?? 0;
+      if (Date.now() - lastWarn > 6 * 3600_000) {
+        await this.state.storage.put(warnKey, Date.now()).catch(() => {});
+        const warnMsg = 'هوش مصنوعی شخصی شما هنوز آموزش ندیده است — در صفحه «هوش من» حداقل یک قانون استراتژی آموزش دهید تا معامله کند.';
+        await logAudit(this.env.DB, userId, 'AI_AGENT', 'WARN', warnMsg).catch(() => {});
+        await this.env.DB.prepare(
+          `UPDATE bot_configs SET last_ai_reason = ? WHERE user_id = ?`
+        ).bind(warnMsg, userId).run().catch(() => {});
+      }
+      if (!runCentralAi && !runStrategy) {
+        return;
+      }
+    }
 
     const openByKey = new Map<string, (typeof openRows.results)[number]>();
     const openSymbols = new Set<string>();
@@ -466,34 +522,38 @@ export class TradingBotCoordinator implements DurableObject {
 
     const symbolsToScan = await this.buildScanBatchForUser(userId, cfg, adapter, openSymbols);
 
-    // Evaluate symbols in parallel chunks of 4 so a 12-coin sweep finishes rapidly
-    for (let i = 0; i < symbolsToScan.length; i += 4) {
-      const chunk = symbolsToScan.slice(i, i + 4);
-      const results = await Promise.all(
-        chunk.map((scanSymbol) => {
-          const openLong = hedgeMode ? openByKey.get(`${scanSymbol}:LONG`) ?? null : openByKey.get(scanSymbol) ?? null;
-          const openShort = hedgeMode ? openByKey.get(`${scanSymbol}:SHORT`) ?? null : openByKey.get(scanSymbol) ?? null;
-          if (!openLong && !openShort && liveOpenCount >= cfg.max_open_positions) {
-            return Promise.resolve(false);
-          }
-          return this.evaluateSymbolForUser(
-            userId,
-            cfg,
-            adapter,
-            scanSymbol,
-            { long: openLong, short: openShort, hedgeMode },
-            liveOpenCount,
-            { centralAi: runCentralAi, myAi: runMyAi, strategy: runStrategy },
-            { agentRow: prefetchedAgent, customStratRow: prefetchedCustomStrat }
-          ).catch(async (err) => {
-            const msg = err instanceof Error ? err.message : 'Scan error';
-            await logAudit(this.env.DB, userId, 'SIGNAL', 'WARN', `خطا در بررسی ${scanSymbol}: ${msg}`, scanSymbol).catch(() => {});
-            return false;
-          });
-        })
-      );
-      for (const opened of results) {
-        if (opened) liveOpenCount++;
+    // Evaluate symbols strictly sequentially for new entries so slot caps, margin budget,
+    // AI throttle, and paper_balance stay 100% atomic and never burst-fill on a single tick.
+    const maxNewEntriesPerTick = Math.max(1, Math.min(2, cfg.max_open_positions));
+    let newEntriesThisTick = 0;
+
+    for (const scanSymbol of symbolsToScan) {
+      const openLong = hedgeMode ? openByKey.get(`${scanSymbol}:LONG`) ?? null : openByKey.get(scanSymbol) ?? null;
+      const openShort = hedgeMode ? openByKey.get(`${scanSymbol}:SHORT`) ?? null : openByKey.get(scanSymbol) ?? null;
+      const hasOpen = Boolean(openLong || openShort);
+
+      if (!hasOpen && (liveOpenCount >= cfg.max_open_positions || newEntriesThisTick >= maxNewEntriesPerTick)) {
+        continue;
+      }
+
+      const opened = await this.evaluateSymbolForUser(
+        userId,
+        cfg,
+        adapter,
+        scanSymbol,
+        { long: openLong, short: openShort, hedgeMode },
+        liveOpenCount,
+        { centralAi: runCentralAi, myAi: effectiveRunMyAi, strategy: runStrategy },
+        { agentRow: prefetchedAgent, customStratRow: prefetchedCustomStrat }
+      ).catch(async (err) => {
+        const msg = err instanceof Error ? err.message : 'Scan error';
+        await logAudit(this.env.DB, userId, 'SIGNAL', 'WARN', `خطا در بررسی ${scanSymbol}: ${msg}`, scanSymbol).catch(() => {});
+        return false;
+      });
+
+      if (opened) {
+        liveOpenCount++;
+        if (!hasOpen) newEntriesThisTick++;
       }
     }
 
@@ -522,9 +582,11 @@ export class TradingBotCoordinator implements DurableObject {
       symbol: string;
       direction: Direction;
       entry_price: string;
+      initial_quantity?: string;
       remaining_quantity: string;
       margin_used: string;
       realized_pnl: string;
+      fees_paid?: string;
       mode: string;
       market_type?: MarketType;
       signal_id?: string | null;
@@ -547,19 +609,40 @@ export class TradingBotCoordinator implements DurableObject {
     const entryPx = Number(openPos.entry_price);
     const qty = Number(openPos.remaining_quantity);
     const pnl = openPos.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-    const totalRealized = Number(openPos.realized_pnl) + pnl - Number(cls.fee);
+    const fee = Number(cls.fee || 0);
+    const totalRealized = Number(openPos.realized_pnl) + pnl - fee;
+    const newFees = Number(openPos.fees_paid || 0) + fee;
 
-    if (openPos.mode === 'PAPER') {
-      const freshCfg = await this.env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-        .bind(userId).first<{ paper_balance: string }>();
-      const restored = Number(freshCfg?.paper_balance ?? cfg.paper_balance) + Number(openPos.margin_used) + pnl - Number(cls.fee);
-      await this.env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-        .bind(restored.toFixed(2), userId).run();
+    const closeUpd = await this.env.DB.prepare(
+      `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = ?, closed_at = datetime('now')
+       WHERE id = ? AND status = 'OPEN'`
+    ).bind(cls.filledPrice, totalRealized.toFixed(4), newFees.toFixed(4), reason, openPos.id).run();
+    if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) {
+      return;
     }
 
-    await this.env.DB.prepare(
-      `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = ?, closed_at = datetime('now') WHERE id = ?`
-    ).bind(cls.filledPrice, totalRealized.toFixed(4), reason, openPos.id).run();
+    if (openPos.mode === 'PAPER') {
+      const initQ = Math.max(1e-9, Number(openPos.initial_quantity || qty));
+      const remMargin = Number(openPos.margin_used) * (qty / initQ);
+      const restored = await atomicCreditPaperBalance(this.env.DB, userId, remMargin + pnl - fee);
+      await recordPaperWalletLedger(this.env.DB, {
+        userId,
+        eventType: 'TRADE_CLOSE',
+        amountUsd: pnl - fee,
+        balanceAfter: restored,
+        note: `${reason} ${openPos.symbol} (${totalRealized >= 0 ? '+' : ''}$${totalRealized.toFixed(2)})`,
+      });
+    }
+
+    await recordProfitShareServerFee(this.env.DB, {
+      userId,
+      tradeId: openPos.id,
+      source: 'PERP_LIVE',
+      symbol: openPos.symbol,
+      mode: openPos.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+      realizedPnlUsd: totalRealized,
+      tradeAmountUsd: Number(openPos.initial_quantity || qty) * entryPx,
+    }).catch(() => {});
 
     await logAudit(
       this.env.DB,
@@ -609,9 +692,11 @@ export class TradingBotCoordinator implements DurableObject {
         entry_price: string;
         current_stop_loss: string;
         tp1: string;
+        initial_quantity?: string;
         remaining_quantity: string;
         margin_used: string;
         realized_pnl: string;
+        fees_paid?: string;
         mode: string;
         market_type?: MarketType;
       } | null;
@@ -622,9 +707,11 @@ export class TradingBotCoordinator implements DurableObject {
         entry_price: string;
         current_stop_loss: string;
         tp1: string;
+        initial_quantity?: string;
         remaining_quantity: string;
         margin_used: string;
         realized_pnl: string;
+        fees_paid?: string;
         mode: string;
         market_type?: MarketType;
       } | null;
@@ -633,7 +720,7 @@ export class TradingBotCoordinator implements DurableObject {
     openCount: number,
     activeScanModes: { centralAi: boolean; myAi: boolean; strategy: boolean },
     prefetched?: {
-      agentRow?: { name: string; system_rules_json: string } | null;
+      agentRow?: { name: string; training_notes?: string | null; system_rules_json: string; last_trained_at?: string | null } | null;
       customStratRow?: { language: CustomStrategyLanguage; code: string } | null;
     }
   ): Promise<boolean> {
@@ -901,24 +988,27 @@ export class TradingBotCoordinator implements DurableObject {
               engineLabel: resolveEngineDisplayLabel('ai_autonomous_agent'),
               reason: decision.thesis,
             };
-            const recentChan = await this.env.DB.prepare(
-              `SELECT id FROM signals
-               WHERE symbol = ? AND direction = ? AND engine_source = 'ai_autonomous_agent'
-                 AND channel_message_id IS NOT NULL AND created_at >= datetime('now', '-20 minutes')
-               ORDER BY created_at DESC LIMIT 1`
-            ).bind(sig.symbol, sig.direction).first<{ id: string }>().catch(() => null);
+            let sigId: string | undefined;
+            if (cfg.trade_execution_mode !== 'MANUAL_CONFIRM') {
+              const recentChan = await this.env.DB.prepare(
+                `SELECT id FROM signals
+                 WHERE symbol = ? AND direction = ? AND engine_source = 'ai_autonomous_agent'
+                   AND channel_message_id IS NOT NULL AND created_at >= datetime('now', '-20 minutes')
+                 ORDER BY created_at DESC LIMIT 1`
+              ).bind(sig.symbol, sig.direction).first<{ id: string }>().catch(() => null);
 
-            let sigId = recentChan?.id;
-            if (!sigId) {
-              sigId = randomId('sig');
-              await publishSignalBroadcast(this.env, {
-                signalId: sigId,
-                signal: sig,
-                source: 'ai_agent',
-                engineKey: 'ai_autonomous_agent',
-                publishToChannel: true,
-                notifySubscribers: false,
-              }).catch(() => {});
+              sigId = recentChan?.id;
+              if (!sigId) {
+                sigId = randomId('sig');
+                await publishSignalBroadcast(this.env, {
+                  signalId: sigId,
+                  signal: sig,
+                  source: 'ai_agent',
+                  engineKey: 'ai_autonomous_agent',
+                  publishToChannel: true,
+                  notifySubscribers: false,
+                }).catch(() => {});
+              }
             }
 
             const execRes = await executeSignalForUser(this.env, userId, sig, {
@@ -928,8 +1018,11 @@ export class TradingBotCoordinator implements DurableObject {
               aiReasoning: decision.thesis,
               marketType,
             });
-            if (execRes.ok) {
+            if (execRes.ok && sigId) {
               await this.env.DB.prepare(`UPDATE signals SET status = 'EXECUTED' WHERE id = ?`).bind(sigId).run();
+              openedAnyOnSymbol = true;
+              if (!(cfg.allow_pyramiding ?? 0)) return true;
+            } else if (execRes.ok) {
               openedAnyOnSymbol = true;
               if (!(cfg.allow_pyramiding ?? 0)) return true;
             }
@@ -962,53 +1055,61 @@ export class TradingBotCoordinator implements DurableObject {
         const agentRow =
           prefetched?.agentRow !== undefined
             ? prefetched.agentRow
-            : await this.env.DB.prepare(`SELECT name, system_rules_json FROM user_ai_agents WHERE user_id = ? LIMIT 1`)
+            : await this.env.DB.prepare(
+                `SELECT name, training_notes, system_rules_json, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+              )
                 .bind(userId)
-                .first<{ name: string; system_rules_json: string }>()
+                .first<{ name: string; training_notes: string; system_rules_json: string; last_trained_at: string | null }>()
                 .catch(() => null);
-        if (agentRow) {
-          let rules: TrainedAIRules = DEFAULT_TRAINED_RULES;
-          try {
-            rules = { ...DEFAULT_TRAINED_RULES, ...(JSON.parse(agentRow.system_rules_json || '{}') as Partial<TrainedAIRules>) };
-          } catch {
-            rules = DEFAULT_TRAINED_RULES;
-          }
-          const visualDef = compileTrainedRulesToVisualDef(rules, agentRow.name);
-          const evalRes = evaluateCustomStrategy('visual', JSON.stringify(visualDef), ltfClosed, cfg.entry_timeframe);
-          if (evalRes.valid) outputs = evalRes.signals;
-        }
-      } else if (
-        (effectiveStratKey === 'custom_pine' ||
-          effectiveStratKey === 'custom_python' ||
-          effectiveStratKey === 'custom_visual') &&
-        cfg.active_custom_strategy_id
-      ) {
-        const customRow =
-          prefetched?.customStratRow !== undefined
-            ? prefetched.customStratRow
-            : await this.env.DB.prepare(`SELECT language, code FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`)
-                .bind(cfg.active_custom_strategy_id, userId)
-                .first<{ language: CustomStrategyLanguage; code: string }>();
-
-        if (customRow?.code) {
-          const evalRes = evaluateCustomStrategy(customRow.language, customRow.code, ltfClosed, cfg.entry_timeframe);
-          if (evalRes.valid) outputs = evalRes.signals;
-        }
-      }
-
-      if (outputs.length === 0) {
-        outputs = computeStrategySignals(
-          effectiveStratKey,
-          ltfClosed,
-          htfClosed,
-          cfg.entry_timeframe,
-          cfg.higher_timeframe,
-          {
-            kbosParams,
-            mixerWeights,
-            mixerThreshold: cfg.mixer_threshold ?? 65,
-          }
+        const rowTrained = Boolean(
+          agentRow && (agentRow.last_trained_at || String(agentRow.training_notes || '').trim().length > 0)
         );
+        if (!agentRow || !rowTrained) {
+          continue;
+        }
+        let rules: TrainedAIRules = DEFAULT_TRAINED_RULES;
+        try {
+          rules = { ...DEFAULT_TRAINED_RULES, ...(JSON.parse(agentRow.system_rules_json || '{}') as Partial<TrainedAIRules>) };
+        } catch {
+          rules = DEFAULT_TRAINED_RULES;
+        }
+        const visualDef = compileTrainedRulesToVisualDef(rules, agentRow.name);
+        const evalRes = evaluateCustomStrategy('visual', JSON.stringify(visualDef), ltfClosed, cfg.entry_timeframe);
+        if (evalRes.valid) outputs = evalRes.signals;
+      } else {
+        if (
+          (effectiveStratKey === 'custom_pine' ||
+            effectiveStratKey === 'custom_python' ||
+            effectiveStratKey === 'custom_visual') &&
+          cfg.active_custom_strategy_id
+        ) {
+          const customRow =
+            prefetched?.customStratRow !== undefined
+              ? prefetched.customStratRow
+              : await this.env.DB.prepare(`SELECT language, code FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`)
+                  .bind(cfg.active_custom_strategy_id, userId)
+                  .first<{ language: CustomStrategyLanguage; code: string }>();
+
+          if (customRow?.code) {
+            const evalRes = evaluateCustomStrategy(customRow.language, customRow.code, ltfClosed, cfg.entry_timeframe);
+            if (evalRes.valid) outputs = evalRes.signals;
+          }
+        }
+
+        if (outputs.length === 0) {
+          outputs = computeStrategySignals(
+            effectiveStratKey,
+            ltfClosed,
+            htfClosed,
+            cfg.entry_timeframe,
+            cfg.higher_timeframe,
+            {
+              kbosParams,
+              mixerWeights,
+              mixerThreshold: cfg.mixer_threshold ?? 65,
+            }
+          );
+        }
       }
 
       const lastBarKey = `last_signal_ts_${userId}_${modeKind}_${scanSymbol}`;
@@ -1016,17 +1117,14 @@ export class TradingBotCoordinator implements DurableObject {
       const currentClose = ltfClosed[ltfClosed.length - 1]!.close;
 
       let latest = outputs[outputs.length - 1];
-      if ((!latest || latest.signal === 'NONE') && !lastProcessed && outputs.length >= 6) {
-        for (let lookback = 2; lookback <= 6; lookback++) {
-          const cand = outputs[outputs.length - lookback];
-          if (cand && cand.signal !== 'NONE' && cand.price > 0 && cand.stopLoss && cand.tp1) {
-            const driftPct = Math.abs(currentClose - cand.price) / cand.price;
-            const slValid = cand.signal === 'LONG' ? currentClose > cand.stopLoss : currentClose < cand.stopLoss;
-            const tp1NotHit = cand.signal === 'LONG' ? currentClose < cand.tp1 : currentClose > cand.tp1;
-            if (driftPct <= 0.015 && slValid && tp1NotHit) {
-              latest = cand;
-              break;
-            }
+      if ((!latest || latest.signal === 'NONE') && !lastProcessed && outputs.length >= 3) {
+        const cand = outputs[outputs.length - 2];
+        if (cand && cand.signal !== 'NONE' && cand.price > 0 && cand.stopLoss && cand.tp1) {
+          const driftPct = Math.abs(currentClose - cand.price) / cand.price;
+          const slValid = cand.signal === 'LONG' ? currentClose > cand.stopLoss : currentClose < cand.stopLoss;
+          const tp1NotHit = cand.signal === 'LONG' ? currentClose < cand.tp1 : currentClose > cand.tp1;
+          if (driftPct <= 0.008 && slValid && tp1NotHit) {
+            latest = cand;
           }
         }
       }
@@ -1086,7 +1184,7 @@ export class TradingBotCoordinator implements DurableObject {
         effectiveStratKey === 'custom_visual';
 
       let sigId: string | undefined;
-      if (!isPersonalCustom) {
+      if (!isPersonalCustom && cfg.trade_execution_mode !== 'MANUAL_CONFIRM') {
         const recentChan = await this.env.DB.prepare(
           `SELECT id FROM signals
            WHERE symbol = ? AND direction = ? AND engine_source = ?

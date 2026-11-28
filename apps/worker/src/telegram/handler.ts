@@ -8,11 +8,12 @@ import {
 import { generateSupportAIReply, getPlatformAISummary, resolveAIEnsemble, runAutonomousAITrader } from '../ai/providers.js';
 import {
   ensureUserDefaults,
+  invalidateAuthUserCache,
   resolveAuthProviderToggles,
   resolveEffectiveReferralCode,
   syncTelegramAvatarForUser,
 } from '../auth.js';
-import { encryptVaultJson, generateReferralCode, hashPassword, hmacSha256Hex, maskSecret, randomId, sha256Hex } from '../crypto.js';
+import { encryptVaultJson, generateReferralCode, hashPassword, hmacSha256Hex, maskSecret, randomId, resolveCardHmacSecret, sha256Hex } from '../crypto.js';
 import {
   annotateRoutesWithLivePools,
   buildMultiDappRoutes,
@@ -30,13 +31,19 @@ import {
   type TradingEngineChoice,
 } from '../engine/exclusive-engine.js';
 import { executeSignalForUser, resolveUserCapitalSummary, type UserBotConfigRow } from '../engine/executor.js';
-import { discoverListingAndBoomCandidates } from '../engine/listing-sniper.js';
+import { discoverListingAndBoomCandidates, executeSniperBuyForCandidate } from '../engine/listing-sniper.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import type { AuthUser, Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
 import { DEFAULT_TRAINED_RULES, extractRulesFromConversation, type TrainedAIRules } from '../routes/my-ai.js';
-import { buildVerifiedCardCanonicalPayload } from '../routes/trading.js';
+import { buildVerifiedCardCanonicalPayload, invalidateLiveTicksCache } from '../routes/trading.js';
+import {
+  atomicCreditPaperBalance,
+  atomicDebitPaperBalance,
+  recordPaperWalletLedger,
+  runWithUserExecutionLock,
+} from '../services/paper-wallet.js';
 import {
   buildTokenDisplayIconUrl,
   listUnifiedClosedTrades,
@@ -62,6 +69,8 @@ import {
   getUserServerFeeSummary,
   SERVER_PROFIT_FEE_PCT,
 } from '../services/server-fee.js';
+import { settleDebtFirstThenCredit } from '../services/treasury.js';
+import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { computeUnifiedPortfolioAccounting } from '../services/portfolio-accounting.js';
 import { getFounderProfile } from '../services/founder-profile.js';
 import { syncAutoTopSiteTraders } from '../services/site-traders.js';
@@ -365,6 +374,7 @@ interface ProvisionedUserRow {
   trust_wallet_ton?: string | null;
   ui_mode?: string | null;
   extension_api_key?: string | null;
+  risk_terms_accepted_at?: string | null;
 }
 
 function getUserUiMode(user: ProvisionedUserRow): 'simple' | 'pro' {
@@ -454,6 +464,13 @@ async function startBotOneClickForTelegram(params: {
     }>();
 
   if (cfg?.trading_mode === 'LIVE') {
+    const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+    if (!verifyGate.ok) {
+      return {
+        ok: false,
+        text: `🔐 ${verifyGate.errorFa}`,
+      };
+    }
     const readiness = await getTrustWalletLiveTotalUsd(env.DB, user.id);
     if (!readiness.hasWallet) {
       return {
@@ -593,6 +610,28 @@ async function runInstantAiAutoTradeForTelegram(params: {
   const cfg = await env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?')
     .bind(user.id)
     .first<UserBotConfigRow>();
+  if (cfg?.trading_mode === 'LIVE') {
+    const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+    if (!verifyGate.ok) {
+      return {
+        ok: false,
+        text: `🔐 ${verifyGate.errorFa}`,
+      };
+    }
+    const readiness = await getTrustWalletLiveTotalUsd(env.DB, user.id);
+    if (!readiness.hasWallet) {
+      return {
+        ok: false,
+        text: '⚠️ حساب شما روی حالت **واقعی (Trust Wallet)** است اما هنوز کیف‌پول Trust Wallet متصل نکرده‌اید.\nابتدا آدرس کیف‌پول خود را متصل کنید یا حالت حساب را به «دمو آزمایشی» تغییر دهید.',
+      };
+    }
+    if (!readiness.meetsMinimum) {
+      return {
+        ok: false,
+        text: `⚠️ موجودی Trust Wallet شما ($${readiness.totalUsd.toFixed(2)}) کمتر از حداقل $${readiness.minRequiredUsd} است. موجودی را شارژ کنید یا حالت حساب را به دمو تغییر دهید.`,
+      };
+    }
+  }
   const tf: Timeframe = cfg?.entry_timeframe ?? '15m';
   const htf: Timeframe = cfg?.higher_timeframe ?? '1h';
   const marketType: MarketType = cfg?.market_type ?? 'FUTURES';
@@ -717,27 +756,43 @@ async function getOrProvisionTelegramUser(
   options?: { allowLinkBypass?: boolean; ownerId?: string }
 ): Promise<ProvisionedUserRow | null> {
   const tgId = String(tgUser.id);
+  const pseudoEmail = `tg_${tgId}@telegram.dollarino.local`;
   const ownerId = options?.ownerId ?? (await resolveOwnerTelegramId(env));
   const isConfiguredOwner = Boolean(ownerId && tgId === ownerId);
 
   let row = await env.DB.prepare(
     `SELECT id, email, username, role, is_blocked, telegram_state, telegram_admin_perms, admin_panel_last_active_at,
             wallet_balance_usdt, phone_number, phone_verified, trust_wallet_address, trust_wallet_tron, trust_wallet_solana, trust_wallet_ton,
-            ui_mode, extension_api_key
-     FROM users WHERE telegram_id = ?`
-  ).bind(tgId).first<ProvisionedUserRow>();
+            ui_mode, extension_api_key, risk_terms_accepted_at, telegram_id
+     FROM users WHERE telegram_id = ? OR LOWER(email) = LOWER(?) LIMIT 1`
+  ).bind(tgId, pseudoEmail).first<ProvisionedUserRow & { telegram_id?: string | null }>();
+
+  if (row && !row.telegram_id) {
+    await env.DB.prepare(`UPDATE users SET telegram_id = ? WHERE id = ?`).bind(tgId, row.id).run().catch(() => {});
+  }
 
   if (!row) {
     if (!isConfiguredOwner && !options?.allowLinkBypass) {
       const toggles = await resolveAuthProviderToggles(env.DB);
-      if (!toggles.telegramAuthEnabled) {
+      let tgAuthEnabled = toggles.telegramAuthEnabled;
+      if (!tgAuthEnabled) {
+        const directFlag = await env.DB.prepare(
+          `SELECT value FROM system_settings WHERE key = 'auth_telegram_enabled' LIMIT 1`
+        )
+          .first<{ value: string }>()
+          .catch(() => null);
+        if (directFlag?.value === 'true') {
+          tgAuthEnabled = true;
+          invalidateSettingsCache(env.DB);
+        }
+      }
+      if (!tgAuthEnabled) {
         return null;
       }
     }
     const id = randomId('usr');
     const role = isConfiguredOwner ? 'owner' : 'user';
     const username = tgUser.username || tgUser.first_name || `tg_${tgId}`;
-    const pseudoEmail = `tg_${tgId}@telegram.dollarino.local`;
     const pwd = await hashPassword(randomId('pwd'));
     const myRefCode = generateReferralCode();
 
@@ -767,6 +822,7 @@ async function getOrProvisionTelegramUser(
       trust_wallet_ton: null,
       ui_mode: 'simple',
       extension_api_key: null,
+      risk_terms_accepted_at: null,
     };
   } else {
     if (isConfiguredOwner && row.role !== 'owner') {
@@ -806,8 +862,8 @@ async function applyLinkCodeForUser(
 ): Promise<{ ok: boolean; message: string }> {
   const code = rawCode.trim().toUpperCase();
   const webUser = await env.DB.prepare(
-    `SELECT id, username, telegram_link_expires_at FROM users WHERE telegram_link_code = ?`
-  ).bind(code).first<{ id: string; username: string; telegram_link_expires_at: string | null }>();
+    `SELECT id, username, role, telegram_id, telegram_link_expires_at FROM users WHERE telegram_link_code = ?`
+  ).bind(code).first<{ id: string; username: string; role?: string; telegram_id: string | null; telegram_link_expires_at: string | null }>();
 
   if (!webUser) {
     return { ok: false, message: '❌ کد اتصال نامعتبر است. لطفاً از پنل وب یک کد جدید بسازید.' };
@@ -817,9 +873,15 @@ async function applyLinkCodeForUser(
   }
 
   if (webUser.id !== currentUserId) {
-    const oldRow = await env.DB.prepare(
-      `SELECT phone_number, phone_verified, phone_verified_at FROM users WHERE id = ?`
-    ).bind(currentUserId).first<{ phone_number: string | null; phone_verified: number; phone_verified_at: string | null }>();
+    if (webUser.telegram_id && webUser.telegram_id !== String(tgUser.id)) {
+      return { ok: false, message: '⛔️ این حساب وب هم‌اکنون به یک اکانت تلگرام دیگر متصل است. برای امنیت بیشتر، ابتدا اتصال قبلی را از پنل وب قطع کنید.' };
+    }
+    const curUser = await env.DB.prepare(
+      `SELECT role, phone_number, phone_verified, phone_verified_at FROM users WHERE id = ?`
+    ).bind(currentUserId).first<{ role?: string; phone_number: string | null; phone_verified: number; phone_verified_at: string | null }>();
+    if ((curUser?.role === 'owner' || curUser?.role === 'admin') && webUser.role !== curUser.role) {
+      return { ok: false, message: '⛔️ جابجایی اتصال تلگرام بین اکانت مدیریتی و اکانت عادی مجاز نیست.' };
+    }
     await env.DB.prepare(`UPDATE users SET telegram_id = NULL WHERE id = ?`).bind(currentUserId).run();
     await env.DB.prepare(
       `UPDATE users
@@ -833,13 +895,16 @@ async function applyLinkCodeForUser(
       String(tgUser.id),
       tgUser.username ?? null,
       tgUser.first_name ?? null,
-      oldRow?.phone_number ?? null,
-      oldRow?.phone_verified ?? 0,
-      oldRow?.phone_verified_at ?? null,
+      curUser?.phone_number ?? null,
+      curUser?.phone_verified ?? 0,
+      curUser?.phone_verified_at ?? null,
       webUser.id
     ).run();
+    invalidateAuthUserCache(env.DB, currentUserId);
+    invalidateAuthUserCache(env.DB, webUser.id);
   } else {
     await env.DB.prepare(`UPDATE users SET telegram_link_code = NULL, telegram_link_expires_at = NULL WHERE id = ?`).bind(webUser.id).run();
+    invalidateAuthUserCache(env.DB, webUser.id);
   }
 
   return { ok: true, message: `✅ حساب تلگرام شما با موفقیت به اکانت وب «${webUser.username}» متصل شد!` };
@@ -912,6 +977,9 @@ async function showAccountCard(env: Env, bot: TelegramBotClient, chatId: string 
   });
 
   const kb: InlineKeyboardButton[][] = [
+    ...(!user.phone_verified
+      ? [[{ text: '📱 تایید شماره تماس برای حساب واقعی (LIVE)', callback_data: 'tg_verify_phone', style: 'success' as const }]]
+      : []),
     [
       { text: '💰 کارمزد ۳٪ سود (رایگان)', callback_data: 'sub_menu', style: 'success' },
       { text: '📡 آلرت رایگان TradingView', callback_data: 'tg_tv_alerts', style: 'primary' },
@@ -1652,8 +1720,8 @@ async function showSimplePositionsAndAccounting(
       `SELECT id, token_symbol, chain_id, amount_usd FROM dex_trades WHERE user_id = ? AND status = 'OPEN' ORDER BY created_at DESC LIMIT 4`
     ).bind(user.id).all<{ id: string; token_symbol: string; chain_id: string; amount_usd: number }>().catch(() => ({ results: [] })),
     env.DB.prepare(
-      `SELECT id, token_symbol, trader_label, execution_mode, entry_amount_usd FROM copy_positions_v2 WHERE user_id = ? AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 4`
-    ).bind(user.id).all<{ id: string; token_symbol: string; trader_label: string; execution_mode: string; entry_amount_usd: number }>().catch(() => ({ results: [] })),
+      `SELECT id, token_symbol, trader_label, execution_mode, margin_usd FROM copy_positions_v2 WHERE user_id = ? AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 4`
+    ).bind(user.id).all<{ id: string; token_symbol: string; trader_label: string; execution_mode: string; margin_usd: number }>().catch(() => ({ results: [] })),
   ]);
 
   const modes = pb?.modes;
@@ -1670,13 +1738,13 @@ async function showSimplePositionsAndAccounting(
 
   const openLines: string[] = [];
   for (const t of openCex.results) {
-    openLines.push(`• [CEX] **${t.symbol}** (${t.direction} ${t.leverage}x) — مارجین $${Number(t.margin_used || 0).toFixed(1)}`);
+    openLines.push(`• [FUTURES] **${t.symbol}** (${t.direction} ${t.leverage}x) — مارجین $${Number(t.margin_used || 0).toFixed(1)}`);
   }
   for (const t of openDex.results) {
     openLines.push(`• [DEX] **${t.token_symbol}** (${t.chain_id}) — $${Number(t.amount_usd || 0).toFixed(1)}`);
   }
   for (const t of openCopy.results) {
-    openLines.push(`• [COPY] **${t.token_symbol}** (${t.trader_label}${t.execution_mode === 'PAPER_SIMULATOR' ? ' · دمو' : ''}) — $${Number(t.entry_amount_usd || 0).toFixed(1)}`);
+    openLines.push(`• [COPY] **${t.token_symbol}** (${t.trader_label}${t.execution_mode === 'PAPER_SIMULATOR' ? ' · دمو' : ''}) — $${Number(t.margin_usd || 0).toFixed(1)}`);
   }
 
   const text =
@@ -1689,7 +1757,7 @@ async function showSimplePositionsAndAccounting(
     { text: `❌ بستن ${t.symbol} (${t.direction})`, callback_data: `close_pos:${t.id}`, style: 'danger' as const },
   ]);
   if (openCex.results.length > 0) {
-    kb.push([{ text: '🛑 بستن همه معاملات باز (CEX)', callback_data: 'tg_close_all_confirm', style: 'danger' }]);
+    kb.push([{ text: '🛑 بستن همه معاملات باز (فیوچرز/استراتژی)', callback_data: 'tg_close_all_confirm', style: 'danger' }]);
   }
   kb.push([
     { text: '📊 صدور کارت سود', callback_data: 'tg_profit_card', style: 'primary' },
@@ -2052,7 +2120,7 @@ async function issueAndPublishTelegramProfitCard(
     tradesHash,
     issuedAt,
   });
-  const sig = await hmacSha256Hex(canonical, env.SESSION_JWT_SECRET || env.MASTER_ENCRYPTION_KEY || 'dollarino-card-hmac-secret');
+  const sig = await hmacSha256Hex(canonical, resolveCardHmacSecret(env));
   const resolvedSource = single ? single.tradeSource : 'ALL';
 
   await env.DB.prepare(
@@ -2339,38 +2407,101 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       const parts = data.split(':');
       const posId = parts[1] || '';
       const act = parts[2] || '';
-      const pos = await env.DB.prepare(
+      const prePos = await env.DB.prepare(
         `SELECT * FROM copy_positions_v2 WHERE id = ? AND user_id = ? LIMIT 1`
       )
         .bind(posId, user.id)
         .first<CopyPositionV2Row>()
         .catch(() => null);
 
-      if (!pos) {
+      if (!prePos) {
         await bot.answerCallbackQuery(cq.id, 'پوزیشن یافت نشد یا دسترسی ندارید.', true);
         return { ok: true };
       }
 
-      if (act === 'CONFIRM') {
-        await env.DB.prepare(`UPDATE copy_positions_v2 SET status = 'OPEN' WHERE id = ?`).bind(posId).run();
+      let liveSellPx = Number(prePos.current_price_usd || prePos.entry_price_usd);
+      if (act === 'SELL100') {
+        const pools = await getDexTokenPools(prePos.chain_id, prePos.token_address).catch(() => []);
+        const px = Number(pools[0]?.priceUsd || 0);
+        if (Number.isFinite(px) && px > 0) liveSellPx = px;
+      }
+
+      const resOutcome = await runWithUserExecutionLock(user.id, async () => {
+        const pos = await env.DB.prepare(
+          `SELECT * FROM copy_positions_v2 WHERE id = ? AND user_id = ? LIMIT 1`
+        )
+          .bind(posId, user.id)
+          .first<CopyPositionV2Row>()
+          .catch(() => null);
+        if (!pos) return { code: 'NOT_FOUND' as const };
+
+        if (act === 'CONFIRM') {
+          if (pos.status !== 'PENDING_TRUST_SIGN') {
+            return { code: 'INVALID_STATE' as const, pos };
+          }
+          const upd = await env.DB.prepare(
+            `UPDATE copy_positions_v2 SET status = 'OPEN' WHERE id = ? AND user_id = ? AND status = 'PENDING_TRUST_SIGN'`
+          )
+            .bind(posId, user.id)
+            .run();
+          if (!upd.meta?.changes || upd.meta.changes < 1) {
+            return { code: 'INVALID_STATE' as const, pos };
+          }
+          invalidateLiveTicksCache(env.DB, user.id);
+          return { code: 'CONFIRMED' as const, pos };
+        }
+
+        if (act === 'DISMISS') {
+          if (pos.status !== 'PENDING_TRUST_SIGN') {
+            return { code: 'INVALID_STATE' as const, pos };
+          }
+          const upd = await env.DB.prepare(
+            `UPDATE copy_positions_v2 SET status = 'CLOSED', remaining_pct = 0, closed_at = datetime('now'), ai_guard_note = 'لغو از تلگرام' WHERE id = ? AND user_id = ? AND status = 'PENDING_TRUST_SIGN'`
+          )
+            .bind(posId, user.id)
+            .run();
+          if (!upd.meta?.changes || upd.meta.changes < 1) {
+            return { code: 'INVALID_STATE' as const, pos };
+          }
+          await env.DB.prepare(
+            `UPDATE copy_follow_rules SET used_margin_usd = MAX(0, used_margin_usd - ?), updated_at = datetime('now') WHERE id = ?`
+          )
+            .bind(pos.margin_usd, pos.rule_id)
+            .run();
+          invalidateLiveTicksCache(env.DB, user.id);
+          return { code: 'DISMISSED' as const, pos };
+        }
+
+        if (act === 'SELL100') {
+          if (pos.status !== 'OPEN') {
+            return { code: 'INVALID_STATE' as const, pos };
+          }
+          await closeCopyPositionV2(env, pos, liveSellPx, 'Telegram Emergency Close');
+          invalidateLiveTicksCache(env.DB, user.id);
+          return { code: 'SOLD' as const, pos };
+        }
+
+        return { code: 'NOOP' as const, pos };
+      });
+
+      if (resOutcome.code === 'NOT_FOUND') {
+        await bot.answerCallbackQuery(cq.id, 'پوزیشن یافت نشد یا دسترسی ندارید.', true);
+      } else if (resOutcome.code === 'INVALID_STATE') {
+        await bot.answerCallbackQuery(cq.id, 'این سفارش قبلاً پردازش یا بسته شده است.', true);
+      } else if (resOutcome.code === 'CONFIRMED') {
         await bot.answerCallbackQuery(cq.id, '✅ پوزیشن کپی‌ترید تایید و فعال شد!', true);
         if (msgId) {
-          await bot.editMessageText(chatId, msgId, `✅ **پوزیشن ${pos.token_symbol} تایید شد و تحت رصد TP/SL دلارینو قرار گرفت.**\nمارجین اختصاصی: $${pos.margin_usd}`).catch(() => {});
+          await bot.editMessageText(chatId, msgId, `✅ **پوزیشن ${resOutcome.pos.token_symbol} تایید شد و تحت رصد TP/SL دلارینو قرار گرفت.**\nمارجین اختصاصی: $${resOutcome.pos.margin_usd}`).catch(() => {});
         }
-      } else if (act === 'DISMISS') {
-        await env.DB.batch([
-          env.DB.prepare(`UPDATE copy_positions_v2 SET status = 'CLOSED', remaining_pct = 0, closed_at = datetime('now'), ai_guard_note = 'لغو از تلگرام' WHERE id = ?`).bind(posId),
-          env.DB.prepare(`UPDATE copy_follow_rules SET used_margin_usd = MAX(0, used_margin_usd - ?) WHERE id = ?`).bind(pos.margin_usd, pos.rule_id),
-        ]);
+      } else if (resOutcome.code === 'DISMISSED') {
         await bot.answerCallbackQuery(cq.id, '❌ لغو شد و مارجین به باکس تریدر برگشت.', true);
         if (msgId) {
-          await bot.editMessageText(chatId, msgId, `❌ **ورود ${pos.token_symbol} لغو شد** و مارجین آزاد گردید.`).catch(() => {});
+          await bot.editMessageText(chatId, msgId, `❌ **ورود ${resOutcome.pos.token_symbol} لغو شد** و مارجین آزاد گردید.`).catch(() => {});
         }
-      } else if (act === 'SELL100') {
-        await closeCopyPositionV2(env, pos, Number(pos.current_price_usd || pos.entry_price_usd), 'Telegram Emergency Close');
+      } else if (resOutcome.code === 'SOLD') {
         await bot.answerCallbackQuery(cq.id, '💸 پوزیشن ۱۰۰٪ بسته شد!', true);
         if (msgId) {
-          await bot.editMessageText(chatId, msgId, `💸 **پوزیشن ${pos.token_symbol} با موفقیت بسته شد** و مارجین آزاد گردید.`).catch(() => {});
+          await bot.editMessageText(chatId, msgId, `💸 **پوزیشن ${resOutcome.pos.token_symbol} با موفقیت بسته شد** و مارجین آزاد گردید.`).catch(() => {});
         }
       }
       return { ok: true };
@@ -2428,6 +2559,16 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
     if (data.startsWith('tg_onboard_mode:')) {
       const modeChoice = data.split(':')[1] === 'LIVE' ? 'LIVE' : 'PAPER';
+      if (modeChoice === 'LIVE') {
+        const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+        if (!verifyGate.ok) {
+          await bot.answerCallbackQuery(cq.id, '🔐 برای انتخاب حساب واقعی ابتدا هویت حساب (ایمیل، شماره تماس ربات یا امضای ولت) را تایید کنید.', true);
+          await bot.sendMessage(chatId, `🔐 ${verifyGate.errorFa}`, {
+            replyKeyboard: !user.phone_verified ? contactVerificationKeyboard() : undefined,
+          });
+          return { ok: true };
+        }
+      }
       await env.DB.prepare(
         `UPDATE bot_configs SET trading_mode = ?, trading_mode_selected = 1, updated_at = datetime('now') WHERE user_id = ?`
       )
@@ -2599,23 +2740,45 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
     if (data.startsWith('sub_pay_wallet:')) {
       const subId = data.slice('sub_pay_wallet:'.length);
-      const sub = await env.DB.prepare(
-        `SELECT s.id, s.plan_code, s.amount_usd, p.duration_days, p.name_fa FROM user_subscriptions s LEFT JOIN subscription_plans p ON p.code = s.plan_code WHERE s.id = ? AND s.user_id = ? AND s.status = 'PENDING_REVIEW'`
-      ).bind(subId, user.id).first<{ id: string; plan_code: string; amount_usd: number; duration_days?: number; name_fa?: string }>();
-      if (!sub || Number(user.wallet_balance_usdt ?? 0) < sub.amount_usd) {
-        await bot.answerCallbackQuery(cq.id, 'موجودی کیف پول کافی نیست!', true);
+      const payRes = await runWithUserExecutionLock(user.id, async () => {
+        const sub = await env.DB.prepare(
+          `SELECT s.id, s.plan_code, s.amount_usd, p.duration_days, p.name_fa FROM user_subscriptions s LEFT JOIN subscription_plans p ON p.code = s.plan_code WHERE s.id = ? AND s.user_id = ? AND s.status = 'PENDING_REVIEW'`
+        ).bind(subId, user.id).first<{ id: string; plan_code: string; amount_usd: number; duration_days?: number; name_fa?: string }>();
+        if (!sub || sub.amount_usd <= 0) {
+          return { ok: false as const, msg: 'فاکتور در انتظار پرداخت یافت نشد!' };
+        }
+        const debit = await env.DB.prepare(
+          `UPDATE users
+           SET wallet_balance_usdt = wallet_balance_usdt - ?,
+               fee_prepaid_credit_usd = COALESCE(fee_prepaid_credit_usd, 0) + ?
+           WHERE id = ? AND COALESCE(wallet_balance_usdt, 0) >= ?`
+        ).bind(sub.amount_usd, sub.amount_usd, user.id, sub.amount_usd).run();
+        if (!debit.meta?.changes || debit.meta.changes < 1) {
+          return { ok: false as const, msg: 'موجودی کیف پول کافی نیست!' };
+        }
+        const days = sub.duration_days ?? 30;
+        const claim = await env.DB.prepare(
+          `UPDATE user_subscriptions
+           SET status = 'ACTIVE', payment_method = 'WALLET_USDT', started_at = datetime('now'), expires_at = datetime('now', '+' || ? || ' days'), admin_note = 'Paid via wallet balance (3% fee credit)'
+           WHERE id = ? AND user_id = ? AND status = 'PENDING_REVIEW'`
+        ).bind(days, sub.id, user.id).run();
+        if (!claim.meta?.changes || claim.meta.changes < 1) {
+          // Rollback debit if order status transitioned concurrently
+          await env.DB.prepare(
+            `UPDATE users SET wallet_balance_usdt = wallet_balance_usdt + ?, fee_prepaid_credit_usd = MAX(0, COALESCE(fee_prepaid_credit_usd, 0) - ?) WHERE id = ?`
+          ).bind(sub.amount_usd, sub.amount_usd, user.id).run().catch(() => {});
+          return { ok: false as const, msg: 'این فاکتور قبلاً پردازش شده است!' };
+        }
+        invalidateAuthUserCache(env.DB, user.id);
+        return { ok: true as const, amountUsd: sub.amount_usd };
+      });
+      if (!payRes.ok) {
+        await bot.answerCallbackQuery(cq.id, payRes.msg, true);
         return { ok: true };
       }
-      const days = sub.duration_days ?? 30;
-      await env.DB.prepare(`UPDATE users SET wallet_balance_usdt = wallet_balance_usdt - ?, fee_prepaid_credit_usd = COALESCE(fee_prepaid_credit_usd, 0) + ? WHERE id = ?`)
-        .bind(sub.amount_usd, sub.amount_usd, user.id).run();
-      await env.DB.prepare(
-        `UPDATE user_subscriptions SET status = 'ACTIVE', payment_method = 'WALLET_USDT', started_at = datetime('now'), expires_at = datetime('now', '+' || ? || ' days'), admin_note = 'Paid via wallet balance (3% fee credit)' WHERE id = ?`
-      ).bind(days, sub.id).run();
-
       await bot.answerCallbackQuery(cq.id, 'اعتبار کارمزد ۳٪ شارژ شد ✅');
       if (msgId) {
-        await bot.editMessageText(chatId, msgId, `🎉 پرداخت با موجودی کیف پول انجام شد!\n\n✅ مبلغ ${sub.amount_usd} USDT به اعتبار کارمزد ۳٪ حساب شما اضافه شد (در دلارینو اشتراک ماهانه ۰٪ است!).`);
+        await bot.editMessageText(chatId, msgId, `🎉 پرداخت با موجودی کیف پول انجام شد!\n\n✅ مبلغ ${payRes.amountUsd} USDT به اعتبار کارمزد ۳٪ حساب شما اضافه شد (در دلارینو اشتراک ماهانه ۰٪ است!).`);
       }
       return { ok: true };
     }
@@ -2760,6 +2923,15 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
     if (data.startsWith('manual_trade:')) {
       const sigId = data.split(':')[1]!;
+      const sigRow = await env.DB.prepare('SELECT id, user_id FROM signals WHERE id = ?').bind(sigId).first<{ id: string; user_id: string | null }>();
+      if (!sigRow) {
+        await bot.answerCallbackQuery(cq.id, 'سیگنال منقضی شده است', true);
+        return { ok: true };
+      }
+      if (sigRow.user_id && sigRow.user_id !== user.id) {
+        await bot.answerCallbackQuery(cq.id, 'دسترسی به این سیگنال ندارید', true);
+        return { ok: true };
+      }
       if (msgId) {
         await bot.editMessageText(
           chatId,
@@ -2778,6 +2950,16 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     }
 
     if (data.startsWith('cancel_trade:')) {
+      const sigId = data.split(':')[1] || '';
+      if (sigId) {
+        await env.DB.prepare(
+          `UPDATE signals SET status = 'DISMISSED' WHERE id = ? AND user_id = ? AND status IN ('PENDING_CONFIRM', 'NEW')`
+        )
+          .bind(sigId, user.id)
+          .run()
+          .catch(() => {});
+        invalidateLiveTicksCache(env.DB, user.id);
+      }
       if (msgId) {
         await bot.editMessageText(chatId, msgId, '❌ سفارش لغو شد و هیچ معامله‌ای باز نگردید.');
       }
@@ -2788,6 +2970,9 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (data.startsWith('confirm_trade:')) {
       const sigId = data.split(':')[1]!;
       const sigRow = await env.DB.prepare('SELECT * FROM signals WHERE id = ?').bind(sigId).first<{
+        id: string;
+        user_id: string | null;
+        source?: string | null;
         symbol: string;
         direction: 'LONG' | 'SHORT';
         timeframe: string;
@@ -2797,13 +2982,19 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         tp1: string;
         tp2: string | null;
         tp3: string | null;
+        status?: string | null;
         created_at: string;
       }>();
       if (!sigRow) {
         await bot.answerCallbackQuery(cq.id, 'سیگنال منقضی شده است', true);
         return { ok: true };
       }
-      const ageMs = Date.now() - Date.parse(sigRow.created_at + 'Z');
+      if (sigRow.user_id && sigRow.user_id !== user.id) {
+        await bot.answerCallbackQuery(cq.id, 'دسترسی به این سیگنال ندارید', true);
+        return { ok: true };
+      }
+      const createdAtIso = /(?:Z|[+-]\d{2}:\d{2})$/i.test(sigRow.created_at) ? sigRow.created_at : `${sigRow.created_at}Z`;
+      const ageMs = Date.now() - Date.parse(createdAtIso);
       if (Number.isFinite(ageMs) && ageMs > 60 * 60_000) {
         await bot.answerCallbackQuery(cq.id, 'این سیگنال منقضی شده است (بیش از ۱ ساعت گذشته).', true);
         return { ok: true };
@@ -2815,22 +3006,135 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         await bot.sendMessage(chatId, gp.text, { inlineKeyboard: gp.inlineKeyboard });
         return { ok: true };
       }
-      const res = await executeSignalForUser(
-        env,
-        user.id,
-        {
-          symbol: sigRow.symbol,
-          direction: sigRow.direction,
-          timeframe: sigRow.timeframe,
-          price: sigRow.price,
-          stopLoss: sigRow.stop_loss,
-          leverage: sigRow.leverage,
-          tp1: sigRow.tp1,
-          tp2: sigRow.tp2 ?? undefined,
-          tp3: sigRow.tp3 ?? undefined,
-        },
-        { signalId: sigId, forceBypassState: true }
-      );
+
+      const isUserOwnedSignal = sigRow.user_id === user.id;
+      if (isUserOwnedSignal) {
+        if (sigRow.status === 'EXECUTED' || sigRow.status === 'CONFIRMING') {
+          await bot.answerCallbackQuery(cq.id, 'این سیگنال قبلاً اجرا یا در حال پردازش است.', true);
+          return { ok: true };
+        }
+        if (sigRow.status === 'DISMISSED') {
+          await bot.answerCallbackQuery(cq.id, 'این سیگنال قبلاً لغو شده است.', true);
+          return { ok: true };
+        }
+        if (sigRow.status !== 'PENDING_CONFIRM' && sigRow.status !== 'NEW') {
+          await bot.answerCallbackQuery(cq.id, 'وضعیت این سیگنال برای اجرا معتبر نیست.', true);
+          return { ok: true };
+        }
+        const claim = await env.DB.prepare(
+          `UPDATE signals SET status = 'CONFIRMING' WHERE id = ? AND user_id = ? AND status IN ('PENDING_CONFIRM', 'NEW')`
+        )
+          .bind(sigId, user.id)
+          .run();
+        if (!claim.meta?.changes || claim.meta.changes < 1) {
+          await bot.answerCallbackQuery(cq.id, 'این سیگنال قبلاً پردازش شده است.', true);
+          return { ok: true };
+        }
+      }
+
+      if (sigRow.source && (sigRow.source === 'sniper_pending' || sigRow.source.startsWith('sniper:'))) {
+        const [, chainRaw, tokenAddrRaw] = sigRow.source.split(':');
+        const cfg = await env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?')
+          .bind(user.id)
+          .first<UserBotConfigRow>();
+        if (!cfg) {
+          if (isUserOwnedSignal) {
+            await env.DB.prepare(`UPDATE signals SET status = 'FAILED' WHERE id = ?`).bind(sigId).run().catch(() => {});
+          }
+          await bot.answerCallbackQuery(cq.id, 'تنظیمات ربات یافت نشد.', true);
+          return { ok: true };
+        }
+        const chainId = (chainRaw || 'solana').toLowerCase();
+        const tokenAddress = tokenAddrRaw || sigRow.symbol;
+        const twLinks = buildTrustWalletSwapLinks(chainId, tokenAddress);
+        const sniperRes = await runWithUserExecutionLock(user.id, () =>
+          executeSniperBuyForCandidate({
+            env,
+            userId: user.id,
+            cfg,
+            bypassDedupe: true,
+            pick: {
+              symbol: sigRow.symbol,
+              name: sigRow.symbol,
+              chainId,
+              tokenAddress,
+              pairAddress: tokenAddress,
+              dexId: 'dex',
+              source: 'DEX_BOOM_MEME',
+              safetyScore: 75,
+              liquidityUsd: 0,
+              priceUsd: Number(sigRow.price),
+              change5mPct: 0,
+              change1hPct: 0,
+              change24hPct: 0,
+              volume24hUsd: 0,
+              buys1h: 0,
+              sells1h: 0,
+              ageHours: 1,
+              mcapUsd: null,
+              isOnCentralizedHint: false,
+              riskFlags: [],
+              trustWalletSwapUrl: twLinks.trustWalletDappUrl,
+              dexScreenerUrl: twLinks.dexScreenerUrl,
+            },
+          })
+        );
+        if (isUserOwnedSignal) {
+          await env.DB.prepare(`UPDATE signals SET status = ? WHERE id = ?`)
+            .bind(sniperRes.ok ? 'EXECUTED' : 'FAILED', sigId)
+            .run()
+            .catch(() => {});
+        }
+        invalidateLiveTicksCache(env.DB, user.id);
+        if (msgId) {
+          await bot.editMessageText(
+            chatId,
+            msgId,
+            sniperRes.ok ? `✅ معامله اسنایپر با موفقیت ثبت شد (شناسه: ${sniperRes.tradeId})` : `❌ خطا در ثبت اسنایپر: ${sniperRes.reason}`
+          );
+        }
+        await bot.answerCallbackQuery(cq.id);
+        return { ok: true };
+      }
+
+      const res = await runWithUserExecutionLock(user.id, async () => {
+        if (!isUserOwnedSignal) {
+          const dupTrade = await env.DB.prepare(
+            `SELECT id FROM trades WHERE user_id = ? AND signal_id = ? LIMIT 1`
+          ).bind(user.id, sigId).first<{ id: string }>();
+          if (dupTrade) {
+            return { ok: false as const, error: 'شما قبلاً روی این سیگنال معامله ثبت کرده‌اید.' };
+          }
+        }
+        return executeSignalForUser(
+          env,
+          user.id,
+          {
+            symbol: sigRow.symbol,
+            direction: sigRow.direction,
+            timeframe: sigRow.timeframe as Timeframe,
+            price: sigRow.price,
+            stopLoss: sigRow.stop_loss,
+            leverage: sigRow.leverage,
+            tp1: sigRow.tp1,
+            tp2: sigRow.tp2 ?? undefined,
+            tp3: sigRow.tp3 ?? undefined,
+          },
+          {
+            signalId: sigId,
+            forceBypassState: true,
+            manualConfirmed: true,
+            strategyKey: sigRow.source || undefined,
+          }
+        );
+      });
+      if (isUserOwnedSignal) {
+        await env.DB.prepare(`UPDATE signals SET status = ? WHERE id = ?`)
+          .bind(res.ok ? 'EXECUTED' : 'FAILED', sigId)
+          .run()
+          .catch(() => {});
+      }
+      invalidateLiveTicksCache(env.DB, user.id);
       if (msgId) {
         await bot.editMessageText(
           chatId,
@@ -2890,6 +3194,14 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (data.startsWith('tg_simple_set_mode:')) {
       const nextMode = data.endsWith(':LIVE') ? 'LIVE' : 'PAPER';
       if (nextMode === 'LIVE') {
+        const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+        if (!verifyGate.ok) {
+          await bot.answerCallbackQuery(cq.id, '🔐 برای فعال‌سازی پول واقعی ابتدا هویت حساب خود را تایید کنید.', true);
+          await bot.sendMessage(chatId, `🔐 ${verifyGate.errorFa}`, {
+            replyKeyboard: !user.phone_verified ? contactVerificationKeyboard() : undefined,
+          });
+          return { ok: true };
+        }
         const hasTw = Boolean(user.trust_wallet_address || user.trust_wallet_solana || user.trust_wallet_tron || user.trust_wallet_ton);
         if (!hasTw) {
           await bot.answerCallbackQuery(cq.id, 'ابتدا یک آدرس Trust Wallet متصل کنید 🛡', true);
@@ -2936,9 +3248,19 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
     if (data.startsWith('tg_simple_set_demo:')) {
       const amt = Math.max(50, Math.min(10_000_000, Number(data.split(':')[1] || 10000)));
-      await env.DB.prepare(
-        `UPDATE bot_configs SET trading_mode = 'PAPER', trading_mode_selected = 1, paper_balance = ?, custom_paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
-      ).bind(amt.toFixed(2), amt, user.id).run();
+      await runWithUserExecutionLock(user.id, async () => {
+        await env.DB.prepare(
+          `UPDATE bot_configs SET trading_mode = 'PAPER', trading_mode_selected = 1, paper_balance = ?, custom_paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
+        ).bind(amt.toFixed(2), amt, user.id).run();
+        await recordPaperWalletLedger(env.DB, {
+          userId: user.id,
+          eventType: 'RESET',
+          amountUsd: amt,
+          balanceAfter: Number(amt.toFixed(2)),
+          note: `تنظیم موجودی دمو از تلگرام ($${amt.toLocaleString('en-US')})`,
+        });
+        invalidateLiveTicksCache(env.DB, user.id);
+      });
       await bot.answerCallbackQuery(cq.id, `موجودی دمو روی $${amt.toLocaleString('en-US')} تنظیم شد ✅`);
       await showSimpleWalletAndBudgetSheet(env, bot, chatId, user, msgId);
       return { ok: true };
@@ -2958,37 +3280,48 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
           { text: 'انصراف 🔙', callback_data: 'tg_simple_positions' },
         ],
       ];
-      const txt = '⚠️ آیا مطمئن هستید که می‌خواهید ربات را متوقف و تمام معاملات باز CEX را با قیمت لحظه‌ای بازار تسویه کنید؟';
+      const txt = '⚠️ آیا مطمئن هستید که می‌خواهید ربات را متوقف و تمام معاملات باز را با قیمت لحظه‌ای بازار تسویه کنید؟';
       if (msgId) await bot.editMessageText(chatId, msgId, txt, kb).catch(() => bot.sendMessage(chatId, txt, { inlineKeyboard: kb }));
       else await bot.sendMessage(chatId, txt, { inlineKeyboard: kb });
       return { ok: true };
     }
 
     if (data === 'tg_close_all_exec') {
-      const openRows = await env.DB.prepare(`SELECT id, mode, market_type, symbol, direction, entry_price, initial_quantity, remaining_quantity, margin_used, realized_pnl FROM trades WHERE user_id = ? AND status = 'OPEN'`)
-        .bind(user.id)
-        .all<{ id: string; mode: string; market_type?: 'SPOT' | 'FUTURES'; symbol: string; direction: 'LONG' | 'SHORT'; entry_price: string; initial_quantity: string; remaining_quantity: string; margin_used: string; realized_pnl: string }>();
-      let closedCount = 0;
-      for (const t of openRows.results) {
-        const { adapter } = await resolveUserExchangeAdapter(env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
-        const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `tg_closeall_${Date.now()}`, t.market_type ?? 'FUTURES').catch(() => null);
-        if (!cls) continue;
-        const exitPx = Number(cls.filledPrice);
-        const entryPx = Number(t.entry_price);
-        const qty = Number(t.remaining_quantity);
-        const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-        const totalRealized = Number(t.realized_pnl || 0) + pnl - Number(cls.fee || 0);
-        if (t.mode === 'PAPER') {
-          const curCfg = await env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?').bind(user.id).first<{ paper_balance: string }>();
-          const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity)));
-          const restored = Number(curCfg?.paper_balance ?? 0) + remMargin + pnl - Number(cls.fee || 0);
-          await env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?').bind(restored.toFixed(2), user.id).run();
+      const closedCount = await runWithUserExecutionLock(user.id, async () => {
+        const openRows = await env.DB.prepare(`SELECT id, mode, market_type, symbol, direction, entry_price, initial_quantity, remaining_quantity, margin_used, realized_pnl FROM trades WHERE user_id = ? AND status = 'OPEN'`)
+          .bind(user.id)
+          .all<{ id: string; mode: string; market_type?: 'SPOT' | 'FUTURES'; symbol: string; direction: 'LONG' | 'SHORT'; entry_price: string; initial_quantity: string; remaining_quantity: string; margin_used: string; realized_pnl: string }>();
+        let cnt = 0;
+        for (const t of openRows.results) {
+          const { adapter } = await resolveUserExchangeAdapter(env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+          const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `tg_closeall_${Date.now()}`, t.market_type ?? 'FUTURES').catch(() => null);
+          if (!cls) continue;
+          const exitPx = Number(cls.filledPrice);
+          const entryPx = Number(t.entry_price);
+          const qty = Number(t.remaining_quantity);
+          const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+          const totalRealized = Number(t.realized_pnl || 0) + pnl - Number(cls.fee || 0);
+          const closeUpd = await env.DB.prepare(
+            `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'TG_CLOSE_ALL', closed_at = datetime('now') WHERE id = ? AND status = 'OPEN'`
+          ).bind(cls.filledPrice, totalRealized.toFixed(4), t.id).run();
+          if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) continue;
+          if (t.mode === 'PAPER') {
+            const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity || qty)));
+            const restored = await atomicCreditPaperBalance(env.DB, user.id, remMargin + pnl - Number(cls.fee || 0));
+            await recordPaperWalletLedger(env.DB, {
+              userId: user.id,
+              eventType: 'TG_CLOSE_ALL',
+              amountUsd: pnl - Number(cls.fee || 0),
+              balanceAfter: restored,
+              note: `بستن همه از تلگرام: ${t.symbol}`,
+            });
+          }
+          cnt++;
         }
-        await env.DB.prepare(`UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'TG_CLOSE_ALL', closed_at = datetime('now') WHERE id = ?`)
-          .bind(cls.filledPrice, totalRealized.toFixed(4), t.id).run();
-        closedCount++;
-      }
-      await env.DB.prepare(`UPDATE bot_configs SET bot_state = 'STOPPED', updated_at = datetime('now') WHERE user_id = ?`).bind(user.id).run();
+        await env.DB.prepare(`UPDATE bot_configs SET bot_state = 'STOPPED', updated_at = datetime('now') WHERE user_id = ?`).bind(user.id).run();
+        invalidateLiveTicksCache(env.DB, user.id);
+        return cnt;
+      });
       await bot.answerCallbackQuery(cq.id, `${closedCount} معامله بسته شد ✅`);
       await showSimplePositionsAndAccounting(env, bot, chatId, user, webAppUrl, msgId);
       return { ok: true };
@@ -3032,6 +3365,25 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
           `🎛 کنترل پنل سریع دلارینو (${uiMode === 'simple' ? 'حالت ساده 🌱' : 'حالت حرفه‌ای ⚡'}):\nبخش دلخواه را باز یا بسته کنید:`,
           miniAppInlineKeyboard(webAppUrl, '', sec, isRunning, uiMode)
         ).catch(() => {});
+      }
+      return { ok: true };
+    }
+
+    if (data === 'tg_verify_phone') {
+      await bot.answerCallbackQuery(cq.id);
+      if (user.phone_verified === 1 && user.phone_number) {
+        await bot.sendMessage(chatId, `✅ شماره تماس شما (${user.phone_number}) قبلاً تایید شده و آماده ترید واقعی است!`);
+      } else {
+        await env.DB.prepare('UPDATE users SET telegram_state = ? WHERE id = ?')
+          .bind(JSON.stringify({ step: 'WAIT_PHONE_VERIFY' }), user.id)
+          .run()
+          .catch(() => {});
+        await bot.sendMessage(
+          chatId,
+          `📱 **تایید شماره تماس برای فعال‌سازی حساب واقعی (LIVE)**\n\n` +
+            `دکمه پایین صفحه (**📱 اشتراک‌گذاری شماره تماس من**) را لمس کنید تا شماره تلگرام خودتان تایید و حساب واقعی‌تان باز شود.`,
+          { replyKeyboard: contactVerificationKeyboard() }
+        );
       }
       return { ok: true };
     }
@@ -3118,6 +3470,18 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
       const cfg = await env.DB.prepare('SELECT trading_mode FROM bot_configs WHERE user_id = ?').bind(user.id).first<{ trading_mode: string }>();
       const nextTradingMode = modeChoice === 'paper' ? 'PAPER' : (cfg?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER');
+      if (nextTradingMode === 'LIVE') {
+        const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+        if (!verifyGate.ok) {
+          await bot.answerCallbackQuery(cq.id, verifyGate.errorFa, true);
+          return { ok: true };
+        }
+        const readiness = await getTrustWalletLiveTotalUsd(env.DB, user.id);
+        if (!readiness.hasWallet || !readiness.meetsMinimum) {
+          await bot.answerCallbackQuery(cq.id, 'برای حالت واقعی ابتدا Trust Wallet با موجودی کافی متصل کنید.', true);
+          return { ok: true };
+        }
+      }
       const nextBotState = nextTradingMode === 'LIVE' ? 'RUNNING_LIVE' : 'RUNNING_PAPER';
       const wizChoice: TradingEngineChoice =
         stratKey === 'listing_sniper'
@@ -3259,12 +3623,6 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       const colonIdx = rest.indexOf(':');
       const chainId = colonIdx > 0 ? rest.slice(0, colonIdx) : 'solana';
       const tokenAddr = colonIdx > 0 ? rest.slice(colonIdx + 1) : rest;
-      const pools = await getDexTokenPools(chainId, tokenAddr).catch(() => []);
-      const pair = pools[0];
-      if (!pair || !pair.priceUsd) {
-        await bot.answerCallbackQuery(cq.id, 'دریافت قیمت توکن ناموفق بود.', true);
-        return { ok: true };
-      }
 
       await ensureUserDefaults(env.DB, user.id).catch(() => {});
 
@@ -3283,6 +3641,32 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         .catch(() => null);
 
       const mode = botCfg?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
+      if (mode === 'LIVE') {
+        const gate = await checkPreTradeOnboardingGate(env.DB, user.id);
+        if (!gate.ok) {
+          const gp = await buildTelegramOnboardingGatePayload(env, user.id);
+          await bot.answerCallbackQuery(cq.id, 'ابتدا حالت معاملاتی و قوانین ریسک را تایید کنید.', true);
+          await bot.sendMessage(chatId, gp.text, { inlineKeyboard: gp.inlineKeyboard });
+          return { ok: true };
+        }
+        const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+        if (!verifyGate.ok) {
+          await bot.answerCallbackQuery(cq.id, verifyGate.errorFa, true);
+          return { ok: true };
+        }
+      } else if (!user.risk_terms_accepted_at) {
+        const gp = await buildTelegramOnboardingGatePayload(env, user.id);
+        await bot.answerCallbackQuery(cq.id, 'ابتدا قوانین ریسک را تایید کنید.', true);
+        await bot.sendMessage(chatId, gp.text, { inlineKeyboard: gp.inlineKeyboard });
+        return { ok: true };
+      }
+
+      const pools = await getDexTokenPools(chainId, tokenAddr).catch(() => []);
+      const pair = pools[0];
+      if (!pair || !pair.priceUsd) {
+        await bot.answerCallbackQuery(cq.id, 'دریافت قیمت توکن ناموفق بود.', true);
+        return { ok: true };
+      }
       const paperBal = Number(botCfg?.paper_balance ?? 10_000);
       const amountUsd = Math.max(5, Number(botCfg?.sniper_budget_usd || 25));
       const tpPct = Math.max(5, Number(botCfg?.sniper_tp_pct || 35));
@@ -3310,37 +3694,53 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         return { ok: true };
       }
 
-      if (paperBal < amountUsd) {
-        await bot.answerCallbackQuery(cq.id, `موجودی دمو ($${paperBal.toFixed(2)}) کافی نیست.`, true);
+      const id = randomId('dext');
+      const tgBuyRes = await runWithUserExecutionLock(user.id, async () => {
+        const debit = await atomicDebitPaperBalance(env.DB, user.id, amountUsd);
+        if (!debit.ok) {
+          return { ok: false as const, balanceAfter: debit.balanceAfter };
+        }
+        try {
+          await env.DB.prepare(
+            `INSERT INTO dex_trades (
+              id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
+              direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, 'PAPER_SIMULATOR', ?, 'OPEN', ?)`
+          ).bind(
+            id,
+            user.id,
+            chainId.toLowerCase(),
+            pair.dexId || 'dex',
+            pair.pairAddress || tokenAddr,
+            tokenAddr,
+            pair.baseToken.symbol.toUpperCase(),
+            pair.quoteToken?.symbol || 'USDT',
+            amountUsd,
+            qty,
+            entryPx,
+            slUsd,
+            tp1Usd,
+            `paper_${id}`,
+            `خرید مستقیم از ربات تلگرام (TP +${tpPct}% / SL -${slPct}%)`
+          ).run();
+          await recordPaperWalletLedger(env.DB, {
+            userId: user.id,
+            eventType: 'DEX_OPEN',
+            amountUsd: -Number(amountUsd.toFixed(2)),
+            balanceAfter: debit.balanceAfter,
+            note: `خرید دمو DEX از تلگرام ${pair.baseToken.symbol.toUpperCase()}`,
+          });
+          invalidateLiveTicksCache(env.DB, user.id);
+          return { ok: true as const, balanceAfter: debit.balanceAfter };
+        } catch (err) {
+          await atomicCreditPaperBalance(env.DB, user.id, amountUsd).catch(() => {});
+          throw err;
+        }
+      });
+      if (!tgBuyRes.ok) {
+        await bot.answerCallbackQuery(cq.id, `موجودی دمو ($${tgBuyRes.balanceAfter.toFixed(2)}) کافی نیست.`, true);
         return { ok: true };
       }
-
-      const id = randomId('dext');
-      await env.DB.prepare(`UPDATE bot_configs SET paper_balance = MAX(0, paper_balance - ?), updated_at = datetime('now') WHERE user_id = ?`)
-        .bind(amountUsd, user.id)
-        .run();
-      await env.DB.prepare(
-        `INSERT INTO dex_trades (
-          id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
-          direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, 'PAPER_SIMULATOR', ?, 'OPEN', ?)`
-      ).bind(
-        id,
-        user.id,
-        chainId.toLowerCase(),
-        pair.dexId || 'dex',
-        pair.pairAddress || tokenAddr,
-        tokenAddr,
-        pair.baseToken.symbol.toUpperCase(),
-        pair.quoteToken?.symbol || 'USDT',
-        amountUsd,
-        qty,
-        entryPx,
-        slUsd,
-        tp1Usd,
-        `paper_${id}`,
-        `خرید مستقیم از ربات تلگرام (TP +${tpPct}% / SL -${slPct}%)`
-      ).run();
 
       await bot.answerCallbackQuery(cq.id, `خرید $${amountUsd} ${pair.baseToken.symbol} ثبت شد ✅`);
       await bot.sendMessage(
@@ -3443,6 +3843,19 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         await bot.sendMessage(chatId, gp.text, { inlineKeyboard: gp.inlineKeyboard });
         return { ok: true };
       }
+      const cfg = await env.DB.prepare('SELECT trading_mode FROM bot_configs WHERE user_id = ?').bind(user.id).first<{ trading_mode: string }>();
+      if (cfg?.trading_mode === 'LIVE') {
+        const verifyGate = await enforceLiveVerificationOrFail(env, user.id);
+        if (!verifyGate.ok) {
+          await bot.answerCallbackQuery(cq.id, verifyGate.errorFa, true);
+          return { ok: true };
+        }
+        const readiness = await getTrustWalletLiveTotalUsd(env.DB, user.id);
+        if (!readiness.hasWallet || !readiness.meetsMinimum) {
+          await bot.answerCallbackQuery(cq.id, 'برای حالت واقعی ابتدا Trust Wallet با موجودی کافی متصل کنید.', true);
+          return { ok: true };
+        }
+      }
       await resolveUserEntitlement(env.DB, {
         id: user.id,
         email: user.email,
@@ -3453,7 +3866,6 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       await toggleTradingEngine(env.DB, user.id, 'MY_AI', true, {
         auditSource: 'telegram_myai_activate',
       });
-      const cfg = await env.DB.prepare('SELECT trading_mode FROM bot_configs WHERE user_id = ?').bind(user.id).first<{ trading_mode: string }>();
       const nextState = cfg?.trading_mode === 'LIVE' ? 'RUNNING_LIVE' : 'RUNNING_PAPER';
       await env.DB.prepare(`UPDATE bot_configs SET strategy_key = 'my_custom_ai', bot_state = ?, updated_at = datetime('now') WHERE user_id = ?`)
         .bind(nextState, user.id).run();
@@ -3597,6 +4009,28 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (data.startsWith('copy_pub_yes:') || data.startsWith('copy_pub_no:')) {
       const approve = data.startsWith('copy_pub_yes:');
       const copyTradeId = data.split(':')[1]!;
+      const copyRow = await env.DB.prepare(
+        `SELECT ctt.id, ctt.publish_status, ct.user_id AS trader_user_id, ct.telegram_id AS trader_tg_id
+         FROM copy_trader_trades ctt
+         JOIN copy_traders ct ON ct.id = ctt.trader_id
+         WHERE ctt.id = ? LIMIT 1`
+      ).bind(copyTradeId).first<{ id: string; publish_status: string; trader_user_id: string | null; trader_tg_id: string | null }>();
+      if (!copyRow) {
+        await bot.answerCallbackQuery(cq.id, 'معامله کپی‌ترید یافت نشد.', true);
+        return { ok: true };
+      }
+      const canAct =
+        isUserAdmin(tgId, user.role, ownerId) ||
+        (copyRow.trader_user_id && copyRow.trader_user_id === user.id) ||
+        (copyRow.trader_tg_id && copyRow.trader_tg_id === tgId);
+      if (!canAct) {
+        await bot.answerCallbackQuery(cq.id, 'شما مجاز به تایید یا رد این معامله کپی‌ترید نیستید.', true);
+        return { ok: true };
+      }
+      if (copyRow.publish_status !== 'PENDING') {
+        await bot.answerCallbackQuery(cq.id, 'این معامله قبلاً بررسی شده است.', true);
+        return { ok: true };
+      }
       const res = await confirmAndMirrorCopyTrade(env, copyTradeId, approve);
       await bot.answerCallbackQuery(
         cq.id,
@@ -3616,6 +4050,15 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
     if (data.startsWith('manual_confirm:')) {
       const sigId = data.split(':')[1]!;
+      const sigRow = await env.DB.prepare('SELECT id, user_id FROM signals WHERE id = ?').bind(sigId).first<{ id: string; user_id: string | null }>();
+      if (!sigRow) {
+        await bot.answerCallbackQuery(cq.id, 'سیگنال منقضی شده است', true);
+        return { ok: true };
+      }
+      if (sigRow.user_id && sigRow.user_id !== user.id) {
+        await bot.answerCallbackQuery(cq.id, 'دسترسی به این سیگنال ندارید', true);
+        return { ok: true };
+      }
       await resolveUserEntitlement(env.DB, {
         id: user.id,
         email: user.email,
@@ -4090,56 +4533,71 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
     if (data.startsWith('close_pos:')) {
       const tradeId = data.slice('close_pos:'.length);
-      const t = await env.DB.prepare(
-        `SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`
-      ).bind(tradeId, user.id).first<{
-        id: string;
-        signal_id?: string | null;
-        strategy_key?: string | null;
-        mode: string;
-        market_type?: 'SPOT' | 'FUTURES';
-        symbol: string;
-        direction: 'LONG' | 'SHORT';
-        leverage: number;
-        entry_price: string;
-        initial_quantity: string;
-        remaining_quantity: string;
-        margin_used: string;
-        current_stop_loss: string;
-        initial_stop_loss?: string;
-        tp1: string;
-        tp1_hit?: number;
-        tp2_hit?: number;
-        tp3_hit?: number;
-        trailing_active?: number;
-        risk_free_active?: number;
-        opened_at?: string;
-        realized_pnl: string;
-      }>();
-      if (!t) {
+      const outcome = await runWithUserExecutionLock(user.id, async () => {
+        const t = await env.DB.prepare(
+          `SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+        ).bind(tradeId, user.id).first<{
+          id: string;
+          signal_id?: string | null;
+          strategy_key?: string | null;
+          mode: string;
+          market_type?: 'SPOT' | 'FUTURES';
+          symbol: string;
+          direction: 'LONG' | 'SHORT';
+          leverage: number;
+          entry_price: string;
+          initial_quantity: string;
+          remaining_quantity: string;
+          margin_used: string;
+          current_stop_loss: string;
+          initial_stop_loss?: string;
+          tp1: string;
+          tp1_hit?: number;
+          tp2_hit?: number;
+          tp3_hit?: number;
+          trailing_active?: number;
+          risk_free_active?: number;
+          opened_at?: string;
+          realized_pnl: string;
+        }>();
+        if (!t) return { alreadyClosed: true as const };
+
+        const { adapter } = await resolveUserExchangeAdapter(env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+        const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `tg_cls_${Date.now()}`, t.market_type ?? 'FUTURES');
+        const exitPx = Number(cls.filledPrice);
+        const entryPx = Number(t.entry_price);
+        const qty = Number(t.remaining_quantity);
+        const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+        const totalRealized = Number(t.realized_pnl) + pnl - Number(cls.fee);
+
+        const closeUpd = await env.DB.prepare(
+          `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'TELEGRAM_MANUAL', closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+        ).bind(cls.filledPrice, totalRealized.toFixed(4), t.id, user.id).run();
+        if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) {
+          return { alreadyClosed: true as const };
+        }
+
+        if (t.mode === 'PAPER') {
+          const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity || qty)));
+          const nextBal = await atomicCreditPaperBalance(env.DB, user.id, remMargin + pnl - Number(cls.fee));
+          await recordPaperWalletLedger(env.DB, {
+            userId: user.id,
+            eventType: 'TELEGRAM_CLOSE',
+            amountUsd: pnl - Number(cls.fee),
+            balanceAfter: nextBal,
+            note: `بستن دستی تلگرام ${t.symbol}`,
+          });
+        }
+        invalidateLiveTicksCache(env.DB, user.id);
+        return { alreadyClosed: false as const, t, cls, totalRealized };
+      });
+
+      if (outcome.alreadyClosed) {
         await bot.answerCallbackQuery(cq.id, 'این معامله قبلاً بسته شده است.', true);
         return { ok: true };
       }
-      const { adapter } = await resolveUserExchangeAdapter(env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
-      const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `tg_cls_${Date.now()}`, t.market_type ?? 'FUTURES');
-      const exitPx = Number(cls.filledPrice);
-      const entryPx = Number(t.entry_price);
-      const qty = Number(t.remaining_quantity);
-      const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-      const totalRealized = Number(t.realized_pnl) + pnl - Number(cls.fee);
 
-      if (t.mode === 'PAPER') {
-        const cfgRow = await env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-          .bind(user.id).first<{ paper_balance: string }>();
-        const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity)));
-        const nextBal = Number(cfgRow?.paper_balance ?? 0) + remMargin + pnl - Number(cls.fee);
-        await env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-          .bind(nextBal.toFixed(2), user.id).run();
-      }
-      await env.DB.prepare(
-        `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'TELEGRAM_MANUAL', closed_at = datetime('now') WHERE id = ?`
-      ).bind(cls.filledPrice, totalRealized.toFixed(4), t.id).run();
-
+      const { t, cls, totalRealized } = outcome;
       const pnlPct = Number(t.margin_used) > 0 ? (totalRealized / Number(t.margin_used)) * 100 : 0;
       await publishSignalClosedCard(env, {
         tradeId: t.id,
@@ -4373,8 +4831,15 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         : undefined;
   if (!msg?.from || (!msgBodyText && !incomingImageFileId && !msg.contact && !forwardedChannel)) return { ok: true };
 
-  const text = msgBodyText;
+  const startMatch = msgBodyText.match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/is);
+  const text = startMatch
+    ? startMatch[1]?.trim()
+      ? `/start ${startMatch[1].trim()}`
+      : '/start'
+    : msgBodyText;
   const chatId = msg.chat.id;
+  const isPrivateChat = !msg.chat.type || msg.chat.type === 'private';
+  const kbWebAppUrl = isPrivateChat ? webAppUrl : '';
   const tgId = String(msg.from.id);
   const isLinkCommand = text.startsWith('/start LINK-') || text.startsWith('/link ');
   const user = await getOrProvisionTelegramUser(env, msg.from, { allowLinkBypass: isLinkCommand, ownerId });
@@ -4482,12 +4947,48 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     return { ok: true };
   }
 
-  // Deep-link `/start PAYLOAD` (e.g. `/start LINK-XXXXXX`, `/start sig_<id>`, `/start exec_<id>`, `/start web_auth`)
+  // Deep-link `/start PAYLOAD` (e.g. `/start LINK-XXXXXX`, `/start VERIFY_PHONE`, `/start sig_<id>`, `/start exec_<id>`, `/start web_auth`)
   if (text.startsWith('/start ')) {
     await clearState();
     const payload = text.slice(7).trim();
+    if (payload.toUpperCase() === 'VERIFY_PHONE') {
+      if (user.phone_verified === 1 && user.phone_number) {
+        await bot.sendMessage(
+          chatId,
+          `✅ شماره تماس شما (${user.phone_number}) قبلاً تایید شده است و حساب تلگرام شما آماده معاملات واقعی است!`,
+          { replyKeyboard: mainMenuKeyboard(webAppUrl, uiMode, admin) }
+        );
+        return { ok: true };
+      }
+      await setState({ step: 'WAIT_PHONE_VERIFY' });
+      await bot.sendMessage(
+        chatId,
+        `📱 **تایید شماره تماس برای فعال‌سازی حساب واقعی (LIVE)**\n\n` +
+          `برای امنیت حساب و جلوگیری از اکانت‌های فیک، لطفاً دکمهٔ زیر صفحه (**📱 اشتراک‌گذاری شماره تماس من**) را لمس کنید.\n` +
+          `⚠️ فقط شماره اکانت تلگرام خودتان تایید می‌شود.`,
+        { replyKeyboard: contactVerificationKeyboard() }
+      );
+      return { ok: true };
+    }
     if (payload.toUpperCase().startsWith('LINK-')) {
       const linkRes = await applyLinkCodeForUser(env, user.id, msg.from, payload);
+      const linkedVerifyRow = await env.DB.prepare(
+        `SELECT COALESCE(phone_verified, 0) as phone_verified FROM users WHERE telegram_id = ? LIMIT 1`
+      )
+        .bind(tgId)
+        .first<{ phone_verified: number }>()
+        .catch(() => null);
+      if (linkRes.ok && linkedVerifyRow && linkedVerifyRow.phone_verified !== 1) {
+        await setState({ step: 'WAIT_PHONE_VERIFY' });
+        await bot.sendMessage(
+          chatId,
+          `${linkRes.message}\n\n` +
+            `📱 **قدم آخر برای تایید هویت حساب واقعی (اختیاری برای دمو، لازم برای پول واقعی):**\n` +
+            `دکمه زیر (**📱 اشتراک‌گذاری شماره تماس من**) را لمس کنید تا شماره تماس شما هم فوراً تایید شود!`,
+          { replyKeyboard: contactVerificationKeyboard() }
+        );
+        return { ok: true };
+      }
       await bot.sendMessage(chatId, linkRes.message, { replyKeyboard: mainMenuKeyboard(webAppUrl, uiMode, admin) });
       return { ok: true };
     }
@@ -4545,10 +5046,10 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (payload.toUpperCase().startsWith('REF_') || payload.toUpperCase().startsWith('DLR')) {
       await applyReferralIfPresent(env, user.id, payload, user.phone_number);
       await bot.sendMessage(chatId, welcomeMessage(msg.from.first_name ?? user.username, uiMode, webAppUrl), {
-        replyKeyboard: mainMenuKeyboard(webAppUrl, uiMode, admin),
+        replyKeyboard: mainMenuKeyboard(kbWebAppUrl, uiMode, admin),
       });
       await bot.sendMessage(chatId, '🎁 شما از طریق لینک دعوت دوستتان وارد شدید! با شروع ترید روی Trust Wallet، پاداش دعوت به صورت خودکار محاسبه می‌شود.', {
-        inlineKeyboard: miniAppInlineKeyboard(webAppUrl, '', 'none', false, uiMode),
+        inlineKeyboard: miniAppInlineKeyboard(kbWebAppUrl, '', 'none', false, uiMode),
       });
       await sendWebMagicLoginLink(env, bot, chatId, user.id, webAppUrl);
       return { ok: true };
@@ -4556,7 +5057,7 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (payload === 'web_auth' || payload.toLowerCase().startsWith('web_auth__')) {
       await applyReferralIfPresent(env, user.id, payload, user.phone_number);
       await bot.sendMessage(chatId, welcomeMessage(msg.from.first_name ?? user.username, uiMode, webAppUrl), {
-        replyKeyboard: mainMenuKeyboard(webAppUrl, uiMode, admin),
+        replyKeyboard: mainMenuKeyboard(kbWebAppUrl, uiMode, admin),
       });
       await sendWebMagicLoginLink(env, bot, chatId, user.id, webAppUrl);
       return { ok: true };
@@ -4574,13 +5075,19 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       return { ok: true };
     }
     await bot.sendMessage(chatId, welcomeMessage(msg.from.first_name ?? user.username, uiMode, webAppUrl), {
-      replyKeyboard: mainMenuKeyboard(webAppUrl, uiMode, admin),
+      replyKeyboard: mainMenuKeyboard(kbWebAppUrl, uiMode, admin),
     });
     if (uiMode === 'simple') {
-      await showSimpleSiteHome(env, bot, chatId, user, tgId, webAppUrl);
+      try {
+        await showSimpleSiteHome(env, bot, chatId, user, tgId, kbWebAppUrl || webAppUrl);
+      } catch {
+        await bot.sendMessage(chatId, '🎛 کنترل سریع ربات:', {
+          inlineKeyboard: miniAppInlineKeyboard(kbWebAppUrl, '', 'none', isRunning, uiMode),
+        });
+      }
     } else {
       await bot.sendMessage(chatId, '🎛 کنترل سریع ربات:', {
-        inlineKeyboard: miniAppInlineKeyboard(webAppUrl, '', 'none', isRunning, uiMode),
+        inlineKeyboard: miniAppInlineKeyboard(kbWebAppUrl, '', 'none', isRunning, uiMode),
       });
     }
     return { ok: true };
@@ -4794,8 +5301,8 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (state.step === 'AWAIT_TOPUP_AMOUNT') {
       const amt = Number(text);
       await clearState();
-      if (!Number.isFinite(amt) || amt < 5) {
-        await bot.sendMessage(chatId, '❌ حداقل مبلغ شارژ کیف پول 5 USDT است.');
+      if (!Number.isFinite(amt) || amt < 5 || amt > 100_000) {
+        await bot.sendMessage(chatId, '❌ مبلغ شارژ کیف پول باید بین ۵ تا ۱۰۰٬۰۰۰ USDT باشد.');
         return { ok: true };
       }
       const [rawWalletAddr, rateStr] = await Promise.all([
@@ -4843,9 +5350,16 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         return { ok: true };
       }
       await clearState();
-      await env.DB.prepare(`UPDATE user_subscriptions SET payment_reference = ?, receipt_image_url = COALESCE(?, receipt_image_url) WHERE id = ? AND user_id = ?`)
-        .bind(txid.slice(0, 140), receiptDataUrl, state.subId, user.id).run();
-      const sub = await env.DB.prepare(`SELECT plan_code, amount_usd FROM user_subscriptions WHERE id = ?`).bind(state.subId).first<{ plan_code: string; amount_usd: number }>();
+      const upd = await env.DB.prepare(
+        `UPDATE user_subscriptions
+         SET payment_reference = ?, receipt_image_url = COALESCE(?, receipt_image_url)
+         WHERE id = ? AND user_id = ? AND status = 'PENDING_REVIEW'`
+      ).bind(txid.slice(0, 140), receiptDataUrl, state.subId, user.id).run();
+      if (!upd.meta?.changes || upd.meta.changes < 1) {
+        await bot.sendMessage(chatId, '⚠️ این سفارش دیگر در وضعیت در انتظار بررسی نیست یا قبلاً ثبت شده است.');
+        return { ok: true };
+      }
+      const sub = await env.DB.prepare(`SELECT plan_code, amount_usd FROM user_subscriptions WHERE id = ? AND user_id = ?`).bind(state.subId, user.id).first<{ plan_code: string; amount_usd: number }>();
       const alertText = `🔔 ثبت پرداخت جدید!\n\n👤 کاربر: ${user.username} (${tgId})\n🧾 سفارش: #${state.subId}\n📦 پلن: ${sub?.plan_code ?? '—'} | 💵 ${sub?.amount_usd ?? 0} USDT\n🔗 کد/TXID: ${txid}${receiptDataUrl ? '\n📸 به همراه عکس رسید' : ''}`;
       const reviewMarkup = {
         inlineKeyboard: [
@@ -5054,41 +5568,50 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (state.step === 'AWAIT_GIFT_CODE') {
       const code = text.trim().toUpperCase();
       await clearState();
-      const gift = await env.DB.prepare(`SELECT * FROM gift_codes WHERE code = ? AND is_active = 1`).bind(code).first<{
-        code: string;
-        code_type?: string;
-        plan_code: string;
-        duration_days: number;
-        credit_usdt?: number;
-        max_uses: number;
-        uses_count: number;
-        expires_at: string | null;
-      }>();
-      if (!gift) {
-        await bot.sendMessage(chatId, '❌ کد هدیه نامعتبر یا غیرفعال است.');
-        return { ok: true };
-      }
-      if (gift.uses_count >= gift.max_uses || (gift.expires_at && Date.parse(gift.expires_at) < Date.now())) {
-        await bot.sendMessage(chatId, '⏰ ظرفیت یا مهلت استفاده از این کد هدیه به پایان رسیده است.');
-        return { ok: true };
-      }
-      const already = await env.DB.prepare(`SELECT id FROM gift_redemptions WHERE code = ? AND user_id = ?`).bind(code, user.id).first();
-      if (already) {
-        await bot.sendMessage(chatId, '⚠️ شما قبلاً از این کد هدیه استفاده کرده‌اید.');
-        return { ok: true };
-      }
-      await env.DB.prepare(`INSERT INTO gift_redemptions (id, code, user_id) VALUES (?, ?, ?)`).bind(randomId('red'), code, user.id).run();
-      await env.DB.prepare(`UPDATE gift_codes SET uses_count = uses_count + 1 WHERE code = ?`).bind(code).run();
+      const giftOutcome = await runWithUserExecutionLock(user.id, async () => {
+        const gift = await env.DB.prepare(`SELECT * FROM gift_codes WHERE code = ? AND is_active = 1`).bind(code).first<{
+          code: string;
+          code_type?: string;
+          plan_code: string;
+          duration_days: number;
+          credit_usdt?: number;
+          max_uses: number;
+          uses_count: number;
+          expires_at: string | null;
+        }>();
+        if (!gift) {
+          return { ok: false as const, msg: '❌ کد هدیه نامعتبر یا غیرفعال است.' };
+        }
+        if (gift.uses_count >= gift.max_uses || (gift.expires_at && Date.parse(gift.expires_at) < Date.now())) {
+          return { ok: false as const, msg: '⏰ ظرفیت یا مهلت استفاده از این کد هدیه به پایان رسیده است.' };
+        }
+        const already = await env.DB.prepare(`SELECT id FROM gift_redemptions WHERE code = ? AND user_id = ?`).bind(code, user.id).first();
+        if (already) {
+          return { ok: false as const, msg: '⚠️ شما قبلاً از این کد هدیه استفاده کرده‌اید.' };
+        }
+        const incRes = await env.DB.prepare(
+          `UPDATE gift_codes SET uses_count = uses_count + 1 WHERE code = ? AND is_active = 1 AND uses_count < max_uses`
+        ).bind(code).run();
+        if (!incRes.meta?.changes || incRes.meta.changes < 1) {
+          return { ok: false as const, msg: '⏰ ظرفیت استفاده از این کد هدیه تکمیل شده است.' };
+        }
+        await env.DB.prepare(`INSERT INTO gift_redemptions (id, code, user_id) VALUES (?, ?, ?)`).bind(randomId('red'), code, user.id).run();
 
-      if (gift.code_type === 'WALLET' && (gift.credit_usdt ?? 0) > 0) {
-        await env.DB.prepare(
-          `UPDATE users SET fee_prepaid_credit_usd = COALESCE(fee_prepaid_credit_usd, 0) + ?, wallet_balance_usdt = COALESCE(wallet_balance_usdt, 0) + ? WHERE id = ?`
-        ).bind(gift.credit_usdt, gift.credit_usdt, user.id).run();
-        await bot.sendMessage(chatId, `🎉 کد هدیه ${code} اعمال شد و مبلغ $${gift.credit_usdt} به اعتبار کارمزد ۳٪ سود شما اضافه گردید!`);
-      } else {
-        await env.DB.prepare(`UPDATE users SET fee_prepaid_credit_usd = COALESCE(fee_prepaid_credit_usd, 0) + 2 WHERE id = ?`).bind(user.id).run().catch(() => {});
-        await bot.sendMessage(chatId, `🎉 کد هدیه ${code} اعمال شد و $۲.۰۰ اعتبار کارمزد رایگان به حساب شما اضافه گردید!`);
-      }
+        if (gift.code_type === 'WALLET' && (gift.credit_usdt ?? 0) > 0) {
+          const creditAmt = Number(gift.credit_usdt || 0);
+          const split = await settleDebtFirstThenCredit(env.DB, user.id, creditAmt, `GIFT:${code}`, {
+            alsoCreditWalletBalance: false,
+          });
+          await env.DB.prepare(
+            `INSERT INTO server_fee_ledger (id, user_id, trade_id, source, symbol, realized_pnl_usd, fee_pct, fee_usd, status, note)
+             VALUES (?, ?, ?, 'GIFT_FEE_CREDIT', 'USDT', 0, 0, ?, 'SETTLED_PREPAID', ?)`
+          ).bind(randomId('fee_gift'), user.id, `gift:${code}:${user.id}`, Number(split.addedCreditUsd || creditAmt), `کد هدیه اعتبار کارمزد ۳٪ (${code})`).run().catch(() => {});
+          return { ok: true as const, msg: `🎉 کد هدیه ${code} اعمال شد و مبلغ $${creditAmt.toFixed(2)} به اعتبار کارمزد ۳٪ سود شما اضافه گردید!` };
+        }
+        await settleDebtFirstThenCredit(env.DB, user.id, 2, `GIFT:${code}`, { alsoCreditWalletBalance: false }).catch(() => {});
+        return { ok: true as const, msg: `🎉 کد هدیه ${code} اعمال شد و $۲.۰۰ اعتبار کارمزد رایگان به حساب شما اضافه گردید!` };
+      });
+      await bot.sendMessage(chatId, giftOutcome.msg);
       return { ok: true };
     }
 
@@ -5107,6 +5630,7 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         return { ok: true };
       }
       await env.DB.prepare(`UPDATE users SET role = 'admin' WHERE id = ? AND role != 'owner'`).bind(existingTarget.id).run();
+      invalidateAuthUserCache(env.DB, existingTarget.id);
       await bot.sendMessage(chatId, `✅ کاربر ${existingTarget.username} (${targetTg}) با موفقیت به لیست مدیران اضافه شد.`, {
         replyKeyboard: settingsKeyboard(admin, superAdmin, uiMode),
       });

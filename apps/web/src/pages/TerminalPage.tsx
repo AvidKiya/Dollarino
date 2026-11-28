@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDownRight,
@@ -49,7 +49,7 @@ import { apiFetch } from '../lib/api';
 import { coinDisplayName, formatTomanEq } from '../lib/format';
 import type { Lang } from '../lib/i18n';
 import { tgHaptic, tgNotifyHaptic } from '../lib/telegram';
-import { calcPctFromPrice, calcPriceFromPct, calcRoePct, formatLevelPrice, type TpSlInputMode } from '../lib/tpsl';
+import { calcPctFromPrice, calcPriceFromPct, calcRoePct, formatLevelPrice, priceDecimalsFor, type TpSlInputMode } from '../lib/tpsl';
 import type { DashboardPayload, OpenTradeRow, TerminalTradeOverlay } from '../lib/types';
 
 interface OverviewResponse {
@@ -106,7 +106,7 @@ function fmtPx(v?: number | string): string {
   if (!Number.isFinite(n) || n <= 0) return '—';
   if (n >= 1000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (n >= 1) return n.toFixed(4);
-  return n.toFixed(6);
+  return n.toFixed(priceDecimalsFor(n));
 }
 
 function fmtUsd(v: number): string {
@@ -155,7 +155,15 @@ export function TerminalPage({
     if (tradeOverlay?.timeframe) {
       setTf(tradeOverlay.timeframe);
     }
-  }, [tradeOverlay?.id, tradeOverlay?.symbol, tradeOverlay?.timeframe]);
+    if (tradeOverlay && tradeOverlay.symbol === symbol && (tradeOverlay.stopLoss || tradeOverlay.tp1)) {
+      const dir = marketType === 'SPOT' ? 'LONG' : tradeOverlay.direction || side;
+      setSide(dir);
+      if (tradeOverlay.stopLoss) setStopLoss(String(tradeOverlay.stopLoss));
+      if (tradeOverlay.tp1) setTp1(String(tradeOverlay.tp1));
+      if (tradeOverlay.tp2) setTp2(String(tradeOverlay.tp2));
+      if (tradeOverlay.tp3) setTp3(String(tradeOverlay.tp3));
+    }
+  }, [tradeOverlay?.id, tradeOverlay?.symbol, tradeOverlay?.timeframe, tradeOverlay?.stopLoss, tradeOverlay?.tp1]);
   const [layoutMode, setLayoutMode] = useState<'1x1' | '2x1' | '2x2'>('1x1');
   const [pineDockOpen, setPineDockOpen] = useState(false);
   const [pendingPineSample, setPendingPineSample] = useState<{
@@ -176,6 +184,8 @@ export function TerminalPage({
   // Order ticket state
   const [side, setSide] = useState<'LONG' | 'SHORT'>('LONG');
   const effectiveSide: 'LONG' | 'SHORT' = marketType === 'SPOT' ? 'LONG' : side;
+  const latestSideRef = useRef<'LONG' | 'SHORT'>(effectiveSide);
+  latestSideRef.current = effectiveSide;
   const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT'>('MARKET');
   const [marginMode, setMarginMode] = useState<'ISOLATED' | 'CROSS'>(data.config.margin_mode || 'ISOLATED');
   const [limitPrice, setLimitPrice] = useState('');
@@ -191,12 +201,16 @@ export function TerminalPage({
   const [tpslPcts, setTpslPcts] = useState({ stopLoss: '1.5', tp1: '2', tp2: '3.5', tp3: '5.5' });
   const [submitting, setSubmitting] = useState(false);
   const [orderMsg, setOrderMsg] = useState('');
+  const [posActionMsg, setPosActionMsg] = useState('');
+  const [posBusyId, setPosBusyId] = useState<string | null>(null);
 
   // Inline Edit TP/SL modal
   const [editPos, setEditPos] = useState<OpenTradeRow | null>(null);
   const [editForm, setEditForm] = useState({ stopLoss: '', tp1: '', tp2: '', tp3: '' });
   const [editTpSlMode, setEditTpSlMode] = useState<TpSlInputMode>('PRICE');
   const [editPcts, setEditPcts] = useState({ stopLoss: '1.5', tp1: '2', tp2: '', tp3: '' });
+  const [editError, setEditError] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
 
   // Chart AI state + persistent saved chat loader
   const [prompt, setPrompt] = useState(
@@ -212,7 +226,7 @@ export function TerminalPage({
 
   const applyAutoLevels = (px: number, dir: 'LONG' | 'SHORT', alsoResetLimit = false) => {
     if (!Number.isFinite(px) || px <= 0) return;
-    const dec = px >= 1000 ? 2 : px >= 1 ? 4 : 6;
+    const dec = priceDecimalsFor(px);
     if (alsoResetLimit) {
       setLimitPrice(px.toFixed(dec));
     }
@@ -231,6 +245,14 @@ export function TerminalPage({
       const p1 = calcPctFromPrice({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', targetPrice: Number(tp1) });
       const p2 = calcPctFromPrice({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', targetPrice: Number(tp2) });
       const p3 = calcPctFromPrice({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', targetPrice: Number(tp3) });
+      if (pSl === null) {
+        const fixedSl = calcPriceFromPct({ entryPrice: entryPx, side: effectiveSide, kind: 'SL', pct: 1.5 });
+        if (fixedSl !== null) setStopLoss(formatLevelPrice(fixedSl));
+      }
+      if (p1 === null) {
+        const fixedTp1 = calcPriceFromPct({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', pct: 2 });
+        if (fixedTp1 !== null) setTp1(formatLevelPrice(fixedTp1));
+      }
       setTpslPcts({
         stopLoss: pSl !== null ? String(pSl) : '1.5',
         tp1: p1 !== null ? String(p1) : '2',
@@ -258,6 +280,7 @@ export function TerminalPage({
 
   const openEditTpSlModal = (p: OpenTradeRow) => {
     const entryPx = Number(p.entry_price || 0);
+    setEditError('');
     setEditPos(p);
     setEditForm({
       stopLoss: p.current_stop_loss || '',
@@ -308,7 +331,7 @@ export function TerminalPage({
       const px = Number(ov.market24h.lastPrice || 0);
       if (forceResetLevels && px > 0) {
         applyAutoLevels(px, targetSide, true);
-        setAlertTarget((px * 1.01).toFixed(px >= 1000 ? 2 : px >= 1 ? 4 : 6));
+        setAlertTarget((px * 1.01).toFixed(priceDecimalsFor(px)));
       }
     }
     setChatHistory(chats.chats);
@@ -337,8 +360,15 @@ export function TerminalPage({
         setSnap(ov);
         const px = Number(ov.market24h.lastPrice || 0);
         if (resetLevels && px > 0) {
-          applyAutoLevels(px, effectiveSide, true);
-          setAlertTarget((px * 1.01).toFixed(px >= 1000 ? 2 : px >= 1 ? 4 : 6));
+          const hasMatchingOverlayLevels = Boolean(
+            tradeOverlay && tradeOverlay.symbol === symbol && (tradeOverlay.stopLoss || tradeOverlay.tp1)
+          );
+          if (!hasMatchingOverlayLevels) {
+            applyAutoLevels(px, latestSideRef.current, true);
+          } else {
+            setLimitPrice(px.toFixed(priceDecimalsFor(px)));
+          }
+          setAlertTarget((px * 1.01).toFixed(priceDecimalsFor(px)));
         }
       }
       setLoadingSymbol(false);
@@ -450,17 +480,49 @@ export function TerminalPage({
     e.preventDefault();
     tgHaptic('medium');
     setOrderMsg('');
+    if (orderType === 'LIMIT') {
+      const lp = Number(limitPrice);
+      if (!Number.isFinite(lp) || lp <= 0) {
+        setOrderMsg(isFa ? 'قیمت سفارش لیمیت باید عدد مثبت معتبر باشد.' : 'Enter a valid Limit price.');
+        return;
+      }
+    }
+    let effSl = stopLoss;
+    let effTp1 = tp1;
+    let effTp2 = tp2;
+    let effTp3 = tp3;
+    const refPx = orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : Number(snap?.market24h.lastPrice || 0);
+    if ((!effSl || !effTp1) && refPx > 0) {
+      const dec = priceDecimalsFor(refPx);
+      if (!effSl) {
+        effSl = (effectiveSide === 'LONG' ? refPx * 0.985 : refPx * 1.015).toFixed(dec);
+        setStopLoss(effSl);
+      }
+      if (!effTp1) {
+        effTp1 = (effectiveSide === 'LONG' ? refPx * 1.02 : refPx * 0.98).toFixed(dec);
+        setTp1(effTp1);
+      }
+      if (!effTp2) {
+        effTp2 = (effectiveSide === 'LONG' ? refPx * 1.035 : refPx * 0.965).toFixed(dec);
+        setTp2(effTp2);
+      }
+      if (!effTp3) {
+        effTp3 = (effectiveSide === 'LONG' ? refPx * 1.055 : refPx * 0.945).toFixed(dec);
+        setTp3(effTp3);
+      }
+    }
     setPendingConfirm({
       symbol,
       direction: effectiveSide,
       orderType,
+      marketType,
       entryPrice: orderType === 'LIMIT' ? limitPrice : snap?.market24h.lastPrice,
       leverage: effectiveLev,
       amountUsd: marginEst,
-      stopLoss,
-      tp1,
-      tp2: tp2 || undefined,
-      tp3: tp3 || undefined,
+      stopLoss: effSl,
+      tp1: effTp1,
+      tp2: effTp2 || undefined,
+      tp3: effTp3 || undefined,
       tradingMode: data.config.trading_mode,
     });
   };
@@ -507,29 +569,85 @@ export function TerminalPage({
   };
 
   const closePosition = async (id: string) => {
-    await apiFetch(`/api/trading/positions/${id}/close`, { method: 'POST' });
-    await onRefresh();
+    setPosBusyId(id);
+    setPosActionMsg('');
+    try {
+      await apiFetch(`/api/trading/positions/${id}/close`, { method: 'POST' });
+      tgNotifyHaptic('success');
+      setPosActionMsg(isFa ? 'پوزیشن با موفقیت بسته شد.' : 'Position closed.');
+      await onRefresh();
+    } catch (err) {
+      tgNotifyHaptic('error');
+      setPosActionMsg(err instanceof Error ? err.message : 'Close failed');
+    } finally {
+      setPosBusyId(null);
+    }
+  };
+
+  const partialClosePosition = async (id: string, closePct: number) => {
+    setPosBusyId(id);
+    setPosActionMsg('');
+    try {
+      const res = await apiFetch<{ ok: boolean; closedPct?: number; chunkPnl?: number; fullyClosed?: boolean }>(
+        `/api/trading/positions/${id}/partial-close`,
+        { method: 'POST', body: JSON.stringify({ closePct }) }
+      );
+      tgNotifyHaptic('success');
+      const pnlVal = Number(res.chunkPnl ?? 0);
+      setPosActionMsg(
+        isFa
+          ? `${res.fullyClosed ? 'بستن کامل' : `بستن پله‌ای ${closePct}%`} انجام شد (${pnlVal >= 0 ? '+' : ''}$${pnlVal.toFixed(2)})`
+          : `${closePct}% closed (${pnlVal >= 0 ? '+' : ''}$${pnlVal.toFixed(2)})`
+      );
+      await onRefresh();
+    } catch (err) {
+      tgNotifyHaptic('error');
+      setPosActionMsg(err instanceof Error ? err.message : 'Partial close failed');
+    } finally {
+      setPosBusyId(null);
+    }
   };
 
   const cancelPending = async (id: string) => {
-    await apiFetch(`/api/trading/pending/${id}`, { method: 'DELETE' });
-    await onRefresh();
+    setPosBusyId(id);
+    setPosActionMsg('');
+    try {
+      await apiFetch(`/api/trading/pending/${id}`, { method: 'DELETE' });
+      tgNotifyHaptic('success');
+      setPosActionMsg(isFa ? 'سفارش لیمیت لغو شد.' : 'Limit order cancelled.');
+      await onRefresh();
+    } catch (err) {
+      tgNotifyHaptic('error');
+      setPosActionMsg(err instanceof Error ? err.message : 'Cancel failed');
+    } finally {
+      setPosBusyId(null);
+    }
   };
 
   const saveEditTpSl = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editPos) return;
-    await apiFetch(`/api/trading/positions/${editPos.id}/tpsl`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        stopLoss: editForm.stopLoss,
-        tp1: editForm.tp1,
-        tp2: editForm.tp2 || undefined,
-        tp3: editForm.tp3 || undefined,
-      }),
-    });
-    setEditPos(null);
-    await onRefresh();
+    setEditBusy(true);
+    setEditError('');
+    try {
+      await apiFetch(`/api/trading/positions/${editPos.id}/tpsl`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          stopLoss: editForm.stopLoss,
+          tp1: editForm.tp1,
+          tp2: editForm.tp2 || undefined,
+          tp3: editForm.tp3 || undefined,
+        }),
+      });
+      tgNotifyHaptic('success');
+      setEditPos(null);
+      await onRefresh();
+    } catch (err) {
+      tgNotifyHaptic('error');
+      setEditError(err instanceof Error ? err.message : 'Failed to update TP/SL');
+    } finally {
+      setEditBusy(false);
+    }
   };
 
   const lastPx = Number(snap?.market24h.lastPrice || 0);
@@ -619,11 +737,133 @@ export function TerminalPage({
     }
   };
 
+  const editTpSlModal =
+    editPos &&
+    typeof document !== 'undefined' &&
+    createPortal(
+      <div
+        dir={isFa ? 'rtl' : 'ltr'}
+        className="fixed inset-0 z-[200] bg-black/75 backdrop-blur-sm grid place-items-center p-4"
+        onClick={() => setEditPos(null)}
+      >
+        <form onSubmit={saveEditTpSl} className="pop-in panel !bg-[var(--panel)] rounded-[26px] w-full max-w-sm p-6 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display font-bold text-base text-main">{isFa ? `ویرایش TP/SL · ${editPos.symbol}` : `Edit TP/SL · ${editPos.symbol}`}</h3>
+              <p dir="ltr" className="text-[10px] text-dim font-num">
+                {editPos.direction} · Entry ${editPos.entry_price} · {editPos.leverage}×
+              </p>
+            </div>
+            <button type="button" onClick={() => setEditPos(null)}><X className="w-4 h-4" /></button>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-sub">{isFa ? 'نحوه ورود:' : 'Input Mode:'}</span>
+            <TpSlModeSwitch
+              mode={editTpSlMode}
+              onChange={(next) => {
+                if (next === 'PCT') {
+                  const entryPx = Number(editPos.entry_price || 0);
+                  const pSl = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'SL', targetPrice: Number(editForm.stopLoss) });
+                  const p1 = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'TP', targetPrice: Number(editForm.tp1) });
+                  const p2 = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'TP', targetPrice: Number(editForm.tp2) });
+                  const p3 = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'TP', targetPrice: Number(editForm.tp3) });
+                  setEditPcts({
+                    stopLoss: pSl !== null ? String(pSl) : '1.5',
+                    tp1: p1 !== null ? String(p1) : '2',
+                    tp2: p2 !== null ? String(p2) : '',
+                    tp3: p3 !== null ? String(p3) : '',
+                  });
+                }
+                setEditTpSlMode(next);
+              }}
+              isFa={isFa}
+              compact
+            />
+          </div>
+
+          {editTpSlMode === 'PRICE' ? (
+            <>
+              <input value={editForm.stopLoss} onChange={(e) => setEditForm((f) => ({ ...f, stopLoss: e.target.value }))} placeholder="Stop Loss ($)" className="field font-num" required />
+              <input value={editForm.tp1} onChange={(e) => setEditForm((f) => ({ ...f, tp1: e.target.value }))} placeholder="TP1 ($)" className="field font-num" required />
+              <div className="grid grid-cols-2 gap-2">
+                <input value={editForm.tp2} onChange={(e) => setEditForm((f) => ({ ...f, tp2: e.target.value }))} placeholder="TP2 ($)" className="field font-num" />
+                <input value={editForm.tp3} onChange={(e) => setEditForm((f) => ({ ...f, tp3: e.target.value }))} placeholder="TP3 ($)" className="field font-num" />
+              </div>
+            </>
+          ) : (
+            <div className="space-y-2">
+              <div>
+                <div className="flex justify-between text-[10px] mb-1">
+                  <span className="text-loss font-bold">{isFa ? 'حد ضرر SL (%)' : 'Stop Loss (%)'}</span>
+                  <span dir="ltr" className="font-num text-dim">≈ ${editForm.stopLoss || '—'}</span>
+                </div>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.05}
+                  max={95}
+                  dir="ltr"
+                  value={editPcts.stopLoss}
+                  onChange={(e) => updateEditPct('stopLoss', e.target.value)}
+                  placeholder="SL %"
+                  className="field font-num"
+                  required
+                />
+              </div>
+              <div>
+                <div className="flex justify-between text-[10px] mb-1">
+                  <span className="text-jade font-bold">{isFa ? 'تارگت ۱ TP1 (%)' : 'TP 1 (%)'}</span>
+                  <span dir="ltr" className="font-num text-dim">≈ ${editForm.tp1 || '—'}</span>
+                </div>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.05}
+                  max={500}
+                  dir="ltr"
+                  value={editPcts.tp1}
+                  onChange={(e) => updateEditPct('tp1', e.target.value)}
+                  placeholder="TP1 %"
+                  className="field font-num"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <div className="flex justify-between text-[10px] mb-1">
+                    <span className="text-dim">TP2 (%)</span>
+                    {editForm.tp2 && <span dir="ltr" className="font-num text-dim">≈ ${editForm.tp2}</span>}
+                  </div>
+                  <input type="number" step="any" min={0.05} max={500} dir="ltr" value={editPcts.tp2} onChange={(e) => updateEditPct('tp2', e.target.value)} placeholder="TP2 %" className="field font-num" />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[10px] mb-1">
+                    <span className="text-dim">TP3 (%)</span>
+                    {editForm.tp3 && <span dir="ltr" className="font-num text-dim">≈ ${editForm.tp3}</span>}
+                  </div>
+                  <input type="number" step="any" min={0.05} max={500} dir="ltr" value={editPcts.tp3} onChange={(e) => updateEditPct('tp3', e.target.value)} placeholder="TP3 %" className="field font-num" />
+                </div>
+              </div>
+            </div>
+          )}
+          {editError && (
+            <div className="p-2.5 rounded-xl bg-rose-500/15 text-loss text-[11px] font-bold">
+              {editError}
+            </div>
+          )}
+          <button type="submit" disabled={editBusy} className="btn-gold w-full py-3 rounded-xl font-black">
+            {editBusy ? '...' : isFa ? 'ذخیره TP/SL' : 'Save TP/SL'}
+          </button>
+        </form>
+      </div>,
+      document.body
+    );
+
   if (uiMode === 'simple') {
     const coinBase = symbol.replace('USDT', '');
     const coinFaTitle = coinDisplayName(coinBase, isFa);
     const usdAmountStr = marginEst > 0 ? marginEst.toFixed(marginEst >= 10 ? 0 : 2) : '0';
-    const tomanAmountStr = marginEst > 0 ? formatTomanEq(marginEst) : '0';
+    const tomanAmountStr = marginEst > 0 ? formatTomanEq(marginEst, data.iranRate?.usdtIrt) : '0';
 
     return (
       <div className="space-y-4 max-w-2xl mx-auto">
@@ -902,7 +1142,7 @@ export function TerminalPage({
           <div className="py-2.5 flex items-center justify-between">
             <span className="text-dim font-semibold">{isFa ? 'قیمت تومانی' : 'Price (IRT)'}</span>
             <span dir="ltr" className="font-num font-bold text-main">
-              {isFa ? `${formatTomanEq(lastPx)} تومان` : `$${fmtPx(lastPx)}`}
+              {isFa ? `${formatTomanEq(lastPx, data.iranRate?.usdtIrt)} تومان` : `$${fmtPx(lastPx)}`}
             </span>
           </div>
           <div className="py-2.5 flex items-center justify-between">
@@ -921,6 +1161,97 @@ export function TerminalPage({
             </span>
           </div>
         </div>
+
+        {/* Simple Mode: Open Positions & Active Limit Orders */}
+        {(data.openTrades.length > 0 || (data.pendingOrders?.length ?? 0) > 0) && (
+          <div className="rounded-[20px] border hairline bg-[var(--panel)]/80 p-4 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-display font-bold text-main">
+                {isFa
+                  ? `معاملات و سفارش‌های فعال (${data.openTrades.length + (data.pendingOrders?.length || 0)})`
+                  : `Active Positions & Orders (${data.openTrades.length + (data.pendingOrders?.length || 0)})`}
+              </span>
+              {posActionMsg && <span className="text-[11px] font-bold text-[var(--gold)]">{posActionMsg}</span>}
+            </div>
+
+            {data.openTrades.map((p) => {
+              const u = Number(p.unrealized_pnl || 0);
+              const isBusy = posBusyId === p.id;
+              return (
+                <div key={p.id} className="surface-soft rounded-2xl border hairline p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <CoinIcon symbol={p.symbol} size={18} />
+                      <button type="button" onClick={() => setSymbol(p.symbol)} className="font-black text-main hover:underline">
+                        {coinDisplayName(p.symbol, isFa)}
+                      </button>
+                      <span className={`px-2 py-0.5 rounded-md font-black text-[10px] ${p.direction === 'LONG' ? 'bg-jade/15 text-jade' : 'bg-rose-500/15 text-loss'}`}>
+                        {p.direction} {p.leverage}×
+                      </span>
+                    </div>
+                    <div className="text-end">
+                      <div dir="ltr" className={`font-num font-black ${u >= 0 ? 'text-jade' : 'text-loss'}`}>
+                        {u >= 0 ? `+$${u.toFixed(2)}` : `-$${Math.abs(u).toFixed(2)}`}
+                      </div>
+                      {isFa && (
+                        <div className="text-[10px] text-dim font-num">
+                          {u >= 0 ? '+' : '-'}{formatTomanEq(Math.abs(u), data.iranRate?.usdtIrt)} تومان
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-dim">
+                    <span dir="ltr" className="font-num">
+                      Entry ${fmtPx(p.entry_price)} · SL ${fmtPx(p.current_stop_loss)} · TP1 ${fmtPx(p.tp1)}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => openEditTpSlModal(p)}
+                        className="btn-ghost px-2 py-1 rounded-lg font-bold text-[10.5px]"
+                      >
+                        TP/SL
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void partialClosePosition(p.id, 50)}
+                        className="px-2 py-1 rounded-lg surface-soft border hairline font-bold text-[10.5px] text-amber-400 hover:border-amber-400"
+                      >
+                        {isFa ? '۵۰٪ بستن' : '50% Close'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void closePosition(p.id)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-loss font-black text-[10.5px] hover:bg-rose-500 hover:text-white transition"
+                      >
+                        {isFa ? 'بستن' : 'Close'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {data.pendingOrders?.map((po) => (
+              <div key={po.id} className="surface-soft rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 border hairline text-[11px]">
+                <span className="truncate">
+                  <strong>{po.symbol}</strong> · {po.direction} Limit @ ${fmtPx(po.limit_price || po.price)}
+                </span>
+                <button
+                  type="button"
+                  disabled={posBusyId === po.id}
+                  onClick={() => void cancelPending(po.id)}
+                  className="text-loss font-bold hover:underline shrink-0"
+                >
+                  {isFa ? 'لغو' : 'Cancel'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* 5. Outlined Safety Notice Box matching image-3.png + Exchange vs Perp DEX Mini Guide */}
         <div className="rounded-[18px] border hairline bg-[var(--panel)]/50 px-4 py-3 space-y-1.5 text-[11px] text-sub leading-relaxed">
@@ -951,6 +1282,7 @@ export function TerminalPage({
           onConfirm={placeOrder}
           onCancel={() => setPendingConfirm(null)}
         />
+        {editTpSlModal}
       </div>
     );
   }
@@ -979,7 +1311,8 @@ export function TerminalPage({
 
   const bestBidPx = snap?.orderBook.bids?.[0]?.[0];
   const bestAskPx = snap?.orderBook.asks?.[0]?.[0];
-  const imbalanceVal = Number(snap?.imbalancePct ?? 50);
+  const rawImb = Number(snap?.imbalancePct ?? 0);
+  const imbalanceVal = Number.isFinite(rawImb) ? Math.max(0, Math.min(100, (100 + rawImb) / 2)) : 50;
 
   return (
     <div className="space-y-4">
@@ -1104,6 +1437,23 @@ export function TerminalPage({
               </span>
             </div>
             <div className="flex items-center gap-1.5">
+              {(tradeOverlay.stopLoss || tradeOverlay.tp1) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const dir = marketType === 'SPOT' ? 'LONG' : tradeOverlay.direction || side;
+                    setSide(dir);
+                    if (tradeOverlay.stopLoss) setStopLoss(String(tradeOverlay.stopLoss));
+                    if (tradeOverlay.tp1) setTp1(String(tradeOverlay.tp1));
+                    if (tradeOverlay.tp2) setTp2(String(tradeOverlay.tp2));
+                    if (tradeOverlay.tp3) setTp3(String(tradeOverlay.tp3));
+                    setOrderMsg(isFa ? 'سطوح ستاپ به فرم سفارش منتقل شد' : 'Setup levels applied to ticket');
+                  }}
+                  className="px-2.5 py-1 rounded-lg btn-emerald text-[10.5px] font-black"
+                >
+                  {isFa ? 'انتقال سطوح به فرم' : 'Apply to Ticket'}
+                </button>
+              )}
               {tradeOverlay.signalText && (
                 <button
                   type="button"
@@ -1138,7 +1488,7 @@ export function TerminalPage({
       {/* Main Equal-Height Pro Grid: 8 Columns TradingView Superchart + Pine Dock | 4 Columns Order Ticket */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         {/* Left 8 Columns: TradingView Superchart / Multi-Chart Grid + Pine Dock + Live Bid/Ask Pulse */}
-        <div className="xl:col-span-8 panel rounded-[26px] p-3 sm:p-4 flex flex-col justify-between gap-3">
+        <div className="xl:col-span-8 min-w-0 panel rounded-[26px] p-3 sm:p-4 flex flex-col justify-between gap-3">
           {layoutMode !== '1x1' ? (
             <MultiChartGrid
               lang={lang}
@@ -1255,7 +1605,7 @@ export function TerminalPage({
         </div>
 
         {/* Right 4 Columns: Clean, Equal-Height Pro Order Ticket */}
-        <form onSubmit={prepareOrderConfirmation} className="xl:col-span-4 panel rounded-[26px] p-4 sm:p-5 flex flex-col justify-between gap-3 text-xs">
+        <form onSubmit={prepareOrderConfirmation} className="xl:col-span-4 min-w-0 panel rounded-[26px] p-4 sm:p-5 flex flex-col justify-between gap-3 text-xs">
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -1285,7 +1635,7 @@ export function TerminalPage({
                       if (p2Px !== null) setTp2(formatLevelPrice(p2Px));
                       if (p3Px !== null) setTp3(formatLevelPrice(p3Px));
                     } else {
-                      applyAutoLevels(lastPx, s, orderType === 'LIMIT');
+                      applyAutoLevels(entryPx || lastPx, s, false);
                     }
                   }}
                   className={`py-2.5 rounded-lg font-black transition flex items-center justify-center gap-1.5 ${
@@ -1305,9 +1655,31 @@ export function TerminalPage({
                   type="button"
                   onClick={() => {
                     setOrderType(ot);
-                    if (ot === 'LIMIT' && !limitPrice && lastPx > 0) {
-                      const dec = lastPx >= 1000 ? 2 : lastPx >= 1 ? 4 : 6;
-                      setLimitPrice(lastPx.toFixed(dec));
+                    let effLimit = Number(limitPrice);
+                    if (ot === 'LIMIT' && !(effLimit > 0) && lastPx > 0) {
+                      effLimit = lastPx;
+                      setLimitPrice(lastPx.toFixed(priceDecimalsFor(lastPx)));
+                    }
+                    const entryPx = ot === 'LIMIT' && effLimit > 0 ? effLimit : lastPx;
+                    if (entryPx > 0) {
+                      if (tpslMode === 'PCT') {
+                        const slPx = calcPriceFromPct({ entryPrice: entryPx, side: effectiveSide, kind: 'SL', pct: Number(tpslPcts.stopLoss) });
+                        const p1Px = calcPriceFromPct({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', pct: Number(tpslPcts.tp1) });
+                        const p2Px = calcPriceFromPct({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', pct: Number(tpslPcts.tp2) });
+                        const p3Px = calcPriceFromPct({ entryPrice: entryPx, side: effectiveSide, kind: 'TP', pct: Number(tpslPcts.tp3) });
+                        if (slPx !== null) setStopLoss(formatLevelPrice(slPx));
+                        if (p1Px !== null) setTp1(formatLevelPrice(p1Px));
+                        if (p2Px !== null) setTp2(formatLevelPrice(p2Px));
+                        if (p3Px !== null) setTp3(formatLevelPrice(p3Px));
+                      } else if (ot === 'MARKET') {
+                        const curSl = Number(stopLoss);
+                        const curTp1 = Number(tp1);
+                        const badLong = effectiveSide === 'LONG' && (!(curSl > 0) || !(curTp1 > 0) || curSl >= entryPx || curTp1 <= entryPx);
+                        const badShort = effectiveSide === 'SHORT' && (!(curSl > 0) || !(curTp1 > 0) || curSl <= entryPx || curTp1 >= entryPx);
+                        if (badLong || badShort) {
+                          applyAutoLevels(entryPx, effectiveSide, false);
+                        }
+                      }
                     }
                   }}
                   className={`py-2 rounded-xl font-bold ${orderType === ot ? 'btn-gold' : 'btn-ghost text-dim'}`}
@@ -1399,7 +1771,7 @@ export function TerminalPage({
                   <TpSlModeSwitch mode={tpslMode} onChange={switchTicketTpSlMode} isFa={isFa} compact />
                   <button
                     type="button"
-                    onClick={() => applyAutoLevels(lastPx, effectiveSide, orderType === 'LIMIT')}
+                    onClick={() => applyAutoLevels(refEntry || lastPx, effectiveSide, false)}
                     className="text-[10px] font-bold text-[var(--gold)] hover:underline inline-flex items-center gap-1"
                   >
                     <RefreshCw className="w-3 h-3" />
@@ -1568,7 +1940,7 @@ export function TerminalPage({
                   </span>
                   <button
                     type="button"
-                    onClick={() => applyAutoLevels(lastPx, effectiveSide, false)}
+                    onClick={() => applyAutoLevels(refEntry || lastPx, effectiveSide, false)}
                     className="underline font-black"
                   >
                     {isFa ? 'اصلاح فوری' : 'Fix'}
@@ -1691,6 +2063,9 @@ export function TerminalPage({
 
         {rightIntel === 'positions' ? (
           <div className="space-y-3">
+            {posActionMsg && (
+              <div className="p-2.5 rounded-xl badge-signal text-xs font-bold">{posActionMsg}</div>
+            )}
             {data.openTrades.length === 0 ? (
               <div className="py-8 text-center text-xs text-dim surface-soft rounded-2xl">
                 {isFa ? 'پوزیشن بازی در این حساب ثبت نشده است.' : 'No open positions.'}
@@ -1699,38 +2074,61 @@ export function TerminalPage({
               <div className="space-y-2">
                 {data.openTrades.map((p) => {
                   const u = Number(p.unrealized_pnl || 0);
+                  const isBusy = posBusyId === p.id;
                   return (
-                    <div key={p.id} className="rounded-2xl bg-[var(--soft)] border hairline px-4 py-3 flex flex-wrap items-center gap-3 text-xs">
+                    <div key={p.id} className="rounded-2xl bg-[var(--soft)] border hairline px-3.5 sm:px-4 py-3 flex flex-wrap items-center gap-2.5 sm:gap-3 text-xs">
                       <span className={`px-2 py-0.5 rounded-md font-black text-[10px] ${p.direction === 'LONG' ? 'bg-jade/15 text-jade' : 'bg-rose-500/15 text-loss'}`}>
                         {p.direction} {p.leverage}×
                       </span>
                       <button type="button" onClick={() => setSymbol(p.symbol)} className="font-bold text-main hover:underline">
                         {p.symbol}
                       </button>
-                      <span dir="ltr" className="text-dim tabular">
-                        Entry ${p.entry_price} → Now ${p.mark_price ?? p.entry_price}
+                      <span dir="ltr" className="text-dim tabular text-[11px]">
+                        Entry ${fmtPx(p.entry_price)} → Now ${fmtPx(p.mark_price ?? p.entry_price)}
                       </span>
-                      <span dir="ltr" className="text-dim tabular">
-                        SL ${p.current_stop_loss} · TP1 ${p.tp1}
+                      <span dir="ltr" className="text-dim tabular text-[11px]">
+                        SL ${fmtPx(p.current_stop_loss)} · TP1 ${fmtPx(p.tp1)}
                       </span>
                       <span dir="ltr" className={`ms-auto font-num font-bold ${u >= 0 ? 'text-jade' : 'text-loss'}`}>
                         {u >= 0 ? `+$${u.toFixed(2)}` : `-$${Math.abs(u).toFixed(2)}`}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => openEditTpSlModal(p)}
-                        className="btn-ghost px-2.5 py-1.5 rounded-xl font-bold inline-flex items-center gap-1"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" /> TP/SL
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void closePosition(p.id)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500 text-loss hover:text-white font-black transition"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                        <span>{isFa ? 'بستن' : 'Close'}</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => openEditTpSlModal(p)}
+                          className="btn-ghost px-2.5 py-1.5 rounded-xl font-bold inline-flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" /> TP/SL
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void partialClosePosition(p.id, 25)}
+                          className="px-2 py-1.5 rounded-xl surface-soft border hairline text-[11px] font-bold text-dim hover:text-main hover:border-amber-400 transition"
+                          title={isFa ? 'بستن پله‌ای ۲۵٪ حجم باقی‌مانده' : 'Partial Close 25%'}
+                        >
+                          ۲۵٪
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void partialClosePosition(p.id, 50)}
+                          className="px-2 py-1.5 rounded-xl surface-soft border hairline text-[11px] font-bold text-amber-400 hover:border-amber-400 transition"
+                          title={isFa ? 'بستن پله‌ای ۵۰٪ حجم باقی‌مانده' : 'Partial Close 50%'}
+                        >
+                          ۵۰٪
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void closePosition(p.id)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500 text-loss hover:text-white font-black transition"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>{isFa ? 'بستن' : 'Close'}</span>
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -1740,9 +2138,16 @@ export function TerminalPage({
             {data.pendingOrders && data.pendingOrders.length > 0 && (
               <div className="pt-2 border-t hairline space-y-1.5">
                 {data.pendingOrders.map((po) => (
-                  <div key={po.id} className="surface-soft rounded-xl px-3.5 py-2 flex items-center justify-between text-xs">
-                    <span><strong>{po.symbol}</strong> · {po.direction} Limit @ ${po.limit_price}</span>
-                    <button type="button" onClick={() => void cancelPending(po.id)} className="text-loss font-bold hover:underline">
+                  <div key={po.id} className="surface-soft rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span>
+                      <strong>{po.symbol}</strong> · {po.direction} {po.market_type || 'FUTURES'} Limit @ ${fmtPx(po.limit_price || po.price)}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={posBusyId === po.id}
+                      onClick={() => void cancelPending(po.id)}
+                      className="text-loss font-bold hover:underline"
+                    >
                       {isFa ? 'لغو' : 'Cancel'}
                     </button>
                   </div>
@@ -1868,7 +2273,7 @@ export function TerminalPage({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-dim pb-2 border-b hairline">
               <span>{isFa ? `اسپرد لحظه‌ای: ${snap?.spreadPct ?? '0.02'}%` : `Spread: ${snap?.spreadPct ?? '0.02'}%`}</span>
-              <span>{isFa ? `نسبت فشار خریداران: ${snap?.imbalancePct ?? '50'}%` : `Bid Imbalance: ${snap?.imbalancePct ?? '50'}%`}</span>
+              <span>{isFa ? `نسبت فشار خریداران: ${imbalanceVal.toFixed(0)}%` : `Bid Share: ${imbalanceVal.toFixed(0)}%`}</span>
               <span className="text-[10px]">{isFa ? 'کلیک روی هر ردیف قیمت را در سفارش لیمیت قرار می‌دهد' : 'Click any level to fill Limit Price'}</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-num text-[11px]" dir="ltr">
@@ -2056,119 +2461,7 @@ export function TerminalPage({
         </div>
       )}
 
-      {editPos &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            dir={isFa ? 'rtl' : 'ltr'}
-            className="fixed inset-0 z-[200] bg-black/75 backdrop-blur-sm grid place-items-center p-4"
-            onClick={() => setEditPos(null)}
-          >
-            <form onSubmit={saveEditTpSl} className="pop-in panel !bg-[var(--panel)] rounded-[26px] w-full max-w-sm p-6 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="font-display font-bold text-base text-main">{isFa ? `ویرایش TP/SL · ${editPos.symbol}` : `Edit TP/SL · ${editPos.symbol}`}</h3>
-                  <p dir="ltr" className="text-[10px] text-dim font-num">
-                    {editPos.direction} · Entry ${editPos.entry_price} · {editPos.leverage}×
-                  </p>
-                </div>
-                <button type="button" onClick={() => setEditPos(null)}><X className="w-4 h-4" /></button>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold text-sub">{isFa ? 'نحوه ورود:' : 'Input Mode:'}</span>
-                <TpSlModeSwitch
-                  mode={editTpSlMode}
-                  onChange={(next) => {
-                    if (next === 'PCT') {
-                      const entryPx = Number(editPos.entry_price || 0);
-                      const pSl = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'SL', targetPrice: Number(editForm.stopLoss) });
-                      const p1 = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'TP', targetPrice: Number(editForm.tp1) });
-                      const p2 = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'TP', targetPrice: Number(editForm.tp2) });
-                      const p3 = calcPctFromPrice({ entryPrice: entryPx, side: editPos.direction, kind: 'TP', targetPrice: Number(editForm.tp3) });
-                      setEditPcts({
-                        stopLoss: pSl !== null ? String(pSl) : '1.5',
-                        tp1: p1 !== null ? String(p1) : '2',
-                        tp2: p2 !== null ? String(p2) : '',
-                        tp3: p3 !== null ? String(p3) : '',
-                      });
-                    }
-                    setEditTpSlMode(next);
-                  }}
-                  isFa={isFa}
-                  compact
-                />
-              </div>
-
-              {editTpSlMode === 'PRICE' ? (
-                <>
-                  <input value={editForm.stopLoss} onChange={(e) => setEditForm((f) => ({ ...f, stopLoss: e.target.value }))} placeholder="Stop Loss ($)" className="field font-num" required />
-                  <input value={editForm.tp1} onChange={(e) => setEditForm((f) => ({ ...f, tp1: e.target.value }))} placeholder="TP1 ($)" className="field font-num" required />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input value={editForm.tp2} onChange={(e) => setEditForm((f) => ({ ...f, tp2: e.target.value }))} placeholder="TP2 ($)" className="field font-num" />
-                    <input value={editForm.tp3} onChange={(e) => setEditForm((f) => ({ ...f, tp3: e.target.value }))} placeholder="TP3 ($)" className="field font-num" />
-                  </div>
-                </>
-              ) : (
-                <div className="space-y-2">
-                  <div>
-                    <div className="flex justify-between text-[10px] mb-1">
-                      <span className="text-loss font-bold">{isFa ? 'حد ضرر SL (%)' : 'Stop Loss (%)'}</span>
-                      <span dir="ltr" className="font-num text-dim">≈ ${editForm.stopLoss || '—'}</span>
-                    </div>
-                    <input
-                      type="number"
-                      step="any"
-                      min={0.05}
-                      max={95}
-                      dir="ltr"
-                      value={editPcts.stopLoss}
-                      onChange={(e) => updateEditPct('stopLoss', e.target.value)}
-                      placeholder="SL %"
-                      className="field font-num"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-[10px] mb-1">
-                      <span className="text-jade font-bold">{isFa ? 'تارگت ۱ TP1 (%)' : 'TP 1 (%)'}</span>
-                      <span dir="ltr" className="font-num text-dim">≈ ${editForm.tp1 || '—'}</span>
-                    </div>
-                    <input
-                      type="number"
-                      step="any"
-                      min={0.05}
-                      max={500}
-                      dir="ltr"
-                      value={editPcts.tp1}
-                      onChange={(e) => updateEditPct('tp1', e.target.value)}
-                      placeholder="TP1 %"
-                      className="field font-num"
-                      required
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <div className="flex justify-between text-[10px] mb-1">
-                        <span className="text-dim">TP2 (%)</span>
-                        {editForm.tp2 && <span dir="ltr" className="font-num text-dim">≈ ${editForm.tp2}</span>}
-                      </div>
-                      <input type="number" step="any" min={0.05} max={500} dir="ltr" value={editPcts.tp2} onChange={(e) => updateEditPct('tp2', e.target.value)} placeholder="TP2 %" className="field font-num" />
-                    </div>
-                    <div>
-                      <div className="flex justify-between text-[10px] mb-1">
-                        <span className="text-dim">TP3 (%)</span>
-                        {editForm.tp3 && <span dir="ltr" className="font-num text-dim">≈ ${editForm.tp3}</span>}
-                      </div>
-                      <input type="number" step="any" min={0.05} max={500} dir="ltr" value={editPcts.tp3} onChange={(e) => updateEditPct('tp3', e.target.value)} placeholder="TP3 %" className="field font-num" />
-                    </div>
-                  </div>
-                </div>
-              )}
-              <button type="submit" className="btn-gold w-full py-3 rounded-xl font-black">{isFa ? 'ذخیره TP/SL' : 'Save TP/SL'}</button>
-            </form>
-          </div>,
-          document.body
-        )}
+      {editTpSlModal}
 
       <ConfirmTradeSheet
         open={Boolean(pendingConfirm)}

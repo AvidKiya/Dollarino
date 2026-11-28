@@ -228,7 +228,8 @@ export function FloatingToastHost({ dir = 'rtl' }: { dir?: 'rtl' | 'ltr' }) {
           return [payload, ...withoutSameText].slice(0, 3);
         });
       },
-      (id) => removeItem(id)
+      (id) => removeItem(id),
+      () => setItems([])
     );
   }, [removeItem]);
 

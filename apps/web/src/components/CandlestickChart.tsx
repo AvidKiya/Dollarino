@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createChart, ColorType, LineStyle, LineType, type IChartApi, type ISeriesApi, type SeriesMarker, type Time } from 'lightweight-charts';
+import { priceDecimalsFor } from '../lib/tpsl';
 import type {
   Candle,
   CustomBarColor,
@@ -172,7 +173,7 @@ export function CandlestickChart({
     };
 
     const chart = createChart(el, {
-      width: Math.max(280, el.clientWidth || 600),
+      width: Math.max(220, el.clientWidth || 320),
       height,
       layout: {
         background: { type: ColorType.Solid, color: isLight ? '#ffffff' : '#060c1c' },
@@ -194,6 +195,8 @@ export function CandlestickChart({
     });
     chartRef.current = chart;
 
+    const lastPx = candles[candles.length - 1]?.close ?? levels?.entry ?? 0;
+    const pxDec = lastPx > 0 ? priceDecimalsFor(lastPx) : 2;
     const series = chart.addCandlestickSeries({
       upColor: '#10D856',
       downColor: '#f43f5e',
@@ -201,6 +204,11 @@ export function CandlestickChart({
       borderDownColor: '#f43f5e',
       wickUpColor: '#10D856',
       wickDownColor: '#f43f5e',
+      priceFormat: {
+        type: 'price',
+        precision: pxDec,
+        minMove: Number((10 ** -pxDec).toFixed(pxDec)),
+      },
     });
 
     const barColorMap = new Map<number, string>();
