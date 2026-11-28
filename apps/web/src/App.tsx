@@ -17,6 +17,7 @@ import { AppInlineTabLoader, AppSplashLoader } from './components/AppSplashLoade
 import { FloatingAiChat } from './components/FloatingAiChat';
 import { FloatingToastHost } from './components/FloatingToastHost';
 import { Layout, type UiMode } from './components/Layout';
+import { LiveVerificationModal } from './components/LiveVerificationModal';
 import { QuickLauncherModal } from './components/QuickWidgetsBar';
 import type { ExchangeMarket } from './components/SymbolPickerModal';
 import { apiFetch, ApiError, setStoredToken } from './lib/api';
@@ -157,6 +158,28 @@ export function App() {
   const [siteMaintenance, setSiteMaintenance] = useState<SiteMaintenanceInfo | null>(null);
   const [maintenanceAdminBypass, setMaintenanceAdminBypass] = useState(false);
   const [popupAckBusy, setPopupAckBusy] = useState(false);
+  const [globalLiveVerifyOpen, setGlobalLiveVerifyOpen] = useState(false);
+
+  useEffect(() => {
+    const onOpenLiveVerify = () => setGlobalLiveVerifyOpen(true);
+    window.addEventListener('dollarino:open-live-verify', onOpenLiveVerify);
+    return () => window.removeEventListener('dollarino:open-live-verify', onOpenLiveVerify);
+  }, []);
+
+  useEffect(() => {
+    const onRequireRiskTerms = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ routed?: boolean }>).detail;
+      if (detail?.routed) return;
+      if (activeTab !== 'overview') {
+        setActiveTab('overview');
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms', { detail: { routed: true } }));
+        }, 80);
+      }
+    };
+    window.addEventListener('dollarino:require-risk-terms', onRequireRiskTerms);
+    return () => window.removeEventListener('dollarino:require-risk-terms', onRequireRiskTerms);
+  }, [activeTab]);
 
   const checkSiteStatus = useCallback(async () => {
     try {
@@ -220,7 +243,27 @@ export function App() {
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [activeTab]);
+    if (user && !isSidePanelEmbed) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('tab', activeTab);
+        window.history.replaceState(null, '', url.pathname + url.search);
+      } catch {
+        // ignore history errors in sandboxed frames
+      }
+    }
+  }, [activeTab, user, isSidePanelEmbed]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('dir', lang === 'fa' ? 'rtl' : 'ltr');
+    root.setAttribute('lang', lang);
+    try {
+      localStorage.setItem('dollarino_lang', lang);
+    } catch {
+      // ignore storage errors
+    }
+  }, [lang]);
   const [verifyCardId, setVerifyCardId] = useState<string | null>(() => {
     const m = window.location.pathname.match(/^\/verify-card\/([A-Za-z0-9_-]+)/);
     return m?.[1] ?? null;
@@ -581,18 +624,28 @@ export function App() {
         tickInFlight = true;
         void apiFetch<{
           ok: boolean;
+          tradingMode?: 'PAPER' | 'LIVE';
           balance?: DashboardPayload['balance'];
           openTrades?: DashboardPayload['openTrades'];
           dexTrades?: DashboardPayload['dexTrades'];
           smartCopyPositions?: DashboardPayload['smartCopyPositions'];
           perpOrders?: DashboardPayload['perpOrders'];
           totalUnrealizedPnl?: number;
+          liveAccounting?: {
+            freeBalanceUsd: number;
+            lockedMarginUsd: number;
+            unrealizedPnlUsd: number;
+            totalEquityUsd: number;
+            openPositionsCount: number;
+            byMode: Record<'futures' | 'spot' | 'dex' | 'sniper' | 'copy', { openCount: number; lockedUsd: number; unrealizedPnlUsd: number }>;
+          };
         }>('/api/trading/live-ticks?poll=1')
           .then((t) => {
             if (cancelled || !t?.ok) return;
             const sig = JSON.stringify([
               t.balance?.free,
               t.balance?.total,
+              t.liveAccounting?.totalEquityUsd ?? 0,
               t.totalUnrealizedPnl ?? 0,
               t.openTrades?.length ?? 0,
               t.dexTrades?.length ?? 0,
@@ -606,22 +659,63 @@ export function App() {
               (t.perpOrders?.length ?? 0) > 0;
             if (!hasAny && sig === lastTickSigRef.current) return;
             lastTickSigRef.current = sig;
-            setDashboard((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    balance: t.balance ?? prev.balance,
-                    openTrades: t.openTrades ?? prev.openTrades,
-                    dexTrades: t.dexTrades ?? prev.dexTrades,
-                    smartCopyPositions: t.smartCopyPositions ?? prev.smartCopyPositions,
-                    perpOrders: t.perpOrders ?? prev.perpOrders,
-                    stats: {
-                      ...prev.stats,
-                      unrealizedPnl: t.totalUnrealizedPnl ?? prev.stats.unrealizedPnl,
-                    },
-                  }
-                : prev
-            );
+            setDashboard((prev) => {
+              if (!prev) return prev;
+              const la = t.liveAccounting;
+              const nextPortfolio =
+                prev.portfolioBreakdown && la
+                  ? {
+                      ...prev.portfolioBreakdown,
+                      freeBalanceUsd: la.freeBalanceUsd,
+                      lockedMarginUsd: la.lockedMarginUsd,
+                      unrealizedPnlUsd: la.unrealizedPnlUsd,
+                      totalEquityUsd: la.totalEquityUsd,
+                      openPositionsCount: la.openPositionsCount,
+                      totalOpenCount: la.openPositionsCount,
+                      modes: {
+                        futures: { ...prev.portfolioBreakdown.modes.futures, ...la.byMode.futures },
+                        spot: { ...prev.portfolioBreakdown.modes.spot, ...la.byMode.spot },
+                        dex: { ...prev.portfolioBreakdown.modes.dex, ...la.byMode.dex },
+                        sniper: { ...prev.portfolioBreakdown.modes.sniper, ...la.byMode.sniper },
+                        copy: { ...prev.portfolioBreakdown.modes.copy, ...la.byMode.copy },
+                      },
+                    }
+                  : prev.portfolioBreakdown;
+              const nextCapital =
+                prev.capitalSummary && la
+                  ? {
+                      ...prev.capitalSummary,
+                      walletFreeUsd: la.freeBalanceUsd,
+                      walletTotalUsd: Number((la.freeBalanceUsd + la.lockedMarginUsd).toFixed(2)),
+                      usedMarginUsd: la.lockedMarginUsd,
+                      remainingBudgetUsd: Number(
+                        Math.max(0, prev.capitalSummary.effectiveCapitalUsd - la.lockedMarginUsd).toFixed(2)
+                      ),
+                    }
+                  : prev.capitalSummary;
+              const nextWallet =
+                prev.walletSummary && la && t.tradingMode === 'PAPER'
+                  ? {
+                      ...prev.walletSummary,
+                      demoBalanceUsd: Number((la.freeBalanceUsd + la.lockedMarginUsd).toFixed(2)),
+                    }
+                  : prev.walletSummary;
+              return {
+                ...prev,
+                balance: t.balance ?? prev.balance,
+                openTrades: t.openTrades ?? prev.openTrades,
+                dexTrades: t.dexTrades ?? prev.dexTrades,
+                smartCopyPositions: t.smartCopyPositions ?? prev.smartCopyPositions,
+                perpOrders: t.perpOrders ?? prev.perpOrders,
+                portfolioBreakdown: nextPortfolio,
+                capitalSummary: nextCapital,
+                walletSummary: nextWallet,
+                stats: {
+                  ...prev.stats,
+                  unrealizedPnl: t.totalUnrealizedPnl ?? prev.stats.unrealizedPnl,
+                },
+              };
+            });
           })
           .catch(() => {})
           .finally(() => {
@@ -721,7 +815,11 @@ export function App() {
       } else {
         await apiFetch('/api/trading/bot/start', {
           method: 'POST',
-          body: JSON.stringify({ scanScope: dashboard.config.scan_scope || 'ALL_MARKET', activeEngines: parsedEngines }),
+          body: JSON.stringify({
+            scanScope: dashboard.config.scan_scope || 'ALL_MARKET',
+            activeEngines: parsedEngines,
+            acceptRiskTerms: true,
+          }),
         });
         pushFloatingToast(
           lang === 'fa' ? 'ربات معاملاتی با موفقیت روشن شد' : 'Trading bot is now active',
@@ -1033,15 +1131,17 @@ export function App() {
             />
           </Suspense>
         )}
-        <FloatingAiChat
-          lang={lang}
-          authenticated={false}
-          onGoAuth={() => {
-            setAuthMode('login');
-            setPublicScreen('auth');
-          }}
-        />
-        <FloatingToastHost />
+        {publicScreen === 'landing' && (
+          <FloatingAiChat
+            lang={lang}
+            authenticated={false}
+            onGoAuth={() => {
+              setAuthMode('login');
+              setPublicScreen('auth');
+            }}
+          />
+        )}
+        <FloatingToastHost dir={lang === 'fa' ? 'rtl' : 'ltr'} />
       </>
     );
   }
@@ -1166,7 +1266,7 @@ export function App() {
           data={dashboard}
           onRefresh={loadSessionAndDashboard}
           onNavigate={setActiveTab}
-          onSelectSymbolForTerminal={(sym) => openTerminalWithSymbol(sym)}
+          onSelectSymbolForTerminal={openTerminalWithSymbol}
         />
       )}
       {activeTab === 'myai' && (
@@ -1231,6 +1331,7 @@ export function App() {
           lang={lang}
           uiMode={uiMode}
           isAdmin={user.role === 'owner' || user.role === 'admin'}
+          user={user}
           data={dashboard}
           entitlement={dashboard.entitlement}
           onNavigate={setActiveTab}
@@ -1304,8 +1405,12 @@ export function App() {
       authenticated
       activeTab={activeTab}
       currentSymbol={terminalSymbol}
+      tradingMode={dashboard.config.trading_mode}
+      freeBalanceUsd={Number(dashboard.balance.free || 0)}
+      defaultLeverage={Number(dashboard.config.max_leverage || 5)}
       onNavigate={setActiveTab}
-      onSelectSymbolForTerminal={(sym) => openTerminalWithSymbol(sym)}
+      onSelectSymbolForTerminal={openTerminalWithSymbol}
+      onRefresh={loadSessionAndDashboard}
     />
     {installOpen && (
       <Suspense fallback={null}>
@@ -1495,6 +1600,16 @@ export function App() {
         </div>
       );
     })()}
+    <LiveVerificationModal
+      open={globalLiveVerifyOpen}
+      lang={lang}
+      initialStatus={dashboard?.accountVerification}
+      onClose={() => setGlobalLiveVerifyOpen(false)}
+      onVerified={async () => {
+        setGlobalLiveVerifyOpen(false);
+        await loadSessionAndDashboard();
+      }}
+    />
     <FloatingToastHost dir={lang === 'fa' ? 'rtl' : 'ltr'} />
     </>
   );

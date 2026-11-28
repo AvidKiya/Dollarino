@@ -19,7 +19,17 @@ import {
   verifyTotpCode,
 } from './crypto.js';
 import { buildClientFingerprints, enforceRateLimit, getClientIp } from './security.js';
-import { getAllCachedSystemSettings } from './services/settings-cache.js';
+import {
+  generateSixDigitOtp,
+  getLiveAccountVerificationStatus,
+  hashOtpCode,
+  isDisposableEmailDomain,
+  isPseudoLocalEmail,
+  isValidPersonalEmailFormat,
+  resolveEmailDeliveryConfig,
+  sendEmailMessage,
+} from './services/account-verification.js';
+import { getAllCachedSystemSettings, getBatchSystemSettings, invalidateSettingsCache } from './services/settings-cache.js';
 import { TelegramBotClient } from './telegram/client.js';
 import { publishSystemLogEvent } from './telegram/publisher.js';
 import { resolveOwnerTelegramId, resolveTelegramBotToken } from './telegram/token.js';
@@ -27,6 +37,8 @@ import { resolveOwnerTelegramId, resolveTelegramBotToken } from './telegram/toke
 const USER_PROFILE_COLUMNS = `
   id, email, username, display_name, auth_provider, role, is_blocked, telegram_id, telegram_username, telegram_first_name, telegram_link_code,
   wallet_balance_usdt, avatar_url, COALESCE(avatar_custom, 0) as avatar_custom, phone_number, phone_verified,
+  COALESCE(email_verified, 0) as email_verified, email_verified_at,
+  CASE WHEN google_sub IS NOT NULL OR auth_provider = 'google' THEN 1 ELSE 0 END as has_google_linked,
   COALESCE(has_custom_password, 0) as has_custom_password, COALESCE(profile_completed, 1) as profile_completed,
   COALESCE(must_change_credentials, 0) as must_change_credentials,
   COALESCE(totp_enabled, 0) as totp_enabled, display_bio,
@@ -451,6 +463,10 @@ export async function resetPrivilegedUserAccountToFreshState(db: D1Database, use
     db.prepare(`DELETE FROM exchange_connections WHERE user_id = ?`).bind(userId),
     db.prepare(`DELETE FROM telegram_bots WHERE user_id = ?`).bind(userId),
     db.prepare(`DELETE FROM user_subscriptions WHERE user_id = ?`).bind(userId),
+    db.prepare(`DELETE FROM account_notes WHERE user_id = ?`).bind(userId),
+    db.prepare(`DELETE FROM user_popup_acks WHERE user_id = ?`).bind(userId),
+    db.prepare(`DELETE FROM mobile_push_devices WHERE user_id = ?`).bind(userId),
+    db.prepare(`UPDATE copy_traders SET user_id = NULL WHERE user_id = ?`).bind(userId),
   ];
 
   for (const stmt of cleanups) {
@@ -491,12 +507,7 @@ export async function resetPrivilegedUserAccountToFreshState(db: D1Database, use
 }
 
 async function resolveGoogleOAuthConfig(env: Env): Promise<{ clientId: string; clientSecret: string }> {
-  const rows = await env.DB.prepare(
-    `SELECT key, value FROM system_settings WHERE key IN ('google_client_id', 'google_client_secret')`
-  )
-    .all<{ key: string; value: string }>()
-    .catch(() => ({ results: [] }));
-  const map = new Map(rows.results.map((r) => [r.key, (r.value || '').trim()]));
+  const map = await getBatchSystemSettings(env.DB, ['google_client_id', 'google_client_secret']);
   return {
     clientId: (env.GOOGLE_CLIENT_ID || map.get('google_client_id') || '').trim(),
     clientSecret: (env.GOOGLE_CLIENT_SECRET || map.get('google_client_secret') || '').trim(),
@@ -722,12 +733,26 @@ authRoutes.post('/register', async (c) => {
     () => ({} as { email?: string; username?: string; password?: string; referralCode?: string })
   );
   const email = (body.email ?? '').trim().toLowerCase();
-  const username = (body.username ?? '').trim() || email.split('@')[0] || 'trader';
+  const explicitUsername = (body.username ?? '').trim();
+  const fallbackName = (email.split('@')[0] || 'trader').replace(/[\x00-\x1f<>]/g, '').slice(0, 32);
+  const username = explicitUsername || (fallbackName.length >= 2 ? fallbackName : `${fallbackName}01`);
   const password = body.password ?? '';
   const referralCode = (body.referralCode ?? '').trim().toUpperCase();
 
-  if (!email.includes('@') || password.length < 6) {
+  if (!isValidPersonalEmailFormat(email) || isPseudoLocalEmail(email) || password.length < 6) {
     return c.json({ error: 'Valid email and password (min 6 chars) are required' }, 400);
+  }
+  if (username.length < 2 || username.length > 40 || /[\x00-\x1f<>]/.test(username)) {
+    return c.json({ error: 'نام کاربری باید بین ۲ تا ۴۰ کاراکتر معتبر باشد' }, 400);
+  }
+  if (isDisposableEmailDomain(email)) {
+    return c.json(
+      {
+        error: 'استفاده از ایمیل موقت یا یک‌بارمصرف مجاز نیست. لطفاً ایمیل شخصی معتبر وارد کنید.',
+        code: 'DISPOSABLE_EMAIL_BLOCKED',
+      },
+      400
+    );
   }
 
   const existing = await c.env.DB.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)').bind(email, username).first();
@@ -743,8 +768,8 @@ authRoutes.post('/register', async (c) => {
   const effectiveRefCode = await resolveEffectiveReferralCode(c.env.DB, referralCode, id);
 
   await c.env.DB.prepare(
-    `INSERT INTO users (id, email, username, display_name, password_hash, role, auth_provider, profile_completed, referral_code, referred_by, signup_ip_hash, signup_ua_hash)
-     VALUES (?, ?, ?, ?, ?, ?, 'email', 1, ?, ?, ?, ?)`
+    `INSERT INTO users (id, email, username, display_name, password_hash, has_custom_password, role, auth_provider, profile_completed, referral_code, referred_by, signup_ip_hash, signup_ua_hash)
+     VALUES (?, ?, ?, ?, ?, 1, ?, 'email', 1, ?, ?, ?, ?)`
   ).bind(id, email, username, username, passwordHash, role, myReferralCode, effectiveRefCode, fp.ipHash, fp.uaHash).run();
 
   await ensureUserDefaults(c.env.DB, id);
@@ -811,9 +836,13 @@ authRoutes.post('/register', async (c) => {
       role,
       auth_provider: 'email',
       profile_completed: 1,
+      email_verified: 0,
+      phone_verified: 0,
+      trust_wallet_verified: 0,
       totp_enabled: 0,
       telegram_id: null,
       referral_code: myReferralCode,
+      referred_by: effectiveRefCode,
     },
   }, 201);
 });
@@ -864,16 +893,46 @@ authRoutes.post('/bootstrap-owner', async (c) => {
   return c.json({ token, user: { id, email, username, role: 'owner', telegram_id: null } }, 201);
 });
 
+const BOT_USERNAME_HEAL_COOLDOWN = new WeakMap<object, number>();
+
 authRoutes.get('/providers', async (c) => {
-  const [toggles, google, botToken, defaultAdminReferralCode] = await Promise.all([
+  const [toggles, google, botToken, defaultAdminReferralCode, emailDelivery, reqLiveVer] = await Promise.all([
     resolveAuthProviderToggles(c.env.DB),
     resolveGoogleOAuthConfig(c.env),
     resolveTelegramBotToken(c.env),
     resolveEffectiveReferralCode(c.env.DB, null, ''),
+    resolveEmailDeliveryConfig(c.env),
+    getBatchSystemSettings(c.env.DB, ['require_live_account_verification']),
   ]);
   const googleConfigured = Boolean(google.clientId && google.clientSecret);
   const googleEnabled = toggles.googleAuthEnabled && googleConfigured;
-  const cleanBot = (toggles.botUsername || '').replace(/^@/, '');
+  const requireLiveAccountVerification = reqLiveVer.get('require_live_account_verification') !== 'false';
+  let cleanBot = (toggles.botUsername || '').replace(/^@/, '');
+  if (!cleanBot && botToken) {
+    const lastTry = BOT_USERNAME_HEAL_COOLDOWN.get(c.env.DB as unknown as object) || 0;
+    if (Date.now() - lastTry > 60_000) {
+      BOT_USERNAME_HEAL_COOLDOWN.set(c.env.DB as unknown as object, Date.now());
+      try {
+        const me = await Promise.race([
+          new TelegramBotClient(botToken).getMe(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        ]);
+        if (me?.username) {
+          cleanBot = me.username.replace(/^@/, '');
+          await c.env.DB.prepare(
+            `INSERT INTO system_settings (key, value, updated_at) VALUES ('bot_username', ?, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+          )
+            .bind(cleanBot)
+            .run()
+            .catch(() => {});
+          invalidateSettingsCache(c.env.DB);
+        }
+      } catch {
+        // Ignore network failure during optional bot username auto-heal
+      }
+    }
+  }
   return c.json({
     ok: true,
     passwordLoginEnabled: toggles.passwordLoginEnabled,
@@ -899,6 +958,8 @@ authRoutes.get('/providers', async (c) => {
     googleEnabled,
     googleConfigured,
     googleClientId: googleConfigured ? google.clientId : null,
+    emailOtpConfigured: emailDelivery.configured,
+    requireLiveAccountVerification,
     defaultAdminReferralCode,
   });
 });
@@ -1112,10 +1173,10 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
   }
 
   const currentRow = await c.env.DB.prepare(
-    `SELECT email, password_hash, COALESCE(has_custom_password, 0) as has_custom_password FROM users WHERE id = ?`
+    `SELECT email, username, password_hash, auth_provider, COALESCE(has_custom_password, 0) as has_custom_password FROM users WHERE id = ?`
   )
     .bind(u.id)
-    .first<{ email: string; password_hash: string; has_custom_password: number }>();
+    .first<{ email: string; username: string; password_hash: string; auth_provider: string | null; has_custom_password: number }>();
   if (!currentRow) return c.json({ error: 'User not found' }, 404);
 
   const updates: string[] = [];
@@ -1124,8 +1185,16 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
 
   if (typeof body.username === 'string') {
     const cleanName = body.username.trim();
-    if (cleanName.length < 2 || cleanName.length > 40) {
-      return c.json({ error: 'نام کاربری باید بین ۲ تا ۴۰ کاراکتر باشد' }, 400);
+    if (cleanName.length < 2 || cleanName.length > 40 || /[\x00-\x1f<>]/.test(cleanName)) {
+      return c.json({ error: 'نام کاربری باید بین ۲ تا ۴۰ کاراکتر معتبر باشد' }, 400);
+    }
+    if (cleanName.toLowerCase() !== currentRow.username.toLowerCase()) {
+      const takenUser = await c.env.DB.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ? LIMIT 1')
+        .bind(cleanName, u.id)
+        .first();
+      if (takenUser) {
+        return c.json({ error: 'این نام کاربری قبلاً برای حساب دیگری ثبت شده است' }, 409);
+      }
     }
     updates.push('username = ?');
     binds.push(cleanName);
@@ -1134,9 +1203,11 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
   if (typeof body.email === 'string') {
     const cleanEmail = body.email.trim().toLowerCase();
     if (cleanEmail !== currentRow.email) {
-      const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail);
-      if (!emailOk || cleanEmail.endsWith('.local') || cleanEmail.endsWith('@dollarino.app')) {
+      if (!isValidPersonalEmailFormat(cleanEmail) || isPseudoLocalEmail(cleanEmail)) {
         return c.json({ error: 'لطفاً یک ایمیل معتبر و شخصی وارد کنید' }, 400);
+      }
+      if (isDisposableEmailDomain(cleanEmail)) {
+        return c.json({ error: 'استفاده از ایمیل‌های موقت (Disposable) مجاز نیست.' }, 400);
       }
       const taken = await c.env.DB.prepare('SELECT id FROM users WHERE lower(email) = ? AND id != ? LIMIT 1')
         .bind(cleanEmail, u.id)
@@ -1146,6 +1217,12 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
       }
       updates.push('email = ?');
       binds.push(cleanEmail);
+      // Security: Changing email MUST invalidate any previous email verification state
+      updates.push('email_verified = 0');
+      updates.push('email_verified_at = NULL');
+      updates.push('email_verification_code_hash = NULL');
+      updates.push('email_verification_expires_at = NULL');
+      updates.push('email_verification_attempts = 0');
       nextEmailForToken = cleanEmail;
     }
   }
@@ -1164,7 +1241,8 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
       return c.json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد' }, 400);
     }
     const alreadyHadCustomPassword =
-      currentRow.has_custom_password === 1 && !currentRow.email.endsWith('@telegram.dollarino.local');
+      (currentRow.has_custom_password === 1 || currentRow.auth_provider === 'email') &&
+      !isPseudoLocalEmail(currentRow.email);
     if (alreadyHadCustomPassword) {
       if (!body.currentPassword || !(await verifyPassword(body.currentPassword, currentRow.password_hash))) {
         return c.json({ error: 'رمز عبور فعلی صحیح نیست' }, 401);
@@ -1237,11 +1315,14 @@ authRoutes.post('/telegram-link-code', requireAuth, async (c) => {
   ).bind(code, expiresAt, u.id).run();
 
   const toggles = await resolveAuthProviderToggles(c.env.DB);
+  const deepLinkUrl = toggles.botUsername ? `https://t.me/${toggles.botUsername}?start=${code}` : '';
   return c.json({
     code,
     expiresAt,
     command: `/link ${code}`,
-    deepLinkUrl: toggles.botUsername ? `https://t.me/${toggles.botUsername}?start=${code}` : '',
+    deepLinkUrl,
+    deepLink: deepLinkUrl || null,
+    botUsername: toggles.botUsername || '',
   });
 });
 
@@ -1255,8 +1336,8 @@ authRoutes.post('/telegram/merge-code', requireAuth, async (c) => {
   if (!cleanCode) return c.json({ error: 'کد اتصال را وارد کنید (مثلاً LINK-ABC123).' }, 400);
 
   const webUser = await c.env.DB.prepare(
-    `SELECT id, email, username, role, telegram_link_expires_at FROM users WHERE telegram_link_code = ?`
-  ).bind(cleanCode).first<{ id: string; email: string; username: string; role: string; telegram_link_expires_at: string | null }>();
+    `SELECT id, email, username, role, telegram_id, telegram_link_expires_at FROM users WHERE telegram_link_code = ?`
+  ).bind(cleanCode).first<{ id: string; email: string; username: string; role: string; telegram_id: string | null; telegram_link_expires_at: string | null }>();
 
   if (!webUser) {
     return c.json({ error: 'کد اتصال نامعتبر یا یافت نشد.' }, 404);
@@ -1266,6 +1347,12 @@ authRoutes.post('/telegram/merge-code', requireAuth, async (c) => {
   }
 
   if (webUser.id !== u.id) {
+    if (webUser.telegram_id && webUser.telegram_id !== u.telegramId) {
+      return c.json({ error: 'این حساب وب هم‌اکنون به یک اکانت تلگرام دیگر متصل است. ابتدا اتصال قبلی را قطع کنید.' }, 409);
+    }
+    if ((u.role === 'owner' || u.role === 'admin') && webUser.role !== u.role) {
+      return c.json({ error: 'انتقال اتصال تلگرام از حساب مدیریتی به حساب کاربری دیگر مجاز نیست.' }, 403);
+    }
     const currentTgRow = await c.env.DB.prepare(
       `SELECT telegram_id, telegram_username, telegram_first_name FROM users WHERE id = ?`
     ).bind(u.id).first<{ telegram_id: string | null; telegram_username: string | null; telegram_first_name: string | null }>();
@@ -1279,6 +1366,13 @@ authRoutes.post('/telegram/merge-code', requireAuth, async (c) => {
       currentTgRow?.telegram_first_name ?? null,
       webUser.id
     ).run();
+    invalidateAuthUserCache(c.env.DB, u.id);
+    invalidateAuthUserCache(c.env.DB, webUser.id);
+  } else {
+    await c.env.DB.prepare(
+      `UPDATE users SET telegram_link_code = NULL, telegram_link_expires_at = NULL WHERE id = ?`
+    ).bind(webUser.id).run();
+    invalidateAuthUserCache(c.env.DB, webUser.id);
   }
 
   const isHttps = isHttpsRequest(c);
@@ -1328,16 +1422,25 @@ authRoutes.post('/upgrade-demo', requireAuth, async (c) => {
   const username = (body.username ?? '').trim() || email.split('@')[0] || u.username;
   const password = body.password ?? '';
 
-  if (!email.includes('@') || email.endsWith('@dollarino.app') || password.length < 6) {
+  if (!isValidPersonalEmailFormat(email) || isPseudoLocalEmail(email) || password.length < 6) {
     return c.json({ error: 'Valid personal email and password (min 6 chars) are required' }, 400);
   }
-  const taken = await c.env.DB.prepare('SELECT id FROM users WHERE email = ? AND id != ?').bind(email, u.id).first();
-  if (taken) return c.json({ error: 'Email is already registered' }, 409);
+  if (isDisposableEmailDomain(email)) {
+    return c.json({ error: 'استفاده از ایمیل موقت یا یک‌بارمصرف مجاز نیست.' }, 400);
+  }
+  if (username.length < 2 || username.length > 40 || /[\x00-\x1f<>]/.test(username)) {
+    return c.json({ error: 'نام کاربری باید بین ۲ تا ۴۰ کاراکتر معتبر باشد' }, 400);
+  }
+  const taken = await c.env.DB.prepare('SELECT id FROM users WHERE (LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)) AND id != ?').bind(email, username, u.id).first();
+  if (taken) return c.json({ error: 'Email or username is already registered' }, 409);
 
   const hash = await hashPassword(password);
-  await c.env.DB.prepare('UPDATE users SET email = ?, username = ?, password_hash = ? WHERE id = ?')
+  await c.env.DB.prepare(
+    `UPDATE users SET email = ?, username = ?, password_hash = ?, has_custom_password = 1, auth_provider = 'email', profile_completed = 1, email_verified = 0, email_verified_at = NULL WHERE id = ?`
+  )
     .bind(email, username, hash, u.id)
     .run();
+  invalidateAuthUserCache(c.env.DB, u.id);
 
   const isHttps = isHttpsRequest(c);
   const token = await signJwt({ sub: u.id, email, role: u.role }, c.env.SESSION_JWT_SECRET);
@@ -1373,6 +1476,7 @@ authRoutes.post('/telegram-webapp', async (c) => {
   }
 
   const tgId = String(verified.user.id);
+  const pseudoEmail = `tg_${tgId}@telegram.dollarino.local`;
   const [ownerId, toggles] = await Promise.all([
     resolveOwnerTelegramId(c.env),
     resolveAuthProviderToggles(c.env.DB),
@@ -1382,8 +1486,8 @@ authRoutes.post('/telegram-webapp', async (c) => {
   let row = await c.env.DB.prepare(
     `SELECT id, email, username, display_name, role, is_blocked, telegram_id, avatar_url, phone_verified,
             COALESCE(totp_enabled, 0) as totp_enabled, totp_secret, secondary_password_hash
-     FROM users WHERE telegram_id = ?`
-  ).bind(tgId).first<{
+     FROM users WHERE telegram_id = ? OR LOWER(email) = LOWER(?) LIMIT 1`
+  ).bind(tgId, pseudoEmail).first<{
     id: string;
     email: string;
     username: string;
@@ -1398,7 +1502,25 @@ authRoutes.post('/telegram-webapp', async (c) => {
     secondary_password_hash?: string | null;
   }>();
 
-  if (!toggles.telegramAuthEnabled && !isConfiguredOwner && row?.role !== 'owner' && row?.role !== 'admin') {
+  if (row && !row.telegram_id) {
+    await c.env.DB.prepare(`UPDATE users SET telegram_id = ? WHERE id = ?`).bind(tgId, row.id).run().catch(() => {});
+    row.telegram_id = tgId;
+  }
+
+  let effectiveTelegramAuthEnabled = toggles.telegramAuthEnabled;
+  if (!effectiveTelegramAuthEnabled && !isConfiguredOwner) {
+    const freshFlag = await c.env.DB.prepare(
+      `SELECT value FROM system_settings WHERE key = 'auth_telegram_enabled' LIMIT 1`
+    )
+      .first<{ value: string }>()
+      .catch(() => null);
+    if (freshFlag?.value === 'true') {
+      effectiveTelegramAuthEnabled = true;
+      invalidateSettingsCache(c.env.DB);
+    }
+  }
+
+  if (!effectiveTelegramAuthEnabled && !isConfiguredOwner && row?.role !== 'owner' && row?.role !== 'admin') {
     return c.json(
       { error: 'ورود و ثبت‌نام از طریق تلگرام هنوز توسط مدیر سایت فعال نشده است.', code: 'TELEGRAM_AUTH_DISABLED' },
       403
@@ -1682,7 +1804,7 @@ authRoutes.delete('/account', requireSessionAuth, async (c) => {
   }
 
   const row = await c.env.DB.prepare(
-    `SELECT id, email, role, password_hash, telegram_id, COALESCE(has_custom_password, 0) as has_custom_password
+    `SELECT id, email, role, auth_provider, password_hash, telegram_id, COALESCE(has_custom_password, 0) as has_custom_password
      FROM users WHERE id = ?`
   )
     .bind(u.id)
@@ -1690,6 +1812,7 @@ authRoutes.delete('/account', requireSessionAuth, async (c) => {
       id: string;
       email: string;
       role: string;
+      auth_provider: string | null;
       password_hash: string;
       telegram_id: string | null;
       has_custom_password: number;
@@ -1698,7 +1821,7 @@ authRoutes.delete('/account', requireSessionAuth, async (c) => {
     return c.json({ error: 'Account not found' }, 404);
   }
 
-  const hasWebPwd = row.has_custom_password === 1 && !row.email.endsWith('@telegram.dollarino.local');
+  const hasWebPwd = (row.has_custom_password === 1 || row.auth_provider === 'email') && !isPseudoLocalEmail(row.email);
   if (hasWebPwd) {
     if (!body.password || !(await verifyPassword(body.password, row.password_hash))) {
       return c.json({ error: 'رمز عبور فعلی جهت تایید صحیح نیست.' }, 401);
@@ -1756,6 +1879,17 @@ authRoutes.delete('/account', requireSessionAuth, async (c) => {
     c.env.DB.prepare(`DELETE FROM referrals WHERE referrer_user_id = ? OR referred_user_id = ?`).bind(u.id, u.id),
     c.env.DB.prepare(`DELETE FROM referral_withdrawals WHERE user_id = ?`).bind(u.id),
     c.env.DB.prepare(`DELETE FROM dex_trades WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM copy_positions_v2 WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM copy_follow_rules WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM user_copy_vaults WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM perp_dex_orders WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM perp_dex_connections WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM tradingview_free_alerts WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM account_notes WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM user_popup_acks WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM server_fee_ledger WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM treasury_deposits WHERE user_id = ?`).bind(u.id),
+    c.env.DB.prepare(`DELETE FROM mobile_push_devices WHERE user_id = ?`).bind(u.id),
     c.env.DB.prepare(`DELETE FROM user_strategies WHERE user_id = ?`).bind(u.id),
     c.env.DB.prepare(`DELETE FROM wallet_ledger WHERE user_id = ?`).bind(u.id),
     c.env.DB.prepare(`DELETE FROM pending_orders WHERE user_id = ?`).bind(u.id),
@@ -1881,10 +2015,16 @@ authRoutes.post('/wallet/verify', async (c) => {
 
   await c.env.DB.prepare(`UPDATE trust_wallet_nonces SET used = 1 WHERE nonce = ?`).bind(nonce).run();
 
+  // Security: Only match accounts where this wallet was cryptographically verified (or created via wallet auth).
+  // Never let an attacker claim someone else's wallet simply by pasting a public 0x address in read-only mode!
   let row = await c.env.DB.prepare(
     `SELECT id, email, username, display_name, role, is_blocked, telegram_id,
             COALESCE(totp_enabled, 0) as totp_enabled, totp_secret
-     FROM users WHERE LOWER(trust_wallet_address) = LOWER(?) LIMIT 1`
+     FROM users
+     WHERE LOWER(trust_wallet_address) = LOWER(?)
+       AND (COALESCE(trust_wallet_verified, 0) = 1 OR auth_provider = 'wallet')
+     ORDER BY COALESCE(trust_wallet_verified, 0) DESC, created_at ASC
+     LIMIT 1`
   )
     .bind(address)
     .first<{
@@ -1901,6 +2041,13 @@ authRoutes.post('/wallet/verify', async (c) => {
 
   let isNewAccount = false;
   if (!row) {
+    // Clear any stale unverified read-only copy of this address on other accounts before binding cleanly
+    await c.env.DB.prepare(
+      `UPDATE users SET trust_wallet_address = NULL WHERE LOWER(trust_wallet_address) = LOWER(?) AND COALESCE(trust_wallet_verified, 0) = 0`
+    )
+      .bind(address)
+      .run()
+      .catch(() => {});
     isNewAccount = true;
     // Public wallet registration NEVER grants owner/admin role
     const role = 'user';
@@ -2019,8 +2166,9 @@ async function findOrCreateGoogleUser(
     await c.env.DB.prepare(
       `INSERT INTO users (
          id, email, username, display_name, auth_provider, google_sub, password_hash, role,
-         avatar_url, profile_completed, has_custom_password, referral_code, referred_by, signup_ip_hash, signup_ua_hash
-       ) VALUES (?, ?, ?, ?, 'google', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`
+         avatar_url, profile_completed, has_custom_password, email_verified, email_verified_at,
+         referral_code, referred_by, signup_ip_hash, signup_ua_hash
+       ) VALUES (?, ?, ?, ?, 'google', ?, ?, ?, ?, 0, 0, 1, datetime('now'), ?, ?, ?, ?)`
     )
       .bind(
         id,
@@ -2058,6 +2206,8 @@ async function findOrCreateGoogleUser(
       `UPDATE users
        SET google_sub = COALESCE(google_sub, ?),
            avatar_url = COALESCE(avatar_url, ?),
+           email_verified = 1,
+           email_verified_at = COALESCE(email_verified_at, datetime('now')),
            last_active_at = datetime('now')
        WHERE id = ?`
     )
@@ -2379,9 +2529,13 @@ authRoutes.post('/complete-profile', requireAuth, async (c) => {
   }
 
   let nextEmail = u.email;
+  let emailChanged = false;
   if (email) {
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.endsWith('.local')) {
+    if (!isValidPersonalEmailFormat(email) || isPseudoLocalEmail(email)) {
       return c.json({ error: 'فرمت ایمیل معتبر نیست.' }, 400);
+    }
+    if (isDisposableEmailDomain(email)) {
+      return c.json({ error: 'استفاده از ایمیل‌های موقت (Disposable) مجاز نیست.' }, 400);
     }
     const takenEmail = await c.env.DB.prepare(
       `SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ? LIMIT 1`
@@ -2391,6 +2545,7 @@ authRoutes.post('/complete-profile', requireAuth, async (c) => {
     if (takenEmail) {
       return c.json({ error: 'این ایمیل قبلاً ثبت شده است.' }, 409);
     }
+    emailChanged = email.toLowerCase() !== String(u.email || '').toLowerCase();
     nextEmail = email;
   }
 
@@ -2411,6 +2566,8 @@ authRoutes.post('/complete-profile', requireAuth, async (c) => {
      SET display_name = ?,
          username = ?,
          email = ?,
+         email_verified = CASE WHEN ? = 1 THEN 0 ELSE COALESCE(email_verified, 0) END,
+         email_verified_at = CASE WHEN ? = 1 THEN NULL ELSE email_verified_at END,
          phone_number = ?,
          password_hash = ?,
          has_custom_password = 1,
@@ -2418,7 +2575,7 @@ authRoutes.post('/complete-profile', requireAuth, async (c) => {
          last_active_at = datetime('now')
      WHERE id = ?`
   )
-    .bind(displayName, username, nextEmail, nextPhone, passwordHash, u.id)
+    .bind(displayName, username, nextEmail, emailChanged ? 1 : 0, emailChanged ? 1 : 0, nextPhone, passwordHash, u.id)
     .run();
 
   const isHttps = isHttpsRequest(c);
@@ -2821,4 +2978,392 @@ async function handleSecondFactorVerification(c: Context<{ Bindings: Env; Variab
 
 authRoutes.post('/2fa/verify-login', handleSecondFactorVerification);
 authRoutes.post('/verify-secondary-password', handleSecondFactorVerification);
+
+// ==================== 3) Live Account Verification (Email OTP / Telegram Phone / Wallet) ====================
+
+authRoutes.get('/verification-status', requireAuth, async (c) => {
+  const u = c.get('user');
+  const verification = await getLiveAccountVerificationStatus(c.env, u.id);
+  return c.json({ ok: true, verification });
+});
+
+authRoutes.post('/email/send-code', requireAuth, async (c) => {
+  const u = c.get('user');
+  if (u.authMethod === 'extension_key') {
+    return c.json({ error: 'تایید ایمیل با کلید اکستنشن مجاز نیست.' }, 403);
+  }
+  const clientIp = getClientIp(c.req.raw);
+  const rl = await enforceRateLimit(c.env, `email_otp:${u.id}:${clientIp}`, 6, 600);
+  if (!rl.allowed) {
+    return c.json({ error: `تعداد درخواست زیاد است. لطفاً ${rl.retryAfterSec} ثانیه دیگر تلاش کنید.` }, 429);
+  }
+
+  const body = await c.req.json<{ email?: string }>().catch(() => ({} as { email?: string }));
+  const row = await c.env.DB.prepare(
+    `SELECT id, email, username, COALESCE(email_verified, 0) as email_verified, email_verification_sent_at
+     FROM users WHERE id = ? LIMIT 1`
+  )
+    .bind(u.id)
+    .first<{
+      id: string;
+      email: string;
+      username: string;
+      email_verified: number;
+      email_verification_sent_at: string | null;
+    }>();
+  if (!row) return c.json({ error: 'User not found' }, 404);
+
+  const requestedEmail = (body.email ?? '').trim().toLowerCase();
+  let targetEmail = requestedEmail || String(row.email || '').trim().toLowerCase();
+
+  if (!isValidPersonalEmailFormat(targetEmail) || isPseudoLocalEmail(targetEmail)) {
+    return c.json(
+      {
+        error: 'لطفاً یک آدرس ایمیل واقعی و شخصی (مانند Gmail) وارد کنید.',
+        code: 'PERSONAL_EMAIL_REQUIRED',
+      },
+      400
+    );
+  }
+  if (isDisposableEmailDomain(targetEmail)) {
+    return c.json(
+      {
+        error: 'ایمیل‌های موقت (Disposable/TempMail) برای تایید حساب واقعی قابل قبول نیستند.',
+        code: 'DISPOSABLE_EMAIL_NOT_ALLOWED',
+      },
+      400
+    );
+  }
+
+  const emailChanged = targetEmail !== String(row.email || '').trim().toLowerCase();
+  if (emailChanged) {
+    const taken = await c.env.DB.prepare(`SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ? LIMIT 1`)
+      .bind(targetEmail, u.id)
+      .first();
+    if (taken) {
+      return c.json({ error: 'این ایمیل قبلاً برای حساب دیگری ثبت شده است.' }, 409);
+    }
+    await c.env.DB.prepare(
+      `UPDATE users
+       SET email = ?, email_verified = 0, email_verified_at = NULL,
+           email_verification_code_hash = NULL, email_verification_expires_at = NULL, email_verification_attempts = 0
+       WHERE id = ?`
+    )
+      .bind(targetEmail, u.id)
+      .run();
+    invalidateAuthUserCache(c.env.DB, u.id);
+  } else if (row.email_verified === 1) {
+    const verification = await getLiveAccountVerificationStatus(c.env, u.id);
+    return c.json({ ok: true, alreadyVerified: true, email: targetEmail, verification });
+  }
+
+  if (row.email_verification_sent_at) {
+    const sentMs = Date.parse(row.email_verification_sent_at.includes('T') ? row.email_verification_sent_at : row.email_verification_sent_at.replace(' ', 'T') + 'Z');
+    if (Number.isFinite(sentMs)) {
+      const waitSec = Math.ceil((60_000 - (Date.now() - sentMs)) / 1000);
+      if (waitSec > 0 && !emailChanged) {
+        return c.json({ error: `لطفاً ${waitSec} ثانیه صبر کنید و سپس دوباره درخواست کد دهید.` }, 429);
+      }
+    }
+  }
+
+  const emailCfg = await resolveEmailDeliveryConfig(c.env);
+  if (!emailCfg.configured) {
+    return c.json(
+      {
+        ok: false,
+        code: 'EMAIL_DELIVERY_NOT_CONFIGURED',
+        error:
+          'سرویس ارسال ایمیل (Resend / SMTP) هنوز در تنظیمات سرور توسط مدیر فعال نشده است. همین الان می‌توانید به‌صورت رایگان و فوری از طریق «تایید تلگرام + شماره تماس با ربات» یا «امضای کیف‌پول Trust Wallet» حسابتان را تایید کنید.',
+      },
+      503
+    );
+  }
+
+  const otpCode = generateSixDigitOtp();
+  const otpHash = await hashOtpCode(u.id, otpCode, c.env.SESSION_JWT_SECRET);
+  const expiresIso = new Date(Date.now() + 10 * 60_000).toISOString();
+
+  await c.env.DB.prepare(
+    `UPDATE users
+     SET email_verification_code_hash = ?,
+         email_verification_expires_at = ?,
+         email_verification_sent_at = datetime('now'),
+         email_verification_attempts = 0
+     WHERE id = ?`
+  )
+    .bind(otpHash, expiresIso, u.id)
+    .run();
+
+  const mailRes = await sendEmailMessage(c.env, {
+    to: targetEmail,
+    subject: `کد تایید حساب دلارینو: ${otpCode} · Dollarino Verification Code`,
+    text: `Dollarino Verification Code: ${otpCode}\n\nکد ۶ رقمی تایید ایمیل شما در دلارینو: ${otpCode}\nاین کد تا ۱۰ دقیقه معتبر است.`,
+    html: `<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;max-width:520px;margin:auto;background:#0b1120;color:#f8fafc;border-radius:16px;padding:24px;border:1px solid #1e293b">
+      <h2 style="margin:0 0 8px;color:#fbbf24">تایید ایمیل دلارینو (Dollarino)</h2>
+      <p style="font-size:14px;line-height:1.7;color:#cbd5e1">سلام ${row.username} عزیز، برای فعال‌سازی حساب واقعی و معاملات زنده، کد زیر را در سایت وارد کنید:</p>
+      <div style="margin:18px 0;padding:14px;text-align:center;font-size:28px;font-weight:bold;letter-spacing:8px;background:#111827;border-radius:12px;border:1px solid #334155;color:#34d399" dir="ltr">${otpCode}</div>
+      <p style="font-size:12px;color:#94a3b8">این کد تا ۱۰ دقیقه معتبر است. اگر شما درخواست نداده‌اید، این ایمیل را نادیده بگیرید.</p>
+    </div>`,
+  });
+
+  if (!mailRes.ok) {
+    return c.json(
+      {
+        ok: false,
+        code: 'EMAIL_SEND_FAILED',
+        error: `ارسال ایمیل با خطا مواجه شد: ${mailRes.error || 'خطای سرویس ایمیل'}. می‌توانید از تایید تلگرام یا کیف‌پول استفاده کنید.`,
+      },
+      502
+    );
+  }
+
+  return c.json({
+    ok: true,
+    email: targetEmail,
+    expiresInSeconds: 600,
+    message: `کد ۶ رقمی تایید به ایمیل ${targetEmail} ارسال شد.`,
+  });
+});
+
+authRoutes.post('/email/verify-code', requireAuth, async (c) => {
+  const u = c.get('user');
+  const body = await c.req.json<{ code?: string }>().catch(() => ({} as { code?: string }));
+  const cleanCode = normalizeTotpDigits(body.code);
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return c.json({ error: 'لطفاً کد ۶ رقمی ارسال‌شده به ایمیل را وارد کنید.' }, 400);
+  }
+
+  const row = await c.env.DB.prepare(
+    `SELECT id, email, role, email_verification_code_hash, email_verification_expires_at, COALESCE(email_verification_attempts, 0) as attempts
+     FROM users WHERE id = ? LIMIT 1`
+  )
+    .bind(u.id)
+    .first<{
+      id: string;
+      email: string;
+      role: string;
+      email_verification_code_hash: string | null;
+      email_verification_expires_at: string | null;
+      attempts: number;
+    }>();
+
+  if (!row || !row.email_verification_code_hash || !row.email_verification_expires_at) {
+    return c.json({ error: 'ابتدا درخواست ارسال کد به ایمیل را بزنید.' }, 400);
+  }
+  if (row.attempts >= 5) {
+    return c.json({ error: 'تعداد تلاش‌های نادرست به سقف ۵ بار رسید؛ لطفاً یک کد جدید درخواست کنید.' }, 429);
+  }
+  if (Date.parse(row.email_verification_expires_at) < Date.now()) {
+    return c.json({ error: 'کد تایید منقضی شده است؛ لطفاً کد جدید دریافت کنید.' }, 400);
+  }
+
+  const candidateHash = await hashOtpCode(u.id, cleanCode, c.env.SESSION_JWT_SECRET);
+  if (candidateHash !== row.email_verification_code_hash) {
+    await c.env.DB.prepare(`UPDATE users SET email_verification_attempts = COALESCE(email_verification_attempts, 0) + 1 WHERE id = ?`)
+      .bind(u.id)
+      .run();
+    return c.json({ error: 'کد تایید واردشده اشتباه است.' }, 401);
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE users
+     SET email_verified = 1,
+         email_verified_at = datetime('now'),
+         email_verification_code_hash = NULL,
+         email_verification_expires_at = NULL,
+         email_verification_attempts = 0
+     WHERE id = ?`
+  )
+    .bind(u.id)
+    .run();
+
+  await c.env.DB.prepare(
+    `INSERT INTO audit_logs (id, user_id, category, level, message) VALUES (?, ?, 'SYSTEM', 'INFO', ?)`
+  )
+    .bind(randomId('aud'), u.id, `ایمیل حساب کاربری با کد OTP تایید شد (${row.email}).`)
+    .run()
+    .catch(() => {});
+
+  invalidateAuthUserCache(c.env.DB, u.id);
+  const [fullUser, verification] = await Promise.all([
+    c.env.DB.prepare(`SELECT ${USER_PROFILE_COLUMNS} FROM users WHERE id = ?`).bind(u.id).first(),
+    getLiveAccountVerificationStatus(c.env, u.id),
+  ]);
+  return c.json({
+    ok: true,
+    message: 'ایمیل شما با موفقیت تایید شد! اکنون حساب شما برای حالت واقعی آماده است.',
+    user: fullUser,
+    verification,
+  });
+});
+
+// ==================== 4) Password Reset (Telegram Magic DM or Email OTP) ====================
+
+authRoutes.post('/password-reset/request', async (c) => {
+  const clientIp = getClientIp(c.req.raw);
+  const rl = await enforceRateLimit(c.env, `pwd_reset:${clientIp}`, 6, 600);
+  if (!rl.allowed) {
+    return c.json({ error: `تلاش بیش از حد. لطفاً ${rl.retryAfterSec} ثانیه دیگر تلاش کنید.` }, 429);
+  }
+  const body = await c.req.json<{ identifier?: string; email?: string }>().catch(() => ({} as { identifier?: string; email?: string }));
+  const ident = (body.identifier || body.email || '').trim().toLowerCase();
+  if (!ident || ident.length < 2) {
+    return c.json({ error: 'ایمیل یا نام کاربری حساب خود را وارد کنید.' }, 400);
+  }
+
+  const row = await c.env.DB.prepare(
+    `SELECT id, email, username, telegram_id, is_blocked FROM users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1`
+  )
+    .bind(ident, ident)
+    .first<{ id: string; email: string; username: string; telegram_id: string | null; is_blocked: number }>();
+
+  if (!row || row.is_blocked) {
+    // Avoid disclosing account existence loudly while still staying clear
+    return c.json({
+      ok: true,
+      method: 'pending',
+      message: 'اگر حسابی با این مشخصات موجود باشد و ایمیل یا تلگرام متصل داشته باشد، لینک یا کد بازیابی ارسال خواهد شد.',
+    });
+  }
+
+  // Option A: Instant 1-click Telegram Magic Login if Telegram is linked & bot token active
+  const botToken = await resolveTelegramBotToken(c.env);
+  if (row.telegram_id && botToken) {
+    const magicToken = `tglm_${randomId('rst')}_${Math.random().toString(36).slice(2, 10)}`;
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    await c.env.DB.prepare(`UPDATE users SET web_magic_token = ?, web_magic_expires_at = ? WHERE id = ?`)
+      .bind(magicToken, expiresAt, row.id)
+      .run();
+
+    const publicWeb = (c.env.PUBLIC_WEB_URL || 'https://dollarino.pages.dev').replace(/\/$/, '');
+    const loginUrl = `${publicWeb}/?tg_login=${encodeURIComponent(magicToken)}`;
+    const sent = await new TelegramBotClient(botToken)
+      .sendMessage(
+        row.telegram_id,
+        `🔐 **درخواست بازیابی دسترسی حساب «${row.username}»**\n\n` +
+          `با لینک زیر می‌توانید بدون نیاز به رمز وارد پنل شوید و از بخش «خدمات و پروفایل» رمز جدید تنظیم کنید (معتبر تا ۱۰ دقیقه):\n${loginUrl}`,
+        loginUrl.startsWith('https://')
+          ? { inlineKeyboard: [[{ text: '🔓 ورود مستقیم به حساب دلارینو', url: loginUrl, style: 'success' }]] }
+          : undefined
+      )
+      .catch(() => null);
+    if (sent) {
+      return c.json({
+        ok: true,
+        method: 'telegram',
+        message: 'لینک ورود سریع و بازیابی رمز به ربات تلگرام متصل شما ارسال شد!',
+      });
+    }
+  }
+
+  // Option B: Email OTP Password Reset if personal email & email provider configured
+  if (!isPseudoLocalEmail(row.email)) {
+    const emailCfg = await resolveEmailDeliveryConfig(c.env);
+    if (emailCfg.configured) {
+      const code = generateSixDigitOtp();
+      const codeHash = await hashOtpCode(`pwd:${row.id}`, code, c.env.SESSION_JWT_SECRET);
+      const expIso = new Date(Date.now() + 15 * 60_000).toISOString();
+      await c.env.DB.prepare(
+        `UPDATE users SET password_reset_code_hash = ?, password_reset_expires_at = ?, password_reset_attempts = 0 WHERE id = ?`
+      )
+        .bind(codeHash, expIso, row.id)
+        .run();
+
+      const mailRes = await sendEmailMessage(c.env, {
+        to: row.email,
+        subject: `کد بازیابی رمز عبور دلارینو: ${code} · Password Reset`,
+        text: `Dollarino Password Reset Code: ${code}\nکد بازیابی رمز عبور: ${code} (معتبر تا ۱۵ دقیقه)`,
+        html: `<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;max-width:520px;margin:auto;background:#0b1120;color:#f8fafc;border-radius:16px;padding:24px;border:1px solid #1e293b">
+          <h2 style="margin:0 0 8px;color:#fbbf24">بازیابی رمز عبور دلارینو</h2>
+          <p style="font-size:14px;color:#cbd5e1">کد ۶ رقمی زیر را برای تنظیم رمز عبور جدید در صفحه ورود وارد کنید:</p>
+          <div style="margin:18px 0;padding:14px;text-align:center;font-size:28px;font-weight:bold;letter-spacing:8px;background:#111827;border-radius:12px;border:1px solid #334155;color:#38bdf8" dir="ltr">${code}</div>
+          <p style="font-size:12px;color:#94a3b8">معتبر تا ۱۵ دقیقه. اگر شما این درخواست را ارسال نکرده‌اید، پیام را نادیده بگیرید.</p>
+        </div>`,
+      });
+      if (mailRes.ok) {
+        return c.json({
+          ok: true,
+          method: 'email_otp',
+          message: 'کد ۶ رقمی بازیابی رمز به ایمیل ثبت‌شده ارسال شد.',
+        });
+      }
+    }
+  }
+
+  return c.json(
+    {
+      ok: false,
+      code: 'NO_RECOVERY_CHANNEL',
+      error:
+        'برای این حساب هنوز ایمیل ارسال فعال یا تلگرام متصل تنظیم نشده است. اگر با گوگل یا کیف‌پول وارد شده‌اید، از همان روش ورود کنید یا با پشتیبانی تلگرام تماس بگیرید.',
+    },
+    400
+  );
+});
+
+authRoutes.post('/password-reset/confirm', async (c) => {
+  const clientIp = getClientIp(c.req.raw);
+  const rl = await enforceRateLimit(c.env, `pwd_reset_cfm:${clientIp}`, 10, 600);
+  if (!rl.allowed) return c.json({ error: `لطفاً ${rl.retryAfterSec} ثانیه صبر کنید.` }, 429);
+
+  const body = await c.req
+    .json<{ identifier?: string; email?: string; code?: string; newPassword?: string }>()
+    .catch(() => ({} as { identifier?: string; email?: string; code?: string; newPassword?: string }));
+  const ident = (body.identifier || body.email || '').trim().toLowerCase();
+  const code = normalizeTotpDigits(body.code);
+  const newPassword = body.newPassword || '';
+
+  if (!ident || !/^\d{6}$/.test(code) || newPassword.length < 6) {
+    return c.json({ error: 'ایمیل/نام کاربری، کد ۶ رقمی و رمز عبور جدید (حداقل ۶ کاراکتر) الزامی است.' }, 400);
+  }
+
+  const row = await c.env.DB.prepare(
+    `SELECT id, password_reset_code_hash, password_reset_expires_at, COALESCE(password_reset_attempts, 0) as attempts
+     FROM users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1`
+  )
+    .bind(ident, ident)
+    .first<{
+      id: string;
+      password_reset_code_hash: string | null;
+      password_reset_expires_at: string | null;
+      attempts: number;
+    }>();
+
+  if (!row || !row.password_reset_code_hash || !row.password_reset_expires_at) {
+    return c.json({ error: 'کد بازیابی معتبر یافت نشد؛ لطفاً دوباره درخواست بازیابی دهید.' }, 400);
+  }
+  if (row.attempts >= 5) {
+    return c.json({ error: 'تعداد تلاش‌های اشتباه به سقف مجاز رسید؛ دوباره کد درخواست کنید.' }, 429);
+  }
+  if (Date.parse(row.password_reset_expires_at) < Date.now()) {
+    return c.json({ error: 'کد بازیابی منقضی شده است.' }, 400);
+  }
+
+  const candidateHash = await hashOtpCode(`pwd:${row.id}`, code, c.env.SESSION_JWT_SECRET);
+  if (candidateHash !== row.password_reset_code_hash) {
+    await c.env.DB.prepare(`UPDATE users SET password_reset_attempts = COALESCE(password_reset_attempts, 0) + 1 WHERE id = ?`)
+      .bind(row.id)
+      .run();
+    return c.json({ error: 'کد ۶ رقمی بازیابی نادرست است.' }, 401);
+  }
+
+  const pwdHash = await hashPassword(newPassword);
+  await c.env.DB.prepare(
+    `UPDATE users
+     SET password_hash = ?,
+         has_custom_password = 1,
+         email_verified = CASE WHEN email NOT LIKE '%.local' THEN 1 ELSE COALESCE(email_verified, 0) END,
+         email_verified_at = CASE WHEN email NOT LIKE '%.local' THEN COALESCE(email_verified_at, datetime('now')) ELSE email_verified_at END,
+         password_reset_code_hash = NULL,
+         password_reset_expires_at = NULL,
+         password_reset_attempts = 0
+     WHERE id = ?`
+  )
+    .bind(pwdHash, row.id)
+    .run();
+
+  invalidateAuthUserCache(c.env.DB, row.id);
+  return c.json({ ok: true, message: 'رمز عبور جدید با موفقیت تنظیم شد! اکنون می‌توانید وارد شوید.' });
+});
 

@@ -2,23 +2,57 @@ import { useEffect, useState } from 'react';
 import {
   BrainCircuit,
   CheckCircle2,
+  Cpu,
+  Eye,
+  KeyRound,
   MessageSquare,
+  Plus,
   Radar,
+  RefreshCw,
   Save,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { DedicatedAiChatSurface } from '../components/FloatingAiChat';
 import { CoinIcon } from '../components/CoinIcon';
+import { ConfirmTradeSheet, type PendingTradeConfirmation } from '../components/ConfirmTradeSheet';
 import { SlidingSwitch } from '../components/ProDropdown';
 import { SmoothSlider } from '../components/SmoothSlider';
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
-import type { DashboardPayload, NavTab } from '../lib/types';
+import { priceDecimalsFor } from '../lib/tpsl';
+import type { DashboardPayload, NavTab, SelectableAIModel, TerminalTradeOverlay } from '../lib/types';
 import { pushFloatingToast } from '../lib/toast';
 
 type AiTab = 'chat' | 'models';
+
+interface UserAiConnRow {
+  id: string;
+  provider: 'deepseek' | 'anthropic' | 'openai' | 'gemini' | 'openai_compatible';
+  label: string;
+  model: string;
+  base_url: string | null;
+  is_active: number;
+  api_key_masked: string;
+  calls_today: number;
+  daily_call_cap: number;
+}
+
+interface AiScanCardItem {
+  symbol: string;
+  timeframe?: string;
+  action: 'LONG' | 'SHORT' | 'SKIP' | 'HOLD';
+  confidence: number;
+  entry: number;
+  stopLoss: number;
+  tp1: number;
+  tp2?: number;
+  tp3?: number;
+  leverage?: number;
+  thesis: string;
+}
 
 export function AiChatPage({
   lang,
@@ -31,7 +65,7 @@ export function AiChatPage({
   data?: DashboardPayload | null;
   onRefresh?: () => Promise<void>;
   onNavigate: (tab: NavTab) => void;
-  onSelectSymbolForTerminal: (symbol: string) => void;
+  onSelectSymbolForTerminal: (symbol: string, market?: 'SPOT' | 'FUTURES', overlay?: TerminalTradeOverlay | null) => void;
 }) {
   const isFa = lang === 'fa';
   const [tab, setTab] = useState<AiTab>(() => {
@@ -85,17 +119,40 @@ export function AiChatPage({
   const [autoFlip, setAutoFlip] = useState<boolean>(Boolean(cfg?.allow_auto_flip));
   const [saving, setSaving] = useState(false);
   const [scanBusy, setScanBusy] = useState(false);
-  const [scanResults, setScanResults] = useState<
-    Array<{
-      symbol: string;
-      action: 'LONG' | 'SHORT' | 'SKIP';
-      confidence: number;
-      entry: number;
-      stopLoss: number;
-      tp1: number;
-      thesis: string;
-    }>
-  >([]);
+  const [scanResults, setScanResults] = useState<AiScanCardItem[]>([]);
+  const [pendingScanConfirm, setPendingScanConfirm] = useState<PendingTradeConfirmation | null>(null);
+  const [execScanBusy, setExecScanBusy] = useState(false);
+
+  // User AI model selector & personal BYOAI connections state
+  const [selectableModels, setSelectableModels] = useState<SelectableAIModel[]>([]);
+  const [activeModelId, setActiveModelId] = useState<string>('');
+  const [userAiConns, setUserAiConns] = useState<UserAiConnRow[]>([]);
+  const [byoProvider, setByoProvider] = useState<'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'openai_compatible'>('openai');
+  const [byoModel, setByoModel] = useState('gpt-4o-mini');
+  const [byoBaseUrl, setByoBaseUrl] = useState('');
+  const [byoKey, setByoKey] = useState('');
+  const [byoLabel, setByoLabel] = useState('');
+  const [byoBusy, setByoBusy] = useState(false);
+
+  const loadAiModelControl = async () => {
+    const [mRes, cRes] = await Promise.all([
+      apiFetch<{ models: SelectableAIModel[]; selectedModelId?: string }>('/api/ai-assistant/models').catch(() => null),
+      apiFetch<{ connections: UserAiConnRow[] }>('/api/connections/ai').catch(() => null),
+    ]);
+    if (mRes?.models) {
+      setSelectableModels(mRes.models);
+      setActiveModelId(mRes.selectedModelId || mRes.models.find((m) => m.isDefault)?.id || mRes.models[0]?.id || '');
+    }
+    if (cRes?.connections) {
+      setUserAiConns(cRes.connections);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'models') {
+      void loadAiModelControl();
+    }
+  }, [tab]);
 
   useEffect(() => {
     if (!cfg) return;
@@ -138,15 +195,7 @@ export function AiChatPage({
     try {
       const res = await apiFetch<{
         ok?: boolean;
-        results?: Array<{
-          symbol: string;
-          action: 'LONG' | 'SHORT' | 'SKIP';
-          confidence: number;
-          entry: number;
-          stopLoss: number;
-          tp1: number;
-          thesis: string;
-        }>;
+        results?: AiScanCardItem[];
       }>('/api/trading/ai-scan-now', {
         method: 'POST',
         body: JSON.stringify({ autoExecute: false }),
@@ -157,6 +206,148 @@ export function AiChatPage({
       pushFloatingToast(err instanceof Error ? err.message : 'AI scan failed', 'error');
     } finally {
       setScanBusy(false);
+    }
+  };
+
+  const selectChatModel = async (modelId: string) => {
+    setActiveModelId(modelId);
+    try {
+      await apiFetch('/api/ai-assistant/select-model', {
+        method: 'POST',
+        body: JSON.stringify({ modelId }),
+      });
+      pushFloatingToast(isFa ? 'مدل چت و تحلیل چارت با موفقیت تغییر یافت' : 'Active Chat/Vision model updated', 'success');
+    } catch (err) {
+      pushFloatingToast(err instanceof Error ? err.message : 'Model selection failed', 'error');
+    }
+  };
+
+  const savePersonalAiConnection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!byoModel.trim() || !byoKey.trim()) return;
+    setByoBusy(true);
+    try {
+      await apiFetch('/api/connections/ai', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: byoProvider,
+          model: byoModel.trim(),
+          baseUrl: byoBaseUrl.trim() || undefined,
+          label: byoLabel.trim() || undefined,
+          apiKey: byoKey.trim(),
+        }),
+      });
+      setByoKey('');
+      setByoLabel('');
+      pushFloatingToast(isFa ? 'مدل شخصی AI ذخیره و فعال شد ✅' : 'Personal AI model saved & activated ✅', 'success');
+      await loadAiModelControl();
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      pushFloatingToast(err instanceof Error ? err.message : 'Failed to save AI model', 'error');
+    } finally {
+      setByoBusy(false);
+    }
+  };
+
+  const testPersonalAi = async () => {
+    setByoBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; model?: string; reply?: string; error?: string }>('/api/connections/ai/test', {
+        method: 'POST',
+      });
+      pushFloatingToast(
+        res.ok
+          ? isFa
+            ? `اتصال مدل ${res.model || ''} تایید شد ✅`
+            : `Connected to ${res.model || 'AI'} ✅`
+          : res.error || 'AI connection test failed',
+        res.ok ? 'success' : 'error'
+      );
+    } catch (err) {
+      pushFloatingToast(err instanceof Error ? err.message : 'Test failed', 'error');
+    } finally {
+      setByoBusy(false);
+    }
+  };
+
+  const activatePersonalAi = async (id: string) => {
+    setByoBusy(true);
+    try {
+      await apiFetch(`/api/connections/ai/${id}/activate`, { method: 'POST' });
+      pushFloatingToast(isFa ? 'مدل شخصی فعال شد' : 'Personal AI activated', 'success');
+      await loadAiModelControl();
+    } catch (err) {
+      pushFloatingToast(err instanceof Error ? err.message : 'Failed', 'error');
+    } finally {
+      setByoBusy(false);
+    }
+  };
+
+  const deletePersonalAi = async (id: string) => {
+    setByoBusy(true);
+    try {
+      await apiFetch(`/api/connections/ai/${id}`, { method: 'DELETE' });
+      await loadAiModelControl();
+    } catch (err) {
+      pushFloatingToast(err instanceof Error ? err.message : 'Delete failed', 'error');
+    } finally {
+      setByoBusy(false);
+    }
+  };
+
+  const prepareScanSetupConfirm = (r: AiScanCardItem) => {
+    if (r.action !== 'LONG' && r.action !== 'SHORT') return;
+    const dec = priceDecimalsFor(r.entry || 1);
+    const freeCash = Number(data?.balance?.free || 0);
+    setPendingScanConfirm({
+      symbol: r.symbol,
+      direction: r.action,
+      orderType: 'MARKET',
+      marketType: 'FUTURES',
+      entryPrice: r.entry ? Number(r.entry).toFixed(dec) : undefined,
+      leverage: Math.max(1, Math.min(Number(cfg?.max_leverage ?? 10), Number(r.leverage ?? cfg?.max_leverage ?? 5))),
+      amountUsd: freeCash > 0 ? Math.max(10, (freeCash * 5) / 100) : undefined,
+      stopLoss: r.stopLoss ? Number(r.stopLoss).toFixed(dec) : undefined,
+      tp1: r.tp1 ? Number(r.tp1).toFixed(dec) : undefined,
+      tp2: r.tp2 ? Number(r.tp2).toFixed(dec) : undefined,
+      tp3: r.tp3 ? Number(r.tp3).toFixed(dec) : undefined,
+      tradingMode: cfg?.trading_mode || 'PAPER',
+    });
+  };
+
+  const executeScanSetup = async () => {
+    if (!pendingScanConfirm) return;
+    setExecScanBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; error?: string }>('/api/trading/orders/manual', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: pendingScanConfirm.symbol,
+          direction: pendingScanConfirm.direction,
+          orderType: 'MARKET',
+          marketType: 'FUTURES',
+          leverage: pendingScanConfirm.leverage,
+          marginPct: 5,
+          stopLoss: pendingScanConfirm.stopLoss,
+          tp1: pendingScanConfirm.tp1,
+          tp2: pendingScanConfirm.tp2,
+          tp3: pendingScanConfirm.tp3,
+        }),
+      });
+      if (res.ok) {
+        pushFloatingToast(
+          isFa ? `ستاپ ${pendingScanConfirm.symbol} با محافظت SL/TP اجرا شد ✅` : `${pendingScanConfirm.symbol} setup safely executed ✅`,
+          'success'
+        );
+        setPendingScanConfirm(null);
+        if (onRefresh) await onRefresh();
+      } else {
+        pushFloatingToast(res.error || 'Execution error', 'error');
+      }
+    } catch (err) {
+      pushFloatingToast(err instanceof Error ? err.message : 'Execution failed', 'error');
+    } finally {
+      setExecScanBusy(false);
     }
   };
 
@@ -399,42 +590,244 @@ export function AiChatPage({
 
             {scanResults.length > 0 && (
               <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-2">
-                {scanResults.map((r) => (
-                  <div key={r.symbol} className="surface-soft rounded-2xl p-3.5 space-y-1.5 border hairline text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 font-black text-main">
-                        <CoinIcon symbol={r.symbol} size={20} />
-                        <span>{r.symbol.replace('USDT', '')}</span>
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                          r.action === 'LONG'
-                            ? 'bg-emerald-500/15 text-jade'
-                            : r.action === 'SHORT'
-                              ? 'bg-rose-500/15 text-loss'
-                              : 'bg-black/10 dark:bg-white/10 text-dim'
-                        }`}
-                      >
-                        {r.action} · {r.confidence}%
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-dim line-clamp-2">{r.thesis}</p>
-                    {r.action !== 'SKIP' && (
-                      <div className="flex items-center justify-between pt-1 text-[10px] font-num" dir="ltr">
-                        <span className="text-main">EN ${r.entry} · SL ${r.stopLoss}</span>
-                        <button
-                          type="button"
-                          onClick={() => onSelectSymbolForTerminal(r.symbol)}
-                          className="text-brand font-black hover:underline"
+                {scanResults.map((r) => {
+                  const dec = priceDecimalsFor(r.entry || 1);
+                  const actionable = r.action === 'LONG' || r.action === 'SHORT';
+                  return (
+                    <div key={r.symbol} className="surface-soft rounded-2xl p-3.5 space-y-2 border hairline text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-black text-main">
+                          <CoinIcon symbol={r.symbol} size={20} />
+                          <span>{r.symbol.replace('USDT', '')}</span>
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                            r.action === 'LONG'
+                              ? 'bg-emerald-500/15 text-jade'
+                              : r.action === 'SHORT'
+                                ? 'bg-rose-500/15 text-loss'
+                                : 'bg-black/10 dark:bg-white/10 text-dim'
+                          }`}
                         >
-                          {isFa ? 'پایانه' : 'Terminal'}
-                        </button>
+                          {r.action} · {r.confidence}%
+                        </span>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      <p className="text-[11px] text-dim line-clamp-2">{r.thesis}</p>
+                      {actionable && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="text-[10px] font-num text-main" dir="ltr">
+                            EN ${Number(r.entry || 0).toFixed(dec)} · SL ${Number(r.stopLoss || 0).toFixed(dec)}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => prepareScanSetupConfirm(r)}
+                              className="btn-emerald flex-1 py-1.5 rounded-lg text-[10px] font-black"
+                            >
+                              {isFa ? 'اجرای امن' : 'Safe Execute'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSelectSymbolForTerminal(r.symbol, 'FUTURES', {
+                                  symbol: r.symbol,
+                                  direction: r.action as 'LONG' | 'SHORT',
+                                  entryPrice: r.entry,
+                                  stopLoss: r.stopLoss,
+                                  tp1: r.tp1,
+                                  tp2: r.tp2 ?? null,
+                                  tp3: r.tp3 ?? null,
+                                  sourceLabel: isFa ? 'اسکن مدل AI' : 'AI Model Scan',
+                                  signalText: r.thesis,
+                                })
+                              }
+                              className="btn-ghost px-2.5 py-1.5 rounded-lg text-[10px] font-black text-brand"
+                            >
+                              {isFa ? 'پایانه' : 'Chart'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
+          </div>
+
+          {/* Chat & Vision Model Selector + Personal BYOAI Connection Control */}
+          <div className="grid lg:grid-cols-2 gap-4">
+            <div className="panel rounded-[26px] p-5 space-y-3 border hairline">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display font-bold text-base text-main flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-brand" />
+                  <span>{isFa ? 'کنترل مدل چت و تحلیل تصویر چارت' : 'Chat & Chart Vision Model Control'}</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => void loadAiModelControl()}
+                  className="btn-ghost p-2 rounded-xl"
+                  title={isFa ? 'بروزرسانی لیست مدل‌ها' : 'Refresh models'}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-dim leading-relaxed">
+                {isFa
+                  ? 'انتخاب کنید دستیار هوشمند و تحلیل‌گر تصویر چارت شما از کدام مدل پلتفرم یا مدل شخصی استفاده کند.'
+                  : 'Choose which managed platform or personal BYOAI model powers your AI chat & chart screenshot vision.'}
+              </p>
+              <div className="space-y-2 max-h-64 overflow-y-auto pe-1">
+                {selectableModels.length === 0 ? (
+                  <p className="text-xs text-dim py-4 text-center">{isFa ? 'در حال دریافت لیست مدل‌ها...' : 'Loading models...'}</p>
+                ) : (
+                  selectableModels.map((m) => {
+                    const isSel = activeModelId === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => void selectChatModel(m.id)}
+                        className={`w-full text-start rounded-2xl p-3 border transition flex items-center justify-between gap-2 text-xs ${
+                          isSel ? 'border-emerald-500/50 bg-emerald-500/10' : 'surface-soft hairline hover:border-[var(--gold)]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-black text-main truncate">{m.label}</p>
+                          <p dir="ltr" className="text-[10px] font-mono text-dim truncate">
+                            {m.provider} · {m.model}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {m.supportsVision && (
+                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black bg-sky-500/15 text-sky-400 inline-flex items-center gap-1">
+                              <Eye className="w-2.5 h-2.5" />
+                              Vision
+                            </span>
+                          )}
+                          <span className={`px-2 py-0.5 rounded-full text-[9px] font-black ${m.source === 'USER' ? 'bg-amber-500/15 text-amber-400' : 'surface-soft text-dim'}`}>
+                            {m.source === 'USER' ? (isFa ? 'شخصی' : 'BYOAI') : (isFa ? 'مرکزی' : 'Platform')}
+                          </span>
+                          {isSel && <CheckCircle2 className="w-4 h-4 text-jade" />}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div className="panel rounded-[26px] p-5 space-y-3 border hairline">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display font-bold text-base text-main flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[var(--gold)]" />
+                  <span>{isFa ? 'اتصال مدل هوش مصنوعی شخصی (اختیاری)' : 'Personal AI API Key (Optional BYOAI)'}</span>
+                </h3>
+                {userAiConns.some((c) => c.is_active) && (
+                  <button
+                    type="button"
+                    disabled={byoBusy}
+                    onClick={() => void testPersonalAi()}
+                    className="btn-ghost px-3 py-1.5 rounded-xl text-[11px] font-black text-jade border border-emerald-500/30"
+                  >
+                    {byoBusy ? '...' : isFa ? 'تست سلامت کلید فعال' : 'Test Active Key'}
+                  </button>
+                )}
+              </div>
+
+              <form onSubmit={savePersonalAiConnection} className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <select
+                  value={byoProvider}
+                  onChange={(e) => {
+                    const p = e.target.value as typeof byoProvider;
+                    setByoProvider(p);
+                    if (p === 'openai') setByoModel('gpt-4o-mini');
+                    else if (p === 'anthropic') setByoModel('claude-3-5-sonnet-latest');
+                    else if (p === 'gemini') setByoModel('gemini-2.5-flash');
+                    else if (p === 'deepseek') setByoModel('deepseek-chat');
+                  }}
+                  className="field py-2 text-xs"
+                >
+                  <option value="openai">OpenAI (GPT-4o / o3)</option>
+                  <option value="anthropic">Anthropic (Claude)</option>
+                  <option value="gemini">Google Gemini (Vision)</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="openai_compatible">Custom / Arena Gateway</option>
+                </select>
+                <input
+                  value={byoModel}
+                  onChange={(e) => setByoModel(e.target.value)}
+                  placeholder="Model ID (e.g. gpt-4o-mini)"
+                  dir="ltr"
+                  className="field py-2 text-xs font-mono"
+                  required
+                />
+                <input
+                  value={byoKey}
+                  onChange={(e) => setByoKey(e.target.value)}
+                  type="password"
+                  placeholder={isFa ? 'API Key شخصی شما...' : 'Your personal API key...'}
+                  dir="ltr"
+                  className="field py-2 text-xs font-mono"
+                  required
+                />
+                <input
+                  value={byoBaseUrl}
+                  onChange={(e) => setByoBaseUrl(e.target.value)}
+                  placeholder={isFa ? 'Base URL اختیاری (https://...)' : 'Optional Base URL (https://...)'}
+                  dir="ltr"
+                  className="field py-2 text-xs font-mono"
+                />
+                <input
+                  value={byoLabel}
+                  onChange={(e) => setByoLabel(e.target.value)}
+                  placeholder={isFa ? 'برچسب نمایشی (اختیاری)' : 'Display label (optional)'}
+                  className="field py-2 text-xs sm:col-span-1"
+                />
+                <button
+                  type="submit"
+                  disabled={byoBusy}
+                  className="btn-cobalt py-2 px-4 rounded-xl text-xs font-black inline-flex items-center justify-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{byoBusy ? '...' : isFa ? 'افزودن و فعال‌سازی مدل' : 'Add & Activate Model'}</span>
+                </button>
+              </form>
+
+              {userAiConns.length > 0 && (
+                <div className="space-y-1.5 pt-1 max-h-36 overflow-y-auto">
+                  {userAiConns.map((c) => (
+                    <div key={c.id} className="surface-soft rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px] border hairline">
+                      <div className="min-w-0">
+                        <p className="font-bold text-main truncate">
+                          {c.label} <span dir="ltr" className="text-dim font-mono">({c.api_key_masked})</span>
+                        </p>
+                        <p dir="ltr" className="text-[10px] text-dim font-mono truncate">{c.provider} · {c.model}</p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={byoBusy || Boolean(c.is_active)}
+                          onClick={() => void activatePersonalAi(c.id)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-black ${c.is_active ? 'bg-emerald-500/15 text-jade' : 'btn-ghost text-brand'}`}
+                        >
+                          {c.is_active ? (isFa ? 'فعال' : 'Active') : (isFa ? 'فعال کن' : 'Use')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={byoBusy}
+                          onClick={() => void deletePersonalAi(c.id)}
+                          className="p-1 rounded-lg text-loss hover:bg-rose-500/15"
+                          aria-label="Delete AI connection"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       ) : (
@@ -443,10 +836,23 @@ export function AiChatPage({
           compact={false}
           currentSymbol={data?.config?.symbol || 'BTCUSDT'}
           activeTab="aichat"
+          tradingMode={cfg?.trading_mode}
+          freeBalanceUsd={Number(data?.balance?.free || 0)}
+          defaultLeverage={Number(cfg?.max_leverage || 5)}
+          onRefresh={onRefresh}
           onNavigate={onNavigate}
           onSelectSymbolForTerminal={onSelectSymbolForTerminal}
         />
       )}
+
+      <ConfirmTradeSheet
+        open={Boolean(pendingScanConfirm)}
+        lang={lang}
+        order={pendingScanConfirm}
+        busy={execScanBusy}
+        onConfirm={executeScanSetup}
+        onCancel={() => setPendingScanConfirm(null)}
+      />
     </div>
   );
 }

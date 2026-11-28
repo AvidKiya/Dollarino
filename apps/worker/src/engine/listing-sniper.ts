@@ -2,6 +2,13 @@ import { randomId } from '../crypto.js';
 import type { Env } from '../env.js';
 import { fetchUltraFreshSniperPoolFeed, normalizeDexChainId, type DexTokenEnriched } from '../dex/screener.js';
 import { executeLiveEvmVaultSwap, executeLiveSolanaVaultJupiterSwap } from '../dex/smart-copy.js';
+import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
+import {
+  atomicCreditPaperBalance,
+  atomicDebitPaperBalance,
+  recordPaperWalletLedger,
+  runWithUserExecutionLock,
+} from '../services/paper-wallet.js';
 import { checkLiveFeeEnforcement } from '../services/server-fee.js';
 import { isPaperDexTradeRow, isSniperDexTradeRow } from '../services/portfolio-accounting.js';
 import { publishSniperSignal } from '../telegram/publisher.js';
@@ -269,6 +276,16 @@ export async function executeSniperBuyForCandidate(params: {
   pick: SniperCandidate;
   bypassDedupe?: boolean;
 }): Promise<{ ok: boolean; tradeId?: string; reason?: string; trustWalletSwapUrl?: string }> {
+  return runWithUserExecutionLock(params.userId, async () => executeSniperBuyForCandidateLocked(params));
+}
+
+async function executeSniperBuyForCandidateLocked(params: {
+  env: Env;
+  userId: string;
+  cfg: UserBotConfigRow;
+  pick: SniperCandidate;
+  bypassDedupe?: boolean;
+}): Promise<{ ok: boolean; tradeId?: string; reason?: string; trustWalletSwapUrl?: string }> {
   const { env, userId, cfg, pick, bypassDedupe } = params;
 
   const onboardingGate = await checkPreTradeOnboardingGate(env.DB, userId);
@@ -277,6 +294,10 @@ export async function executeSniperBuyForCandidate(params: {
   }
 
   if (cfg.trading_mode === 'LIVE') {
+    const liveVer = await enforceLiveVerificationOrFail(env, userId);
+    if (!liveVer.ok) {
+      return { ok: false, reason: liveVer.code };
+    }
     const feeCheck = await checkLiveFeeEnforcement(env.DB, userId);
     if (!feeCheck.allowed) {
       return { ok: false, reason: 'FEE_SETTLEMENT_REQUIRED' };
@@ -285,7 +306,7 @@ export async function executeSniperBuyForCandidate(params: {
 
   const maxOpenSniper = Math.max(1, Math.min(50, Number(cfg.sniper_max_open_positions ?? 5)));
   const openDexRows = await env.DB.prepare(
-    `SELECT tx_hash, note, dex_id FROM dex_trades WHERE user_id = ? AND status = 'OPEN'`
+    `SELECT tx_hash, note, dex_id FROM dex_trades WHERE user_id = ? AND status IN ('OPEN', 'PENDING_SIGN')`
   )
     .bind(userId)
     .all<{ tx_hash: string | null; note: string | null; dex_id: string | null }>()
@@ -327,39 +348,47 @@ export async function executeSniperBuyForCandidate(params: {
   const tp1Usd = Number((pick.priceUsd * (1 + tpPct / 100)).toFixed(8));
 
   if (cfg.trading_mode === 'PAPER') {
-    const balRow = await env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-      .bind(userId)
-      .first<{ paper_balance: string }>()
-      .catch(() => null);
-    const currentBal = Number(balRow?.paper_balance ?? cfg.paper_balance ?? 0);
-    if (currentBal < budgetUsd) {
+    const debit = await atomicDebitPaperBalance(env.DB, userId, budgetUsd);
+    if (!debit.ok) {
       return { ok: false, reason: 'INSUFFICIENT_PAPER_BALANCE' };
     }
 
-    const nextBal = Number((currentBal - budgetUsd).toFixed(2));
     const tradeId = randomId('dtr');
-    await env.DB.batch([
-      env.DB.prepare(`UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`).bind(String(nextBal), userId),
-      env.DB.prepare(
-        `INSERT INTO dex_trades (id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol, direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, tx_hash, status, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'USDT', 'BUY', ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
-      ).bind(
-        tradeId,
-        userId,
-        pick.chainId,
-        pick.dexId,
-        pick.pairAddress,
-        pick.tokenAddress,
-        pick.symbol,
-        budgetUsd,
-        qty,
-        pick.priceUsd,
-        slUsd,
-        tp1Usd,
-        `PAPER_SNIPER_${Date.now()}`,
-        `[شکارچی دمو ${pick.source === 'CEX_NEW_LISTING' ? 'لیستینگ جدید' : 'میم‌کوین داغ'}] امنیت ${pick.safetyScore}/100 · TP +${tpPct}% / SL -${slPct}%`
-      ),
-    ]);
+    try {
+      await env.DB.prepare(
+        `INSERT INTO dex_trades (id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol, direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, tx_hash, status, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'USDT', 'BUY', ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+      )
+        .bind(
+          tradeId,
+          userId,
+          pick.chainId,
+          pick.dexId,
+          pick.pairAddress,
+          pick.tokenAddress,
+          pick.symbol,
+          budgetUsd,
+          qty,
+          pick.priceUsd,
+          pick.priceUsd,
+          slUsd,
+          tp1Usd,
+          `PAPER_SNIPER_${Date.now()}`,
+          `[شکارچی دمو ${pick.source === 'CEX_NEW_LISTING' ? 'لیستینگ جدید' : 'میم‌کوین داغ'}] امنیت ${pick.safetyScore}/100 · TP +${tpPct}% / SL -${slPct}%`
+        )
+        .run();
+    } catch (err) {
+      await atomicCreditPaperBalance(env.DB, userId, budgetUsd).catch(() => {});
+      throw err;
+    }
+
+    await recordPaperWalletLedger(env.DB, {
+      userId,
+      eventType: 'SNIPER_OPEN',
+      amountUsd: -budgetUsd,
+      balanceAfter: debit.balanceAfter,
+      note: `Sniper Demo ${pick.symbol} (${pick.chainId})`,
+    });
 
     await logAudit(
       env.DB,
@@ -433,8 +462,8 @@ export async function executeSniperBuyForCandidate(params: {
     if (vaultExec.executedOnchain && vaultExec.txHash) {
       const tradeId = randomId('dtr');
       await env.DB.prepare(
-        `INSERT INTO dex_trades (id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol, direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, tx_hash, status, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'USDT', 'BUY', ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+        `INSERT INTO dex_trades (id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol, direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, tx_hash, status, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'USDT', 'BUY', ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
       )
         .bind(
           tradeId,
@@ -446,6 +475,7 @@ export async function executeSniperBuyForCandidate(params: {
           pick.symbol,
           budgetUsd,
           qty,
+          pick.priceUsd,
           pick.priceUsd,
           slUsd,
           tp1Usd,
@@ -501,8 +531,8 @@ export async function executeSniperBuyForCandidate(params: {
   // Fallback for MANUAL_CONFIRM or unfunded Copy-Vault: create PENDING_SIGN entry & deliver 1-tap Trust Wallet swap link
   const tradeId = randomId('dtr');
   await env.DB.prepare(
-    `INSERT INTO dex_trades (id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol, direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, status, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'USDT', 'BUY', ?, ?, ?, ?, ?, 'PENDING_SIGN', ?)`
+    `INSERT INTO dex_trades (id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol, direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, status, note)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'USDT', 'BUY', ?, ?, ?, ?, ?, ?, 'PENDING_SIGN', ?)`
   )
     .bind(
       tradeId,
@@ -514,6 +544,7 @@ export async function executeSniperBuyForCandidate(params: {
       pick.symbol,
       budgetUsd,
       qty,
+      pick.priceUsd,
       pick.priceUsd,
       slUsd,
       tp1Usd,
@@ -578,6 +609,10 @@ export async function runNewListingAndMemeSniperForUser(
   }
 
   if (cfg.trading_mode === 'LIVE') {
+    const liveVer = await enforceLiveVerificationOrFail(env, userId);
+    if (!liveVer.ok) {
+      return { ok: false, scannedCount: 0, boughtCount: 0, candidates: [], reason: liveVer.code };
+    }
     const feeCheck = await checkLiveFeeEnforcement(env.DB, userId);
     if (!feeCheck.allowed) {
       return { ok: false, scannedCount: 0, boughtCount: 0, candidates: [], reason: 'FEE_SETTLEMENT_REQUIRED' };
@@ -648,8 +683,9 @@ export async function runNewListingAndMemeSniperForUser(
       .catch(() => {});
   }
 
-  // If user switched Sniper to alert-only (autoExecute === 0), return candidates without buying unless explicitly triggered via scan-now execute
-  if (cfg.sniper_auto_execute === 0 && !options?.forceExecute) {
+  // If user switched Sniper to alert-only (autoExecute === 0) OR global execution mode is MANUAL_CONFIRM,
+  // log/return candidates without auto-buying unless explicitly triggered via scan-now execute
+  if ((cfg.sniper_auto_execute === 0 || cfg.trade_execution_mode === 'MANUAL_CONFIRM') && !options?.forceExecute) {
     return { ok: true, scannedCount: candidates.length, boughtCount: 0, candidates };
   }
 

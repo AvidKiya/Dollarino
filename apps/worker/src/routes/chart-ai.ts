@@ -5,6 +5,7 @@ import { requireAuth, type AppVariables } from '../auth.js';
 import { randomId } from '../crypto.js';
 import type { Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
+import { normalizeCanonicalSymbol } from '../exchanges/markets.js';
 import { resolveUserEntitlement } from './subscriptions.js';
 
 export const chartAiRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -46,15 +47,22 @@ chartAiRoutes.post('/analyze', async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{
     chatId?: string;
-    symbol: string;
-    timeframe: Timeframe;
-    prompt: string;
-  }>();
+    symbol?: string;
+    timeframe?: Timeframe;
+    prompt?: string;
+  }>().catch(() => ({} as { chatId?: string; symbol?: string; timeframe?: Timeframe; prompt?: string }));
 
-  const symbol = (body.symbol || 'BTCUSDT').toUpperCase();
+  const cleanSym = normalizeCanonicalSymbol(body.symbol || 'BTCUSDT');
+  const symbol = !cleanSym
+    ? 'BTCUSDT'
+    : cleanSym.endsWith('USDT') || cleanSym.endsWith('USDC') || cleanSym.endsWith('USD')
+      ? cleanSym
+      : `${cleanSym}USDT`;
   const timeframe = (body.timeframe || '15m') as Timeframe;
   const htfTf = higherTimeframeFor(timeframe);
-  const prompt = (body.prompt || 'Analyze trend, key support/resistance, and suggest Entry/SL/3-TP setup.').trim();
+  const prompt = (body.prompt || 'Analyze trend, key support/resistance, and suggest Entry/SL/3-TP setup.')
+    .trim()
+    .slice(0, 1200);
 
   const [{ adapter }, cfgRow] = await Promise.all([
     resolveUserExchangeAdapter(c.env, user.id, 'paper'),
@@ -63,9 +71,12 @@ chartAiRoutes.post('/analyze', async (c) => {
   ]);
 
   const [candles, htfCandles] = await Promise.all([
-    adapter.getKlines(symbol, timeframe, 360),
-    adapter.getKlines(symbol, htfTf, 140),
+    adapter.getKlines(symbol, timeframe, 360).catch(() => []),
+    adapter.getKlines(symbol, htfTf, 140).catch(() => []),
   ]);
+  if (candles.length < 20) {
+    return c.json({ error: `داده کندل کافی برای تحلیل ${symbol} در دسترس نیست.` }, 422);
+  }
 
   let kbosParams = mergeKbosParams();
   try {
@@ -88,11 +99,17 @@ chartAiRoutes.post('/analyze', async (c) => {
   const existing = await c.env.DB.prepare('SELECT messages_json FROM chart_ai_chats WHERE id = ? AND user_id = ?')
     .bind(chatId, user.id).first<{ messages_json: string }>();
 
-  const prevMessages: Array<{ role: string; content: string }> = existing
-    ? JSON.parse(existing.messages_json)
-    : [];
+  let prevMessages: Array<{ role: string; content: string }> = [];
+  if (existing?.messages_json) {
+    try {
+      const parsed = JSON.parse(existing.messages_json);
+      if (Array.isArray(parsed)) prevMessages = parsed;
+    } catch {
+      prevMessages = [];
+    }
+  }
   const nextMessages = [
-    ...prevMessages,
+    ...prevMessages.slice(-40),
     { role: 'user', content: prompt },
     { role: 'assistant', content: analysis.summary },
   ];

@@ -337,6 +337,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:u_view:')) {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به مدیریت کاربران', true);
+      return true;
+    }
     const uid = data.slice('adm:u_view:'.length);
     await renderAdminUserCard(env, bot, chatId, msgId, uid);
     await bot.answerCallbackQuery(cqId);
@@ -344,11 +348,16 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:u_vip:')) {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به مدیریت کاربران', true);
+      return true;
+    }
     const uid = data.slice('adm:u_vip:'.length);
     await env.DB.prepare(
       `INSERT INTO user_subscriptions (id, user_id, plan_code, status, payment_method, amount_usd, started_at, expires_at, reviewed_by, reviewed_at, admin_note)
        VALUES (?, ?, 'pro_monthly', 'ACTIVE', 'ADMIN_GRANT', 0, datetime('now'), datetime('now', '+30 days'), ?, datetime('now'), 'Admin VIP upgrade via Telegram')`
     ).bind(randomId('sub'), uid, actor.id).run();
+    invalidateAuthUserCache(env.DB, uid);
     await auditAdmin(env.DB, actor.id, `Upgraded user ${uid} to VIP 30d`);
     const target = await env.DB.prepare(`SELECT telegram_id FROM users WHERE id = ?`).bind(uid).first<{ telegram_id: string | null }>();
     if (target?.telegram_id) {
@@ -360,9 +369,14 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:u_downgrade:')) {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به مدیریت کاربران', true);
+      return true;
+    }
     const uid = data.slice('adm:u_downgrade:'.length);
     await env.DB.prepare(`UPDATE user_subscriptions SET status = 'REVOKED', reviewed_by = ?, reviewed_at = datetime('now') WHERE user_id = ? AND status = 'ACTIVE'`)
       .bind(actor.id, uid).run();
+    invalidateAuthUserCache(env.DB, uid);
     await auditAdmin(env.DB, actor.id, `Downgraded user ${uid} to standard`);
     await bot.answerCallbackQuery(cqId, 'وضعیت کاربر به استاندارد تنظیم شد');
     await renderAdminUserCard(env, bot, chatId, msgId, uid);
@@ -370,6 +384,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:u_charge:')) {
+    if (!hasPerm(actor, 'users') || !hasPerm(actor, 'finance')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی مالی برای شارژ کیف‌پول', true);
+      return true;
+    }
     const uid = data.slice('adm:u_charge:'.length);
     await env.DB.prepare(`UPDATE users SET telegram_state = ? WHERE id = ?`)
       .bind(JSON.stringify({ step: 'ADM_CHARGE_USER', targetUserId: uid } satisfies AdminStepState), actor.id).run();
@@ -381,17 +399,29 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:u_block:')) {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به مسدودسازی کاربر', true);
+      return true;
+    }
     const uid = data.slice('adm:u_block:'.length);
+    if (uid === actor.id) {
+      await bot.answerCallbackQuery(cqId, 'امکان مسدودسازی خودتان وجود ندارد!', true);
+      return true;
+    }
     const [uRow, ownerId] = await Promise.all([
       env.DB.prepare(`SELECT is_blocked, role, telegram_id FROM users WHERE id = ?`).bind(uid).first<{ is_blocked: number; role: string; telegram_id: string | null }>(),
       resolveOwnerTelegramId(env),
     ]);
-    if (uRow?.role === 'owner' || (ownerId && uRow?.telegram_id === ownerId)) {
+    if (!uRow) {
+      await bot.answerCallbackQuery(cqId, 'کاربر یافت نشد', true);
+      return true;
+    }
+    if (uRow.role === 'owner' || (ownerId && uRow.telegram_id === ownerId)) {
       await bot.answerCallbackQuery(cqId, 'امکان مسدودسازی مدیر اصلی وجود ندارد!', true);
       return true;
     }
-    const nextBlock = uRow?.is_blocked ? 0 : 1;
-    await env.DB.prepare(`UPDATE users SET is_blocked = ? WHERE id = ?`).bind(nextBlock, uid).run();
+    const nextBlock = uRow.is_blocked ? 0 : 1;
+    await env.DB.prepare(`UPDATE users SET is_blocked = ? WHERE id = ? AND role != 'owner'`).bind(nextBlock, uid).run();
     invalidateAuthUserCache(env.DB, uid);
     await auditAdmin(env.DB, actor.id, `${nextBlock ? 'Blocked' : 'Unblocked'} user ${uid}`);
     await bot.answerCallbackQuery(cqId, nextBlock ? 'کاربر مسدود شد 🔒' : 'رفع مسدودیت انجام شد ✅');
@@ -400,6 +430,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:u_stats:')) {
+    if (!hasPerm(actor, 'users') && !hasPerm(actor, 'stats')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به آمار کاربر', true);
+      return true;
+    }
     const uid = data.slice('adm:u_stats:'.length);
     const stats = await env.DB.prepare(
       `SELECT COUNT(*) as total, SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) as open_cnt,
@@ -460,14 +494,22 @@ export async function handleAdminCallback(
       return true;
     }
     const parts = data.split(':');
-    const filter = parts[2] || 'ALL';
-    const page = Math.max(0, Number(parts[3] ?? 0));
-    const whereClause = filter === 'ALL' ? '' : `WHERE s.status = '${filter.replace(/[^A-Z_]/g, '')}'`;
-    const rows = await env.DB.prepare(
-      `SELECT s.id, s.plan_code, s.status, s.amount_usd, s.payment_method, s.created_at, u.username, u.telegram_id
-       FROM user_subscriptions s JOIN users u ON u.id = s.user_id
-       ${whereClause} ORDER BY s.created_at DESC LIMIT 8 OFFSET ?`
-    ).bind(page * 8).all<{
+    const rawFilter = (parts[2] || 'ALL').toUpperCase();
+    const allowedFilters = new Set(['ALL', 'PENDING_REVIEW', 'ACTIVE', 'REJECTED', 'REVOKED']);
+    const filter = allowedFilters.has(rawFilter) ? rawFilter : 'ALL';
+    const page = Math.max(0, Math.floor(Number(parts[3] ?? 0) || 0));
+    const txQuery =
+      filter === 'ALL'
+        ? `SELECT s.id, s.plan_code, s.status, s.amount_usd, s.payment_method, s.created_at, u.username, u.telegram_id
+           FROM user_subscriptions s JOIN users u ON u.id = s.user_id
+           ORDER BY s.created_at DESC LIMIT 8 OFFSET ?`
+        : `SELECT s.id, s.plan_code, s.status, s.amount_usd, s.payment_method, s.created_at, u.username, u.telegram_id
+           FROM user_subscriptions s JOIN users u ON u.id = s.user_id
+           WHERE s.status = ? ORDER BY s.created_at DESC LIMIT 8 OFFSET ?`;
+    const rows = await (filter === 'ALL'
+      ? env.DB.prepare(txQuery).bind(page * 8)
+      : env.DB.prepare(txQuery).bind(filter, page * 8)
+    ).all<{
       id: string;
       plan_code: string;
       status: string;
@@ -504,6 +546,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:tx_view:')) {
+    if (!hasPerm(actor, 'finance')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به مدیریت مالی', true);
+      return true;
+    }
     const subId = data.slice('adm:tx_view:'.length);
     const sub = await env.DB.prepare(
       `SELECT s.*, u.username, u.telegram_id FROM user_subscriptions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`
@@ -555,21 +601,30 @@ export async function handleAdminCallback(
     const isApprove = data.startsWith('adm:tx_approve:');
     const subId = data.split(':')[2]!;
     const sub = await env.DB.prepare(
-      `SELECT s.id, s.user_id, s.plan_code, s.amount_usd, u.telegram_id FROM user_subscriptions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`
-    ).bind(subId).first<{ id: string; user_id: string; plan_code: string; amount_usd: number; telegram_id: string | null }>();
+      `SELECT s.id, s.user_id, s.plan_code, s.amount_usd, s.status, u.telegram_id FROM user_subscriptions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`
+    ).bind(subId).first<{ id: string; user_id: string; plan_code: string; amount_usd: number; status: string; telegram_id: string | null }>();
 
     if (!sub) {
       await bot.answerCallbackQuery(cqId, 'سفارش یافت نشد', true);
       return true;
     }
+    if (sub.status !== 'PENDING_REVIEW') {
+      await bot.answerCallbackQuery(cqId, `این تراکنش قبلاً بررسی و در وضعیت ${sub.status} ثبت شده است.`, true);
+      return true;
+    }
 
     if (isApprove) {
       if (sub.plan_code === 'wallet_charge') {
+        const claim = await env.DB.prepare(
+          `UPDATE user_subscriptions SET status = 'ACTIVE', started_at = datetime('now'), reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ? AND status = 'PENDING_REVIEW'`
+        ).bind(actor.id, sub.id).run();
+        if (!claim.meta?.changes || claim.meta.changes < 1) {
+          await bot.answerCallbackQuery(cqId, 'این تراکنش هم‌اکنون تایید شده است.', true);
+          return true;
+        }
         await env.DB.prepare(`UPDATE users SET wallet_balance_usdt = COALESCE(wallet_balance_usdt, 0) + ? WHERE id = ?`)
           .bind(sub.amount_usd, sub.user_id).run();
-        await env.DB.prepare(
-          `UPDATE user_subscriptions SET status = 'ACTIVE', started_at = datetime('now'), reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`
-        ).bind(actor.id, sub.id).run();
+        invalidateAuthUserCache(env.DB, sub.user_id);
         if (sub.telegram_id) {
           await bot.sendMessage(sub.telegram_id, `✅ شارژ کیف پول به مبلغ ${sub.amount_usd} USDT با موفقیت تایید و به حساب شما اضافه شد!`).catch(() => {});
         }
@@ -577,9 +632,14 @@ export async function handleAdminCallback(
         const plan = await env.DB.prepare(`SELECT duration_days, name_fa FROM subscription_plans WHERE code = ?`)
           .bind(sub.plan_code).first<{ duration_days: number; name_fa: string }>();
         const days = plan?.duration_days ?? 30;
-        await env.DB.prepare(
-          `UPDATE user_subscriptions SET status = 'ACTIVE', started_at = datetime('now'), expires_at = datetime('now', '+' || ? || ' days'), reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`
+        const claim = await env.DB.prepare(
+          `UPDATE user_subscriptions SET status = 'ACTIVE', started_at = datetime('now'), expires_at = datetime('now', '+' || ? || ' days'), reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ? AND status = 'PENDING_REVIEW'`
         ).bind(days, actor.id, sub.id).run();
+        if (!claim.meta?.changes || claim.meta.changes < 1) {
+          await bot.answerCallbackQuery(cqId, 'این تراکنش هم‌اکنون تایید شده است.', true);
+          return true;
+        }
+        invalidateAuthUserCache(env.DB, sub.user_id);
         if (sub.telegram_id) {
           await bot.sendMessage(
             sub.telegram_id,
@@ -591,9 +651,13 @@ export async function handleAdminCallback(
       await auditAdmin(env.DB, actor.id, `Approved transaction ${subId}`);
       await bot.answerCallbackQuery(cqId, 'تراکنش تایید شد ✅');
     } else {
-      await env.DB.prepare(
-        `UPDATE user_subscriptions SET status = 'REJECTED', reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`
+      const claimReject = await env.DB.prepare(
+        `UPDATE user_subscriptions SET status = 'REJECTED', reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ? AND status = 'PENDING_REVIEW'`
       ).bind(actor.id, sub.id).run();
+      if (!claimReject.meta?.changes || claimReject.meta.changes < 1) {
+        await bot.answerCallbackQuery(cqId, 'این تراکنش قبلاً تعیین تکلیف شده است.', true);
+        return true;
+      }
       if (sub.telegram_id) {
         await bot.sendMessage(sub.telegram_id, `❌ سفارش #${sub.id} تایید نشد. لطفاً TXID صحیح را بررسی کرده و با پشتیبانی در تماس باشید.`).catch(() => {});
       }
@@ -643,6 +707,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:gift_toggle:')) {
+    if (!hasPerm(actor, 'finance')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی مالی', true);
+      return true;
+    }
     const code = data.slice('adm:gift_toggle:'.length);
     await env.DB.prepare(`UPDATE gift_codes SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE code = ?`).bind(code).run();
     await bot.answerCallbackQuery(cqId, 'وضعیت کد تغییر یافت');
@@ -650,6 +718,10 @@ export async function handleAdminCallback(
   }
 
   if (data === 'adm:gift_new') {
+    if (!hasPerm(actor, 'finance')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی مالی', true);
+      return true;
+    }
     await render('🎁 نوع کد هدیه جدید را انتخاب کنید:', [
       [
         { text: '🎁 اعتبار ۱۰۰٪ تخفیف کارمزد (۳۰ روز)', callback_data: 'adm:gift_tpl:SUB:pro_monthly:30' },
@@ -666,6 +738,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:gift_tpl:')) {
+    if (!hasPerm(actor, 'finance')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی مالی', true);
+      return true;
+    }
     const parts = data.split(':');
     const kind = parts[2] === 'WALLET' ? 'WALLET' : 'SUBSCRIPTION';
     const planCode = parts[3] || 'pro_monthly';
@@ -766,6 +842,10 @@ export async function handleAdminCallback(
   }
 
   if (data === 'adm:toggle_phone_kyc') {
+    if (!hasPerm(actor, 'settings')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به تنظیمات سیستم', true);
+      return true;
+    }
     const cur = await getSystemSetting(env.DB, 'require_telegram_phone_kyc', 'true');
     const next = cur === 'true' ? 'false' : 'true';
     await setSystemSetting(env.DB, 'require_telegram_phone_kyc', next);
@@ -788,7 +868,18 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:set:')) {
+    if (!hasPerm(actor, 'settings')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به تنظیمات سیستم', true);
+      return true;
+    }
     const rest = data.slice('adm:set:'.length);
+    if (rest.startsWith('key:') && !actor.isSuperAdmin) {
+      const k = rest.slice('key:'.length);
+      if (['owner_telegram_id', 'usdt_trc20_wallet', 'trust_wallet_evm_receiver', 'telegram_bot_token_enc', 'telegram_webhook_secret_auto', 'treasury_mnemonic_enc'].includes(k)) {
+        await bot.answerCallbackQuery(cqId, 'فقط مدیر اصلی سیستم مجاز به تغییر این تنظیم است.', true);
+        return true;
+      }
+    }
     await env.DB.prepare(`UPDATE users SET telegram_state = ? WHERE id = ?`)
       .bind(JSON.stringify({ step: 'ADM_EDIT_SETTING', targetKey: rest } satisfies AdminStepState), actor.id).run();
     await bot.answerCallbackQuery(cqId);
@@ -828,6 +919,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:rep:')) {
+    if (!hasPerm(actor, 'stats')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به گزارش‌ها', true);
+      return true;
+    }
     const [, , period, fmt] = data.split(':');
     const sinceSql =
       period === 'today'
@@ -882,10 +977,15 @@ export async function handleAdminCallback(
     }
 
     if (fmt === 'csv') {
+      const csvCell = (v: unknown) => {
+        const s = String(v ?? '').replace(/[\r\n]+/g, ' ');
+        const safe = /^[=+\-@\t]/.test(s) ? `'${s}` : s;
+        return `"${safe.replace(/"/g, '""')}"`;
+      };
       const header = ['Order ID', 'Username', 'Telegram ID', 'Plan', 'Status', 'Amount USD', 'Method', 'Created At'].join(',');
       const lines = subs.results.map((r) =>
         [r.id, r.username, r.telegram_id ?? '', r.plan_code, r.status, r.amount_usd, r.payment_method, r.created_at]
-          .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+          .map(csvCell)
           .join(',')
       );
       const csv = '\uFEFF' + [header, ...lines].join('\n');
@@ -999,6 +1099,7 @@ export async function handleAdminCallback(
     if (!actor.isSuperAdmin) return true;
     const aid = data.slice('adm:adm_del:'.length);
     await env.DB.prepare(`UPDATE users SET role = 'user', telegram_admin_perms = '{}' WHERE id = ? AND role != 'owner'`).bind(aid).run();
+    invalidateAuthUserCache(env.DB, aid);
     await auditAdmin(env.DB, actor.id, `Revoked admin role for ${aid}`);
     await bot.answerCallbackQuery(cqId, 'مدیر با موفقیت حذف شد');
     return handleAdminCallback(env, bot, actor, cqId, chatId, msgId, 'adm:admins');
@@ -1006,6 +1107,10 @@ export async function handleAdminCallback(
 
   // Online Support Tickets Desk inside Admin Bot
   if (data === 'adm:support') {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به پشتیبانی', true);
+      return true;
+    }
     const tickets = await env.DB.prepare(
       `SELECT st.id, st.subject, st.status, st.channel, st.last_message_at, u.username, u.email
        FROM support_tickets st
@@ -1030,6 +1135,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:sup_reply:')) {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به پشتیبانی', true);
+      return true;
+    }
     const ticketId = data.slice('adm:sup_reply:'.length);
     const msgs = await env.DB.prepare(
       `SELECT sender_role, sender_name, message, created_at FROM support_messages WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 5`
@@ -1048,6 +1157,10 @@ export async function handleAdminCallback(
   }
 
   if (data.startsWith('adm:sup_close:')) {
+    if (!hasPerm(actor, 'users')) {
+      await bot.answerCallbackQuery(cqId, 'عدم دسترسی به پشتیبانی', true);
+      return true;
+    }
     const ticketId = data.slice('adm:sup_close:'.length);
     await env.DB.prepare(`UPDATE support_tickets SET status = 'CLOSED' WHERE id = ?`).bind(ticketId).run();
     await bot.answerCallbackQuery(cqId, 'تیکت بسته شد ✅');
@@ -1383,8 +1496,12 @@ export async function handleAdminStepInput(
   await touchAdminActivity(env.DB, actor.id);
 
   if (state.step === 'ADM_SEARCH_USER') {
-    const q = text.replace(/^@/, '').trim();
     await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+    if (!hasPerm(actor, 'users')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی به جستجوی کاربران.');
+      return true;
+    }
+    const q = text.replace(/^@/, '').trim();
     const u = await env.DB.prepare(
       `SELECT id FROM users WHERE telegram_id = ? OR LOWER(telegram_username) = LOWER(?) OR LOWER(email) = LOWER(?) OR id = ? LIMIT 1`
     ).bind(q, q, q, q).first<{ id: string }>();
@@ -1399,14 +1516,19 @@ export async function handleAdminStepInput(
   }
 
   if (state.step === 'ADM_CHARGE_USER' && state.targetUserId) {
-    const amt = Number(text);
     await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
-    if (!Number.isFinite(amt) || amt <= 0) {
-      await bot.sendMessage(chatId, '❌ مبلغ نامعتبر است.');
+    if (!hasPerm(actor, 'users') || !hasPerm(actor, 'finance')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی مالی برای شارژ کیف‌پول کاربر.');
+      return true;
+    }
+    const amt = Number(text);
+    if (!Number.isFinite(amt) || amt <= 0 || amt > 100_000) {
+      await bot.sendMessage(chatId, '❌ مبلغ نامعتبر است (محدوده مجاز: ۱ تا ۱۰۰٬۰۰۰ USDT).');
       return true;
     }
     await env.DB.prepare(`UPDATE users SET wallet_balance_usdt = COALESCE(wallet_balance_usdt, 0) + ? WHERE id = ?`)
       .bind(amt, state.targetUserId).run();
+    invalidateAuthUserCache(env.DB, state.targetUserId);
     await auditAdmin(env.DB, actor.id, `Charged user ${state.targetUserId} +${amt} USDT`);
     const target = await env.DB.prepare(`SELECT telegram_id FROM users WHERE id = ?`).bind(state.targetUserId).first<{ telegram_id: string | null }>();
     if (target?.telegram_id) {
@@ -1420,6 +1542,10 @@ export async function handleAdminStepInput(
   if (state.step === 'ADM_BROADCAST_MSG') {
     const target = state.bcTarget || 'all';
     await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+    if (!hasPerm(actor, 'broadcast')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی به ارسال پیام همگانی.');
+      return true;
+    }
 
     let query = `SELECT u.telegram_id FROM users u WHERE u.telegram_id IS NOT NULL AND u.is_blocked = 0`;
     if (target === 'vip') {
@@ -1455,9 +1581,14 @@ export async function handleAdminStepInput(
 
   // Gift Wizard
   if (state.step === 'ADM_GIFT_CREDIT') {
+    if (!hasPerm(actor, 'finance')) {
+      await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی مالی.');
+      return true;
+    }
     const credit = Number(text);
-    if (!Number.isFinite(credit) || credit <= 0) {
-      await bot.sendMessage(chatId, '❌ مبلغ شارژ باید عددی مثبت باشد:');
+    if (!Number.isFinite(credit) || credit <= 0 || credit > 10_000) {
+      await bot.sendMessage(chatId, '❌ مبلغ شارژ باید عددی مثبت و معتبر (تا ۱۰٬۰۰۰ دلار) باشد:');
       return true;
     }
     await env.DB.prepare(`UPDATE users SET telegram_state = ? WHERE id = ?`)
@@ -1467,6 +1598,11 @@ export async function handleAdminStepInput(
   }
 
   if (state.step === 'ADM_GIFT_MAX_USES') {
+    if (!hasPerm(actor, 'finance')) {
+      await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی مالی.');
+      return true;
+    }
     const maxUses = Math.max(1, Math.min(10000, Math.round(Number(text))));
     if (!Number.isFinite(maxUses) || maxUses <= 0) {
       await bot.sendMessage(chatId, '❌ یک عدد صحیح مثبت وارد کنید:');
@@ -1479,6 +1615,11 @@ export async function handleAdminStepInput(
   }
 
   if (state.step === 'ADM_GIFT_EXPIRE_DAYS') {
+    if (!hasPerm(actor, 'finance')) {
+      await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی مالی.');
+      return true;
+    }
     const expDays = Math.max(0, Math.round(Number(text)));
     await env.DB.prepare(`UPDATE users SET telegram_state = ? WHERE id = ?`)
       .bind(JSON.stringify({ ...state, step: 'ADM_GIFT_CODE_NAME', giftExpireDays: expDays } satisfies AdminStepState), actor.id).run();
@@ -1487,10 +1628,14 @@ export async function handleAdminStepInput(
   }
 
   if (state.step === 'ADM_GIFT_CODE_NAME') {
+    await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+    if (!hasPerm(actor, 'finance')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی مالی.');
+      return true;
+    }
     const code = text.trim().toLowerCase() === 'auto'
       ? generateReferralCode()
       : text.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
-    await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
     if (!code) {
       await bot.sendMessage(chatId, '❌ کد نامعتبر است.');
       return true;
@@ -1525,6 +1670,10 @@ export async function handleAdminStepInput(
   if (state.step === 'ADM_AWAIT_SUP_REPLY' && state.targetKey) {
     const ticketId = state.targetKey;
     await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+    if (!hasPerm(actor, 'users')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی به پاسخ تیکت پشتیبانی.');
+      return true;
+    }
     const ticket = await env.DB.prepare(
       `SELECT st.id, u.telegram_id FROM support_tickets st JOIN users u ON u.id = st.user_id WHERE st.id = ? LIMIT 1`
     ).bind(ticketId).first<{ id: string; telegram_id: string | null }>();
@@ -1548,10 +1697,14 @@ export async function handleAdminStepInput(
   }
 
   if (state.step === 'ADM_CHAN_NEWS') {
+    await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+    if (!hasPerm(actor, 'broadcast')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی به انتشار محتوا در کانال.');
+      return true;
+    }
     const category = (['NEWS', 'ANALYSIS', 'SIGNAL_UPDATE', 'ANNOUNCEMENT', 'PROMO', 'LOTTERY', 'ADVICE'].includes(state.targetKey || '')
       ? state.targetKey
       : 'NEWS') as 'NEWS' | 'ANALYSIS' | 'SIGNAL_UPDATE' | 'ANNOUNCEMENT' | 'PROMO' | 'LOTTERY' | 'ADVICE';
-    await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
     const lines = text.trim().split('\n');
     const title = (lines[0] || 'اطلاعیه دلارینو').slice(0, 120);
     const body = lines.slice(1).join('\n').trim() || lines[0] || text.trim();
@@ -1575,10 +1728,14 @@ export async function handleAdminStepInput(
   if (state.step === 'ADM_EDIT_SETTING' && state.targetKey) {
     const key = state.targetKey;
     await env.DB.prepare(`UPDATE users SET telegram_state = NULL WHERE id = ?`).bind(actor.id).run();
+    if (!hasPerm(actor, 'settings')) {
+      await bot.sendMessage(chatId, '⛔️ عدم دسترسی به ویرایش تنظیمات سیستم.');
+      return true;
+    }
     if (key.startsWith('plan:')) {
       const planCode = key.slice('plan:'.length);
       const usd = Number(text);
-      if (!Number.isFinite(usd) || usd <= 0) {
+      if (!Number.isFinite(usd) || usd <= 0 || usd > 10_000) {
         await bot.sendMessage(chatId, '❌ قیمت باید یک عدد معتبر به دلار باشد.');
         return true;
       }
@@ -1587,6 +1744,22 @@ export async function handleAdminStepInput(
         .bind(usd, Math.round(usd * rate), planCode).run();
     } else if (key.startsWith('key:')) {
       const settingKey = key.slice('key:'.length);
+      const ownerOnlyKeys = new Set([
+        'owner_telegram_id',
+        'usdt_trc20_wallet',
+        'trust_wallet_evm_receiver',
+        'telegram_bot_token_enc',
+        'telegram_webhook_secret_auto',
+        'treasury_mnemonic_enc',
+      ]);
+      if (ownerOnlyKeys.has(settingKey) && !actor.isSuperAdmin) {
+        await bot.sendMessage(chatId, '⛔️ تغییر این کلید امنیتی یا خزانه فقط توسط مدیر اصلی سیستم مجاز است.');
+        return true;
+      }
+      if (!/^[a-z0-9_]{2,55}$/.test(settingKey) || settingKey.endsWith('_enc') || settingKey === 'telegram_webhook_secret_auto') {
+        await bot.sendMessage(chatId, '❌ کلید تنظیمات مجاز نیست.');
+        return true;
+      }
       await setSystemSetting(env.DB, settingKey, text.trim());
     }
     await auditAdmin(env.DB, actor.id, `Updated setting ${key}`);

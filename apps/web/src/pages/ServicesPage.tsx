@@ -52,6 +52,7 @@ import {
   sendAndroidTestNotification,
 } from '../lib/mobile-bridge';
 import { pushFloatingToast } from '../lib/toast';
+import { LiveVerificationPanel } from '../components/LiveVerificationModal';
 import type { Lang } from '../lib/i18n';
 import type { AuthUserInfo, DashboardPayload, NavTab } from '../lib/types';
 import type { LookId } from '../components/AppearanceModal';
@@ -114,7 +115,15 @@ export function ServicesPage({
   const isAdmin = user.role.toUpperCase() === 'ADMIN' || user.role.toUpperCase() === 'OWNER';
   const Arrow = isFa ? ChevronLeft : ChevronRight;
   const BackArrow = isFa ? ArrowRight : ArrowLeft;
-  const isTelegramPseudo = user.email.endsWith('@telegram.dollarino.local');
+  const isTelegramPseudo = user.email.endsWith('@telegram.dollarino.local') || user.email.endsWith('@wallet.dollarino.local');
+  const hasExistingPwd = (Boolean(user.has_custom_password) || user.auth_provider === 'email') && !isTelegramPseudo;
+  const isIdentityVerified = Boolean(
+    isAdmin ||
+      data.accountVerification?.verified ||
+      user.email_verified ||
+      user.phone_verified ||
+      user.trust_wallet_verified
+  );
   const [accountView, setAccountView] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -317,13 +326,14 @@ export function ServicesPage({
           custom_paper_balance: paperNum,
         }),
       });
-      setPrefsMsg({
-        ok: true,
-        text: isFa ? 'تنظیمات کامل حساب، اعلانات و ربات ذخیره شد ✅' : 'Account, notifications & bot preferences saved ✅',
-      });
+      const okMsg = isFa ? 'تنظیمات کامل حساب، اعلانات و ربات ذخیره شد ✅' : 'Account, notifications & bot preferences saved ✅';
+      setPrefsMsg({ ok: true, text: okMsg });
+      pushFloatingToast(okMsg, 'success');
       if (onRefresh) await onRefresh();
     } catch (err) {
-      setPrefsMsg({ ok: false, text: err instanceof Error ? err.message : 'Save failed' });
+      const errMsg = err instanceof Error ? err.message : 'Save failed';
+      setPrefsMsg({ ok: false, text: errMsg });
+      pushFloatingToast(errMsg, 'error');
     } finally {
       setPrefsBusy(false);
     }
@@ -516,7 +526,6 @@ export function ServicesPage({
     }
     setPasswordBusy(true);
     try {
-      const hasExistingPwd = Boolean(user.has_custom_password) && !isTelegramPseudo;
       const res = await apiFetch<{ ok: boolean; user?: AuthUserInfo }>('/api/auth/profile', {
         method: 'PATCH',
         body: JSON.stringify({
@@ -557,7 +566,6 @@ export function ServicesPage({
     }
     setDeleteBusy(true);
     try {
-      const hasExistingPwd = Boolean(user.has_custom_password) && !isTelegramPseudo;
       const res = await apiFetch<{ ok: boolean; deleted?: boolean; resetAdminAccount?: boolean; message?: string }>('/api/auth/account', {
         method: 'DELETE',
         body: JSON.stringify({
@@ -597,7 +605,6 @@ export function ServicesPage({
 
   /* Dedicated Account Management View: Full Editable Profile with Locked Verified Phone */
   if (accountView) {
-    const hasExistingPwd = Boolean(user.has_custom_password) && !isTelegramPseudo;
     return (
       <div className="space-y-4 max-w-2xl mx-auto">
         <input
@@ -642,8 +649,13 @@ export function ServicesPage({
                 <Camera className="w-3.5 h-3.5" />
               </span>
             </button>
-            <span className="absolute top-0 end-0 w-6 h-6 rounded-full bg-[#0D9455] text-white grid place-items-center border-2 border-[var(--bg)] shadow-xs">
-              <CheckCircle2 className="w-3.5 h-3.5" />
+            <span
+              className={`absolute top-0 end-0 w-6 h-6 rounded-full text-white grid place-items-center border-2 border-[var(--bg)] shadow-xs ${
+                isIdentityVerified ? 'bg-[#0D9455]' : 'bg-amber-500'
+              }`}
+              title={isIdentityVerified ? (isFa ? 'هویت تاییدشده' : 'Verified') : isFa ? 'در انتظار تایید هویت واقعی' : 'Verification pending'}
+            >
+              {isIdentityVerified ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Shield className="w-3.5 h-3.5" />}
             </span>
           </div>
 
@@ -698,9 +710,17 @@ export function ServicesPage({
           {avatarStatus && <p className="text-[11px] font-bold text-jade">{avatarStatus}</p>}
         </div>
 
-        {/* Locked Verified Phone + Account Overview */}
+        {/* Identity & Security Status Overview */}
         <div className="space-y-1.5">
-          <p className="text-xs font-extrabold text-dim px-1">{isFa ? 'هویت تاییدشده تلگرام (غیرقابل تغییر)' : 'Verified Telegram Identity (Locked)'}</p>
+          <p className="text-xs font-extrabold text-dim px-1">
+            {user.telegram_id
+              ? isFa
+                ? 'هویت تاییدشده تلگرام (شماره غیرقابل تغییر)'
+                : 'Verified Telegram Identity (Locked)'
+              : isFa
+                ? 'وضعیت احراز هویت و دسترسی حساب'
+                : 'Account Identity & Verification Status'}
+          </p>
           <div className="panel rounded-[24px] divide-y hairline overflow-hidden">
             <div className="px-4 py-3.5 flex items-center justify-between gap-3 text-xs">
               <span className="inline-flex items-center gap-2.5 font-bold text-main">
@@ -709,11 +729,13 @@ export function ServicesPage({
               </span>
               <div className="flex items-center gap-2">
                 <span dir="ltr" className="font-mono-num font-black text-main">
-                  {user.phone_number || (isFa ? 'تاییدشده' : 'Verified')}
+                  {user.phone_number || (user.phone_verified ? (isFa ? 'تاییدشده' : 'Verified') : (isFa ? 'ثبت‌نشده' : 'Not set'))}
                 </span>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-jade text-[10px] font-black inline-flex items-center gap-1">
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-black inline-flex items-center gap-1 ${
+                  user.phone_verified ? 'bg-emerald-500/15 text-jade' : 'bg-amber-500/15 text-amber-400'
+                }`}>
                   <Lock className="w-3 h-3" />
-                  <span>{isFa ? 'قفل‌شده' : 'Locked'}</span>
+                  <span>{user.phone_verified ? (isFa ? 'قفل‌شده' : 'Locked') : (isFa ? 'تاییدنشده' : 'Pending')}</span>
                 </span>
               </div>
             </div>
@@ -739,6 +761,15 @@ export function ServicesPage({
             </div>
           </div>
         </div>
+
+        {/* Live-Mode Account Verification (Email OTP / Telegram Phone / Signed Wallet) */}
+        <LiveVerificationPanel
+          lang={lang}
+          initialStatus={data.accountVerification}
+          onVerified={async () => {
+            if (onRefresh) await onRefresh();
+          }}
+        />
 
         {/* Editable Profile Form */}
         <form onSubmit={handleSaveProfileDetails} className="panel rounded-[24px] p-4 sm:p-5 space-y-3.5">
@@ -1132,7 +1163,13 @@ export function ServicesPage({
               <div className="grid grid-cols-2 gap-1.5">
                 <select
                   value={prefMarketType}
-                  onChange={(ev) => setPrefMarketType(ev.target.value === 'SPOT' ? 'SPOT' : 'FUTURES')}
+                  onChange={(ev) => {
+                    const nextMkt = ev.target.value === 'SPOT' ? 'SPOT' : 'FUTURES';
+                    setPrefMarketType(nextMkt);
+                    if (nextMkt === 'SPOT' && prefDirection === 'SHORT_ONLY') {
+                      setPrefDirection('LONG_ONLY');
+                    }
+                  }}
                   className="field py-2 text-[11px] font-bold"
                 >
                   <option value="FUTURES">{isFa ? 'فیوچرز (با اهرم)' : 'Futures (Perp)'}</option>
@@ -1459,8 +1496,8 @@ export function ServicesPage({
                       ? 'با اجرای این عملیات روی حساب مدیر/مالک، حساب شما حذف نمی‌شود و دسترسی مدیریتی پابرجا می‌ماند؛ اما تمام موجودی‌ها، تاریخچه معاملات، کیف‌پول‌های متصل، سیگنال‌ها و تنظیمات مثل یک کاربر تازه‌وارد به ۰ بازنشانی می‌شوند.'
                       : 'Wipes all balances, trades, wallets, signals, and preferences back to 0 like a fresh user while preserving your admin/owner account and privileges.'
                     : isFa
-                      ? 'با حذف حساب، تمامی اطلاعات پروفایل، کلیدهای API صرافی، اتصال ربات، تاریخچه معاملات و کلید اکستنشن برای همیشه پاک می‌شوند و قابل بازیابی نیستند.'
-                      : 'Permanently erases your profile, exchange APIs, trades, alerts, and extension key. This cannot be undone.'}
+                      ? 'با حذف حساب، تمامی اطلاعات پروفایل، اتصال کیف‌پول Trust Wallet، اتصال ربات، تاریخچه معاملات و کلید اکستنشن برای همیشه پاک می‌شوند و قابل بازیابی نیستند.'
+                      : 'Permanently erases your profile, Trust Wallet links, trades, alerts, and extension key. This cannot be undone.'}
                 </p>
               </div>
             </div>
@@ -1645,7 +1682,7 @@ export function ServicesPage({
       tab: 'copy',
       subTab: 'sniper' as const,
       title: isFa ? 'میز اسنایپر لیست جدید و میم‌کوین' : 'New Listing & Meme Sniper Hub',
-      subtitle: isFa ? 'شکار خودکار لیست صرافی + میم‌کوین‌های پرجهش با TP/SL و Trailing' : 'Auto CEX Listing & Meme Sniper with TP/SL & Trailing',
+      subtitle: isFa ? 'شکار خودکار لیستینگ‌های جدید و میم‌کوین‌های پرجهش DEX با TP/SL و Trailing' : 'Auto New Listing & Meme Sniper with TP/SL & Trailing',
       icon: Crosshair,
       tileBg: 'bg-amber-500/15',
       tileColor: 'text-amber-600 dark:text-amber-400',
@@ -1693,7 +1730,13 @@ export function ServicesPage({
               <h2 className="font-display font-bold text-sm text-main truncate group-hover:text-[#1652F0] dark:group-hover:text-[#60A5FA] transition">
                 {user.username}
               </h2>
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#0D9455] dark:text-[#34D399] shrink-0" />
+              {isIdentityVerified ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#0D9455] dark:text-[#34D399] shrink-0" />
+              ) : (
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-amber-500/15 text-[#D97706] dark:text-[#FBBF24] shrink-0">
+                  {isFa ? 'نیازمند تایید هویت' : 'Verify'}
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-dim truncate">{activePlanLabel}</p>
           </div>

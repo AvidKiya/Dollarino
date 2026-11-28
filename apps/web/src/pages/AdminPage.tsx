@@ -115,6 +115,7 @@ interface AdminOverview {
     telegram_username: string | null;
     phone_number?: string | null;
     phone_verified?: number;
+    email_verified?: number;
     trust_wallet_address?: string | null;
     trust_wallet_tron?: string | null;
     trust_wallet_solana?: string | null;
@@ -360,6 +361,12 @@ export function AdminPage({
     telegramAuthEnabled: false,
     googleAuthEnabled: false,
     telegramOnlySignup: false,
+    requireLiveVerification: true,
+    emailProvider: 'none' as 'none' | 'resend' | 'webhook',
+    emailFromAddress: 'Dollarino <noreply@dollarino.app>',
+    resendApiKey: '',
+    hasResendKeySaved: false,
+    emailWebhookUrl: '',
     saving: false,
   });
   const [trustReceivers, setTrustReceivers] = useState({
@@ -872,6 +879,15 @@ export function AdminPage({
       telegramAuthEnabled: ov.settings.auth_telegram_enabled === 'true',
       googleAuthEnabled: ov.settings.auth_google_enabled === 'true',
       telegramOnlySignup: ov.settings.telegram_only_signup === 'true',
+      requireLiveVerification: (ov.settings.require_live_account_verification ?? 'true') !== 'false',
+      emailProvider:
+        ov.settings.email_provider === 'resend' || ov.settings.email_provider === 'webhook'
+          ? ov.settings.email_provider
+          : 'none',
+      emailFromAddress: ov.settings.email_from_address || 'Dollarino <noreply@dollarino.app>',
+      resendApiKey: '',
+      hasResendKeySaved: Boolean(ov.settings.resend_api_key),
+      emailWebhookUrl: ov.settings.email_webhook_url || '',
       saving: false,
     });
     setTrustReceivers({
@@ -1074,18 +1090,26 @@ export function AdminPage({
     setAuthCfg((p) => ({ ...p, saving: true }));
     setMsg(null);
     try {
+      const payload: Record<string, string> = {
+        owner_telegram_id: cleanOwnerTg,
+        auth_password_login_enabled: authCfg.passwordLoginEnabled ? 'true' : 'false',
+        auth_public_signup_enabled: authCfg.publicSignupEnabled ? 'true' : 'false',
+        auth_wallet_enabled: authCfg.walletAuthEnabled ? 'true' : 'false',
+        auth_telegram_enabled: authCfg.telegramAuthEnabled ? 'true' : 'false',
+        auth_google_enabled: authCfg.googleAuthEnabled ? 'true' : 'false',
+        telegram_only_signup: authCfg.telegramOnlySignup ? 'true' : 'false',
+        require_telegram_phone_kyc: requirePhoneKyc ? 'true' : 'false',
+        require_live_account_verification: authCfg.requireLiveVerification ? 'true' : 'false',
+        email_provider: authCfg.emailProvider,
+        email_from_address: authCfg.emailFromAddress.trim() || 'Dollarino <noreply@dollarino.app>',
+        email_webhook_url: authCfg.emailWebhookUrl.trim(),
+      };
+      if (authCfg.resendApiKey.trim() && authCfg.resendApiKey.trim() !== '********') {
+        payload.resend_api_key = authCfg.resendApiKey.trim();
+      }
       await apiFetch('/api/admin/settings', {
         method: 'PUT',
-        body: JSON.stringify({
-          owner_telegram_id: cleanOwnerTg,
-          auth_password_login_enabled: authCfg.passwordLoginEnabled ? 'true' : 'false',
-          auth_public_signup_enabled: authCfg.publicSignupEnabled ? 'true' : 'false',
-          auth_wallet_enabled: authCfg.walletAuthEnabled ? 'true' : 'false',
-          auth_telegram_enabled: authCfg.telegramAuthEnabled ? 'true' : 'false',
-          auth_google_enabled: authCfg.googleAuthEnabled ? 'true' : 'false',
-          telegram_only_signup: authCfg.telegramOnlySignup ? 'true' : 'false',
-          require_telegram_phone_kyc: requirePhoneKyc ? 'true' : 'false',
-        }),
+        body: JSON.stringify(payload),
       });
       setMsg(
         isFa
@@ -1175,6 +1199,11 @@ export function AdminPage({
                 label: isFa ? 'الزام ثبت‌نام فقط با ربات' : 'Telegram-Only Signup',
                 val: authCfg.telegramOnlySignup,
               },
+              {
+                key: 'requireLiveVerification' as const,
+                label: isFa ? 'الزام تایید حساب برای حالت واقعی (LIVE)' : 'Require Verification for LIVE Mode',
+                val: authCfg.requireLiveVerification,
+              },
             ].map((item) => (
               <label key={item.key} className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 border hairline cursor-pointer">
                 <span className="text-[11px] font-bold text-main">{item.label}</span>
@@ -1186,6 +1215,76 @@ export function AdminPage({
               </label>
             ))}
           </div>
+        </div>
+      </div>
+
+      {/* Email OTP Delivery Config (Resend / Webhook) */}
+      <div className="surface-soft rounded-2xl p-3.5 border hairline space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-black text-main">
+            {isFa ? 'سرویس ارسال کد تایید ایمیل (OTP) و بازیابی رمز' : 'Email OTP Verification & Password Recovery Delivery'}
+          </div>
+          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+            authCfg.emailProvider !== 'none' && (authCfg.hasResendKeySaved || authCfg.resendApiKey || authCfg.emailWebhookUrl)
+              ? 'bg-emerald-500/15 text-jade'
+              : 'bg-amber-500/15 text-amber-400'
+          }`}>
+            {authCfg.emailProvider === 'resend'
+              ? 'Resend API'
+              : authCfg.emailProvider === 'webhook'
+                ? 'Webhook Relay'
+                : isFa ? 'غیرفعال (تایید از تلگرام/کیف‌پول)' : 'Not configured'}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <div>
+            <label className="text-[11px] font-bold text-dim block mb-1">{isFa ? 'ارائه‌دهنده ایمیل:' : 'Provider:'}</label>
+            <select
+              value={authCfg.emailProvider}
+              onChange={(e) => setAuthCfg((p) => ({ ...p, emailProvider: e.target.value as 'none' | 'resend' | 'webhook' }))}
+              className="field py-2 text-xs"
+            >
+              <option value="none">{isFa ? 'غیرفعال (پیش‌فرض)' : 'Disabled'}</option>
+              <option value="resend">Resend API (resend.com)</option>
+              <option value="webhook">{isFa ? 'وب‌هوک اختصاصی (SMTP Relay)' : 'Custom HTTP Email Webhook'}</option>
+            </select>
+          </div>
+          <div>
+            <label className="text-[11px] font-bold text-dim block mb-1">{isFa ? 'ایمیل فرستنده (From):' : 'From Address:'}</label>
+            <input
+              dir="ltr"
+              value={authCfg.emailFromAddress}
+              onChange={(e) => setAuthCfg((p) => ({ ...p, emailFromAddress: e.target.value }))}
+              placeholder="Dollarino <noreply@yourdomain.com>"
+              className="field py-2 text-xs font-mono-num"
+            />
+          </div>
+          {authCfg.emailProvider === 'webhook' ? (
+            <div>
+              <label className="text-[11px] font-bold text-dim block mb-1">{isFa ? 'آدرس Webhook ایمیل:' : 'Email Webhook URL:'}</label>
+              <input
+                dir="ltr"
+                value={authCfg.emailWebhookUrl}
+                onChange={(e) => setAuthCfg((p) => ({ ...p, emailWebhookUrl: e.target.value }))}
+                placeholder="https://mail-relay.example.com/send"
+                className="field py-2 text-xs font-mono-num"
+              />
+            </div>
+          ) : (
+            <div>
+              <label className="text-[11px] font-bold text-dim block mb-1">
+                {isFa ? 'کلید API سرویس Resend:' : 'Resend API Key:'}
+              </label>
+              <input
+                type="password"
+                dir="ltr"
+                value={authCfg.resendApiKey}
+                onChange={(e) => setAuthCfg((p) => ({ ...p, resendApiKey: e.target.value }))}
+                placeholder={authCfg.hasResendKeySaved ? '******** (ذخیره‌شده)' : 're_xxxxxxxxx'}
+                className="field py-2 text-xs font-mono-num"
+              />
+            </div>
+          )}
         </div>
       </div>
 
@@ -1625,7 +1724,7 @@ export function AdminPage({
 
           {/* Sticky Quick Command Navigation Pills */}
           {isOwnerOrAdmin && data && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5 pb-1 text-[11px]">
               {[
                 { id: 'menu' as const, label: isFa ? 'منوی اصلی' : 'Menu', icon: Shield },
                 { id: 'overview' as const, label: isFa ? 'سلامت و AI' : 'Health & AI', icon: BrainCircuit },
@@ -2247,12 +2346,16 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/ai-engines/${eng.id}`, {
-                              method: 'PATCH',
-                              body: JSON.stringify({ is_active: eng.is_active !== 1 }),
-                            });
-                            await load();
-                            onUserUpdated();
+                            try {
+                              await apiFetch(`/api/admin/ai-engines/${eng.id}`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ is_active: eng.is_active !== 1 }),
+                              });
+                              await load();
+                              onUserUpdated();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to toggle AI engine');
+                            }
                           }}
                           className={`px-2.5 py-1 rounded-full text-[10px] font-black ${
                             eng.is_active === 1 ? 'badge-signal' : 'bg-slate-500/20 text-dim'
@@ -2297,9 +2400,13 @@ export function AdminPage({
                             <button
                               type="button"
                               onClick={async () => {
-                                await apiFetch(`/api/admin/ai-engines/${eng.id}`, { method: 'DELETE' });
-                                await load();
-                                onUserUpdated();
+                                try {
+                                  await apiFetch(`/api/admin/ai-engines/${eng.id}`, { method: 'DELETE' });
+                                  await load();
+                                  onUserUpdated();
+                                } catch (err) {
+                                  setMsg(err instanceof Error ? err.message : 'Failed to delete AI engine');
+                                }
                               }}
                               className="p-1.5 rounded-lg surface-card text-rose-500"
                               title="Delete"
@@ -2831,8 +2938,13 @@ export function AdminPage({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiFetch(`/api/admin/treasury/deposits/${td.id}/decide`, { method: 'POST', body: JSON.stringify({ approve: true }) });
-                              await load();
+                              try {
+                                await apiFetch(`/api/admin/treasury/deposits/${td.id}/decide`, { method: 'POST', body: JSON.stringify({ approve: true }) });
+                                setMsg(isFa ? 'واریز خزانه تایید و حساب شارژ شد ✅' : 'Treasury deposit approved ✅');
+                                await load();
+                              } catch (err) {
+                                setMsg(err instanceof Error ? err.message : 'Failed to approve deposit');
+                              }
                             }}
                             className="px-2 py-1 rounded-lg bg-[#059669] text-white text-[10px] font-black"
                           >
@@ -2841,8 +2953,13 @@ export function AdminPage({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiFetch(`/api/admin/treasury/deposits/${td.id}/decide`, { method: 'POST', body: JSON.stringify({ approve: false }) });
-                              await load();
+                              try {
+                                await apiFetch(`/api/admin/treasury/deposits/${td.id}/decide`, { method: 'POST', body: JSON.stringify({ approve: false }) });
+                                setMsg(isFa ? 'واریز خزانه رد شد.' : 'Treasury deposit rejected.');
+                                await load();
+                              } catch (err) {
+                                setMsg(err instanceof Error ? err.message : 'Failed to reject deposit');
+                              }
                             }}
                             className="px-2 py-1 rounded-lg bg-[#DC2626] text-white text-[10px] font-black"
                           >
@@ -2867,17 +2984,21 @@ export function AdminPage({
               <button
                 type="button"
                 onClick={async () => {
-                  await apiFetch('/api/admin/settings', {
-                    method: 'PUT',
-                    body: JSON.stringify({
-                      fee_grace_limit_usd: adminFeePolicy.graceLimitUsd,
-                      fee_grace_hours: adminFeePolicy.graceHours,
-                      fee_late_penalty_pct: adminFeePolicy.latePenaltyPct,
-                      fee_auto_lock_enabled: adminFeePolicy.autoLockEnabled ? 'true' : 'false',
-                    }),
-                  });
-                  setMsg(isFa ? 'قوانین محدودیت کارمزد ۳٪ ذخیره شد ✅' : 'Fee enforcement rules saved ✅');
-                  await load();
+                  try {
+                    await apiFetch('/api/admin/settings', {
+                      method: 'PUT',
+                      body: JSON.stringify({
+                        fee_grace_limit_usd: adminFeePolicy.graceLimitUsd,
+                        fee_grace_hours: adminFeePolicy.graceHours,
+                        fee_late_penalty_pct: adminFeePolicy.latePenaltyPct,
+                        fee_auto_lock_enabled: adminFeePolicy.autoLockEnabled ? 'true' : 'false',
+                      }),
+                    });
+                    setMsg(isFa ? 'قوانین محدودیت کارمزد ۳٪ ذخیره شد ✅' : 'Fee enforcement rules saved ✅');
+                    await load();
+                  } catch (err) {
+                    setMsg(err instanceof Error ? err.message : 'Failed to save fee policy');
+                  }
                 }}
                 className="px-3.5 py-1.5 rounded-xl bg-[#059669] text-white text-xs font-black"
               >
@@ -2939,11 +3060,16 @@ export function AdminPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/subscriptions/admin/server-fees/${acc.id}/action`, {
-                            method: 'POST',
-                            body: JSON.stringify({ action: 'APPROVE_SETTLEMENT' }),
-                          });
-                          await load();
+                          try {
+                            await apiFetch(`/api/subscriptions/admin/server-fees/${acc.id}/action`, {
+                              method: 'POST',
+                              body: JSON.stringify({ action: 'APPROVE_SETTLEMENT' }),
+                            });
+                            setMsg(isFa ? 'تسویه تایید و حساب آزاد شد ✅' : 'Settlement approved ✅');
+                            await load();
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Failed to approve settlement');
+                          }
                         }}
                         className="px-2.5 py-1 rounded-lg bg-[#059669] text-white font-bold"
                       >
@@ -2952,11 +3078,16 @@ export function AdminPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/subscriptions/admin/server-fees/${acc.id}/action`, {
-                            method: 'POST',
-                            body: JSON.stringify({ action: 'APPLY_PENALTY', amountUsd: 1 }),
-                          });
-                          await load();
+                          try {
+                            await apiFetch(`/api/subscriptions/admin/server-fees/${acc.id}/action`, {
+                              method: 'POST',
+                              body: JSON.stringify({ action: 'APPLY_PENALTY', amountUsd: 1 }),
+                            });
+                            setMsg(isFa ? 'جریمه اعمال و حساب قفل شد.' : 'Penalty applied.');
+                            await load();
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Failed to apply penalty');
+                          }
                         }}
                         className="px-2.5 py-1 rounded-lg bg-[#D97706] text-white font-bold"
                       >
@@ -2965,11 +3096,16 @@ export function AdminPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/subscriptions/admin/server-fees/${acc.id}/action`, {
-                            method: 'POST',
-                            body: JSON.stringify({ action: acc.lock_status === 'LOCKED' ? 'UNLOCK' : 'LOCK' }),
-                          });
-                          await load();
+                          try {
+                            await apiFetch(`/api/subscriptions/admin/server-fees/${acc.id}/action`, {
+                              method: 'POST',
+                              body: JSON.stringify({ action: acc.lock_status === 'LOCKED' ? 'UNLOCK' : 'LOCK' }),
+                            });
+                            setMsg(isFa ? 'وضعیت قفل کارمزد بروزرسانی شد.' : 'Fee lock status updated.');
+                            await load();
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Failed to update lock status');
+                          }
                         }}
                         className="px-2.5 py-1 rounded-lg bg-[#DC2626] text-white font-bold"
                       >
@@ -3254,12 +3390,16 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/referrals/withdrawals/${wd.id}/decide`, {
-                              method: 'POST',
-                              body: JSON.stringify({ decision: 'APPROVE', txHash: wdTxInputs[wd.id] || undefined }),
-                            });
-                            setMsg(isFa ? 'برداشت رفرال تایید و ثبت شد.' : 'Referral withdrawal approved.');
-                            void load();
+                            try {
+                              await apiFetch(`/api/admin/referrals/withdrawals/${wd.id}/decide`, {
+                                method: 'POST',
+                                body: JSON.stringify({ decision: 'APPROVE', txHash: wdTxInputs[wd.id] || undefined }),
+                              });
+                              setMsg(isFa ? 'برداشت رفرال تایید و ثبت شد.' : 'Referral withdrawal approved.');
+                              void load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to approve referral withdrawal');
+                            }
                           }}
                           className="btn-emerald px-3 py-1.5 rounded-xl font-black"
                         >
@@ -3268,12 +3408,16 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/referrals/withdrawals/${wd.id}/decide`, {
-                              method: 'POST',
-                              body: JSON.stringify({ decision: 'REJECT', adminNote: 'Rejected & refunded' }),
-                            });
-                            setMsg(isFa ? 'برداشت رد شد و موجودی به حساب کاربر بازگشت.' : 'Withdrawal rejected & refunded.');
-                            void load();
+                            try {
+                              await apiFetch(`/api/admin/referrals/withdrawals/${wd.id}/decide`, {
+                                method: 'POST',
+                                body: JSON.stringify({ decision: 'REJECT', adminNote: 'Rejected & refunded' }),
+                              });
+                              setMsg(isFa ? 'برداشت رد شد و موجودی به حساب کاربر بازگشت.' : 'Withdrawal rejected & refunded.');
+                              void load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to reject referral withdrawal');
+                            }
                           }}
                           className="px-3 py-1.5 rounded-xl bg-rose-500/15 text-loss font-black"
                         >
@@ -3825,11 +3969,15 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/popups/${pop.id}`, {
-                              method: 'PATCH',
-                              body: JSON.stringify({ isActive: !pop.is_active }),
-                            });
-                            void load();
+                            try {
+                              await apiFetch(`/api/admin/popups/${pop.id}`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ isActive: !pop.is_active }),
+                              });
+                              void load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to update popup');
+                            }
                           }}
                           className="px-2.5 py-1 rounded-lg surface-card border hairline font-bold text-main"
                         >
@@ -3838,8 +3986,12 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/popups/${pop.id}`, { method: 'DELETE' });
-                            void load();
+                            try {
+                              await apiFetch(`/api/admin/popups/${pop.id}`, { method: 'DELETE' });
+                              void load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to delete popup');
+                            }
                           }}
                           className="px-2.5 py-1 rounded-lg bg-rose-500/20 text-loss font-bold"
                         >
@@ -4419,7 +4571,14 @@ export function AdminPage({
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
                             <div className="font-black text-main truncate">{u.username}</div>
-                            <div className="text-[11px] text-dim truncate" dir="ltr">{u.email}</div>
+                            <div className="text-[11px] text-dim truncate flex items-center gap-1" dir="ltr">
+                              <span>{u.email}</span>
+                              {u.email_verified === 1 ? (
+                                <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-jade text-[9px] font-bold">Email✓</span>
+                              ) : (
+                                <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400 text-[9px] font-bold">Demo-only</span>
+                              )}
+                            </div>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             <span className="px-2 py-0.5 rounded-lg bg-[var(--panel)] border hairline text-main font-bold text-[10px]">{u.role}</span>
@@ -4458,12 +4617,16 @@ export function AdminPage({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiFetch(`/api/admin/users/${u.id}/kyc`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ phoneVerified: u.phone_verified !== 1 }),
-                              });
-                              setMsg(isFa ? `وضعیت KYC کاربر ${u.username} بروزرسانی شد.` : 'User KYC updated.');
-                              void load();
+                              try {
+                                await apiFetch(`/api/admin/users/${u.id}/kyc`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ phoneVerified: u.phone_verified !== 1 }),
+                                });
+                                setMsg(isFa ? `وضعیت KYC کاربر ${u.username} بروزرسانی شد.` : 'User KYC updated.');
+                                void load();
+                              } catch (err) {
+                                setMsg(err instanceof Error ? err.message : 'KYC update failed');
+                              }
                             }}
                             className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-jade font-bold text-[11px]"
                           >
@@ -4473,12 +4636,16 @@ export function AdminPage({
                             <button
                               type="button"
                               onClick={async () => {
-                                await apiFetch(`/api/admin/users/${u.id}/fee-credit`, {
-                                  method: 'POST',
-                                  body: JSON.stringify({ amountUsd: 5, note: 'Owner grant' }),
-                                });
-                                setMsg(isFa ? `$5 اعتبار کارمزد ۳٪ به ${u.username} اعطا شد ✅` : `Granted $5 fee credit to ${u.username}`);
-                                void load();
+                                try {
+                                  await apiFetch(`/api/admin/users/${u.id}/fee-credit`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ amountUsd: 5, note: 'Owner grant' }),
+                                  });
+                                  setMsg(isFa ? `$5 اعتبار کارمزد ۳٪ به ${u.username} اعطا شد ✅` : `Granted $5 fee credit to ${u.username}`);
+                                  void load();
+                                } catch (err) {
+                                  setMsg(err instanceof Error ? err.message : 'Fee credit failed');
+                                }
                               }}
                               className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-400 font-bold inline-flex items-center gap-0.5 text-[11px]"
                             >
@@ -4490,9 +4657,13 @@ export function AdminPage({
                             <button
                               type="button"
                               onClick={async () => {
-                                await apiFetch(`/api/admin/users/${u.id}/reset-fee-debt`, { method: 'POST' });
-                                setMsg(isFa ? `بدهی کارمزد ۳٪ کاربر ${u.username} تسویه/بخشیده شد ✅` : '3% fee debt waived');
-                                void load();
+                                try {
+                                  await apiFetch(`/api/admin/users/${u.id}/reset-fee-debt`, { method: 'POST' });
+                                  setMsg(isFa ? `بدهی کارمزد ۳٪ کاربر ${u.username} تسویه/بخشیده شد ✅` : '3% fee debt waived');
+                                  void load();
+                                } catch (err) {
+                                  setMsg(err instanceof Error ? err.message : 'Waive fee debt failed');
+                                }
                               }}
                               className="px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-400 font-bold text-[11px]"
                             >
@@ -4512,14 +4683,18 @@ export function AdminPage({
                                     )
                                   )
                                     return;
-                                  await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
-                                  setMsg(
-                                    isFa
-                                      ? `حساب ${u.username} صفر شد و دسترسی ${u.role} حفظ گردید.`
-                                      : `Reset ${u.username} to 0 (${u.role} preserved)`
-                                  );
-                                  onUserUpdated?.();
-                                  void load();
+                                  try {
+                                    await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+                                    setMsg(
+                                      isFa
+                                        ? `حساب ${u.username} صفر شد و دسترسی ${u.role} حفظ گردید.`
+                                        : `Reset ${u.username} to 0 (${u.role} preserved)`
+                                    );
+                                    onUserUpdated?.();
+                                    void load();
+                                  } catch (err) {
+                                    setMsg(err instanceof Error ? err.message : 'Account reset failed');
+                                  }
                                 }}
                                 className="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-400 font-bold inline-flex items-center gap-1 text-[11px]"
                                 title={isFa ? 'صفرسازی به کاربر جدید با حفظ نقش مدیر' : 'Reset to 0 (Keep Admin)'}
@@ -4534,11 +4709,15 @@ export function AdminPage({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await apiFetch(`/api/admin/users/${u.id}`, {
-                                      method: 'PATCH',
-                                      body: JSON.stringify({ role: u.role.toLowerCase() === 'admin' ? 'user' : 'admin' }),
-                                    });
-                                    void load();
+                                    try {
+                                      await apiFetch(`/api/admin/users/${u.id}`, {
+                                        method: 'PATCH',
+                                        body: JSON.stringify({ role: u.role.toLowerCase() === 'admin' ? 'user' : 'admin' }),
+                                      });
+                                      void load();
+                                    } catch (err) {
+                                      setMsg(err instanceof Error ? err.message : 'Role update failed');
+                                    }
                                   }}
                                   className="px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand font-bold text-[11px]"
                                 >
@@ -4548,11 +4727,15 @@ export function AdminPage({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await apiFetch(`/api/admin/users/${u.id}`, {
-                                    method: 'PATCH',
-                                    body: JSON.stringify({ is_blocked: !u.is_blocked }),
-                                  });
-                                  void load();
+                                  try {
+                                    await apiFetch(`/api/admin/users/${u.id}`, {
+                                      method: 'PATCH',
+                                      body: JSON.stringify({ is_blocked: !u.is_blocked }),
+                                    });
+                                    void load();
+                                  } catch (err) {
+                                    setMsg(err instanceof Error ? err.message : 'Block toggle failed');
+                                  }
                                 }}
                                 className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-loss font-bold text-[11px]"
                               >
@@ -4563,9 +4746,13 @@ export function AdminPage({
                                   type="button"
                                   onClick={async () => {
                                     if (!window.confirm(isFa ? `آیا از حذف کامل کاربر ${u.username} و تمام تاریخچه‌اش مطمئنید؟` : `Permanently delete ${u.username}?`)) return;
-                                    await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
-                                    setMsg(isFa ? `کاربر ${u.username} حذف شد.` : `Deleted ${u.username}`);
-                                    void load();
+                                    try {
+                                      await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+                                      setMsg(isFa ? `کاربر ${u.username} حذف شد.` : `Deleted ${u.username}`);
+                                      void load();
+                                    } catch (err) {
+                                      setMsg(err instanceof Error ? err.message : 'User delete failed');
+                                    }
                                   }}
                                   className="px-2 py-1 rounded-lg bg-rose-600/20 text-rose-400 font-bold inline-flex items-center"
                                   title={isFa ? 'حذف کامل کاربر' : 'Delete User'}
@@ -4597,7 +4784,14 @@ export function AdminPage({
                           <tr key={u.id}>
                             <td className="py-2.5 px-2 text-main font-semibold">
                               <div>{u.username}</div>
-                              <div className="text-[11px] text-dim">{u.email}</div>
+                              <div className="text-[11px] text-dim flex items-center gap-1.5" dir="ltr">
+                                <span>{u.email}</span>
+                                {u.email_verified === 1 ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-jade text-[9px] font-bold">Email✓</span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[9px] font-bold">Unverified</span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2.5 px-2 font-mono-num text-sub">
                               <div dir="ltr" className="inline-block text-start">{u.telegram_username ? `@${u.telegram_username}` : u.telegram_id || '-'}</div>
@@ -4636,12 +4830,16 @@ export function AdminPage({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await apiFetch(`/api/admin/users/${u.id}/kyc`, {
-                                    method: 'PATCH',
-                                    body: JSON.stringify({ phoneVerified: u.phone_verified !== 1 }),
-                                  });
-                                  setMsg(isFa ? `وضعیت KYC کاربر ${u.username} بروزرسانی شد.` : 'User KYC updated.');
-                                  void load();
+                                  try {
+                                    await apiFetch(`/api/admin/users/${u.id}/kyc`, {
+                                      method: 'PATCH',
+                                      body: JSON.stringify({ phoneVerified: u.phone_verified !== 1 }),
+                                    });
+                                    setMsg(isFa ? `وضعیت KYC کاربر ${u.username} بروزرسانی شد.` : 'User KYC updated.');
+                                    void load();
+                                  } catch (err) {
+                                    setMsg(err instanceof Error ? err.message : 'KYC update failed');
+                                  }
                                 }}
                                 className="px-2 py-1 rounded-lg bg-emerald-500/15 text-jade font-bold"
                               >
@@ -4652,12 +4850,16 @@ export function AdminPage({
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      await apiFetch(`/api/admin/users/${u.id}/fee-credit`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ amountUsd: 5, note: 'Owner grant' }),
-                                      });
-                                      setMsg(isFa ? `$5 اعتبار کارمزد ۳٪ به ${u.username} اعطا شد ✅` : `Granted $5 fee credit to ${u.username}`);
-                                      void load();
+                                      try {
+                                        await apiFetch(`/api/admin/users/${u.id}/fee-credit`, {
+                                          method: 'POST',
+                                          body: JSON.stringify({ amountUsd: 5, note: 'Owner grant' }),
+                                        });
+                                        setMsg(isFa ? `$5 اعتبار کارمزد ۳٪ به ${u.username} اعطا شد ✅` : `Granted $5 fee credit to ${u.username}`);
+                                        void load();
+                                      } catch (err) {
+                                        setMsg(err instanceof Error ? err.message : 'Fee credit failed');
+                                      }
                                     }}
                                     className="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-400 font-bold inline-flex items-center gap-0.5"
                                   >
@@ -4668,9 +4870,13 @@ export function AdminPage({
                                     <button
                                       type="button"
                                       onClick={async () => {
-                                        await apiFetch(`/api/admin/users/${u.id}/reset-fee-debt`, { method: 'POST' });
-                                        setMsg(isFa ? `بدهی کارمزد ۳٪ کاربر ${u.username} تسویه/بخشیده شد ✅` : '3% fee debt waived');
-                                        void load();
+                                        try {
+                                          await apiFetch(`/api/admin/users/${u.id}/reset-fee-debt`, { method: 'POST' });
+                                          setMsg(isFa ? `بدهی کارمزد ۳٪ کاربر ${u.username} تسویه/بخشیده شد ✅` : '3% fee debt waived');
+                                          void load();
+                                        } catch (err) {
+                                          setMsg(err instanceof Error ? err.message : 'Waive fee debt failed');
+                                        }
                                       }}
                                       className="px-2 py-1 rounded-lg bg-sky-500/15 text-sky-400 font-bold"
                                     >
@@ -4692,14 +4898,18 @@ export function AdminPage({
                                         )
                                       )
                                         return;
-                                      await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
-                                      setMsg(
-                                        isFa
-                                          ? `حساب ${u.username} صفر شد و دسترسی ${u.role} حفظ گردید.`
-                                          : `Reset ${u.username} to 0 (${u.role} preserved)`
-                                      );
-                                      onUserUpdated?.();
-                                      void load();
+                                      try {
+                                        await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+                                        setMsg(
+                                          isFa
+                                            ? `حساب ${u.username} صفر شد و دسترسی ${u.role} حفظ گردید.`
+                                            : `Reset ${u.username} to 0 (${u.role} preserved)`
+                                        );
+                                        onUserUpdated?.();
+                                        void load();
+                                      } catch (err) {
+                                        setMsg(err instanceof Error ? err.message : 'Account reset failed');
+                                      }
                                     }}
                                     className="px-2 py-1 rounded-lg bg-amber-500/20 text-amber-400 font-bold inline-flex items-center gap-1"
                                     title={isFa ? 'صفرسازی به کاربر جدید با حفظ نقش مدیر' : 'Reset to 0 (Keep Admin)'}
@@ -4713,11 +4923,15 @@ export function AdminPage({
                                   {roleLower === 'owner' && (
                                     <button
                                       onClick={async () => {
-                                        await apiFetch(`/api/admin/users/${u.id}`, {
-                                          method: 'PATCH',
-                                          body: JSON.stringify({ role: u.role.toLowerCase() === 'admin' ? 'user' : 'admin' }),
-                                        });
-                                        void load();
+                                        try {
+                                          await apiFetch(`/api/admin/users/${u.id}`, {
+                                            method: 'PATCH',
+                                            body: JSON.stringify({ role: u.role.toLowerCase() === 'admin' ? 'user' : 'admin' }),
+                                          });
+                                          void load();
+                                        } catch (err) {
+                                          setMsg(err instanceof Error ? err.message : 'Role update failed');
+                                        }
                                       }}
                                       className="px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand font-bold"
                                     >
@@ -4726,11 +4940,15 @@ export function AdminPage({
                                   )}
                                   <button
                                     onClick={async () => {
-                                      await apiFetch(`/api/admin/users/${u.id}`, {
-                                        method: 'PATCH',
-                                        body: JSON.stringify({ is_blocked: !u.is_blocked }),
-                                      });
-                                      void load();
+                                      try {
+                                        await apiFetch(`/api/admin/users/${u.id}`, {
+                                          method: 'PATCH',
+                                          body: JSON.stringify({ is_blocked: !u.is_blocked }),
+                                        });
+                                        void load();
+                                      } catch (err) {
+                                        setMsg(err instanceof Error ? err.message : 'Block toggle failed');
+                                      }
                                     }}
                                     className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-loss font-bold"
                                   >
@@ -4741,9 +4959,13 @@ export function AdminPage({
                                       type="button"
                                       onClick={async () => {
                                         if (!window.confirm(isFa ? `آیا از حذف کامل کاربر ${u.username} و تمام تاریخچه‌اش مطمئنید؟` : `Permanently delete ${u.username}?`)) return;
-                                        await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
-                                        setMsg(isFa ? `کاربر ${u.username} حذف شد.` : `Deleted ${u.username}`);
-                                        void load();
+                                        try {
+                                          await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+                                          setMsg(isFa ? `کاربر ${u.username} حذف شد.` : `Deleted ${u.username}`);
+                                          void load();
+                                        } catch (err) {
+                                          setMsg(err instanceof Error ? err.message : 'User delete failed');
+                                        }
                                       }}
                                       className="px-2 py-1 rounded-lg bg-rose-600/20 text-rose-400 font-bold inline-flex items-center"
                                       title={isFa ? 'حذف کامل کاربر' : 'Delete User'}
@@ -4789,12 +5011,17 @@ export function AdminPage({
                       onChange={async (e) => {
                         const enabled = e.target.checked;
                         setSiteTraderAutoCfg((p) => ({ ...p, enabled }));
-                        await apiFetch('/api/admin/site-traders/sync-auto', {
-                          method: 'POST',
-                          body: JSON.stringify({ enabled }),
-                        });
-                        setMsg(enabled ? (isFa ? 'انتشار خودکار برترین تریدرهای سایت فعال شد ✅' : 'Auto top-trader publishing enabled') : (isFa ? 'حالت انتخاب دستی فعال شد' : 'Manual selection mode enabled'));
-                        void load();
+                        try {
+                          await apiFetch('/api/admin/site-traders/sync-auto', {
+                            method: 'POST',
+                            body: JSON.stringify({ enabled }),
+                          });
+                          setMsg(enabled ? (isFa ? 'انتشار خودکار برترین تریدرهای سایت فعال شد ✅' : 'Auto top-trader publishing enabled') : (isFa ? 'حالت انتخاب دستی فعال شد' : 'Manual selection mode enabled'));
+                          void load();
+                        } catch (err) {
+                          setSiteTraderAutoCfg((p) => ({ ...p, enabled: !enabled }));
+                          setMsg(err instanceof Error ? err.message : 'Failed to toggle auto top-trader sync');
+                        }
                       }}
                     />
                     <span>{isFa ? 'انتشار خودکار برترین تریدرهای سایت در لیست کپی‌ترید' : 'Auto-publish top site traders automatically'}</span>
@@ -4882,16 +5109,20 @@ export function AdminPage({
                           type="button"
                           onClick={async () => {
                             const nextActive = !cand.isActiveInCopyList;
-                            await apiFetch(`/api/admin/site-traders/${cand.userId}/promote`, {
-                              method: 'POST',
-                              body: JSON.stringify({ active: nextActive, askConfirm: true }),
-                            });
-                            setMsg(
-                              nextActive
-                                ? (isFa ? `✅ تریدر «${cand.username}» با ۱ کلیک وارد لیست کپی‌ترید کاربران شد!` : `${cand.username} published to Copy-Trade!`)
-                                : (isFa ? `⏸ تریدر «${cand.username}» موقتاً از لیست عمومی پنهان شد.` : `${cand.username} hidden from list.`)
-                            );
-                            await load();
+                            try {
+                              await apiFetch(`/api/admin/site-traders/${cand.userId}/promote`, {
+                                method: 'POST',
+                                body: JSON.stringify({ active: nextActive, askConfirm: true }),
+                              });
+                              setMsg(
+                                nextActive
+                                  ? (isFa ? `✅ تریدر «${cand.username}» با ۱ کلیک وارد لیست کپی‌ترید کاربران شد!` : `${cand.username} published to Copy-Trade!`)
+                                  : (isFa ? `⏸ تریدر «${cand.username}» موقتاً از لیست عمومی پنهان شد.` : `${cand.username} hidden from list.`)
+                              );
+                              await load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to update trader promotion');
+                            }
                           }}
                           className={`px-3 py-1.5 rounded-xl text-[11px] font-black shrink-0 ${
                             cand.isActiveInCopyList ? 'bg-rose-500/15 text-loss' : 'btn-emerald'
@@ -4925,9 +5156,13 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/copy-traders/${tr.id}`, { method: 'DELETE' });
-                            setMsg(isFa ? 'کپی‌تریدر حذف شد.' : 'Trader deleted.');
-                            void load();
+                            try {
+                              await apiFetch(`/api/admin/copy-traders/${tr.id}`, { method: 'DELETE' });
+                              setMsg(isFa ? 'کپی‌تریدر حذف شد.' : 'Trader deleted.');
+                              void load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to delete trader');
+                            }
                           }}
                           className="text-loss hover:opacity-75 p-1.5"
                         >
@@ -4948,34 +5183,38 @@ export function AdminPage({
                 onSubmit={async (e) => {
                   e.preventDefault();
                   const val = newTrader.userEmailOrId.trim();
-                  await apiFetch('/api/admin/copy-traders', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      display_name: newTrader.displayName,
-                      handle: newTrader.handle,
-                      specialty: newTrader.specialty,
-                      bio_fa: newTrader.bioFa,
-                      user_email: val.includes('@') ? val : undefined,
-                      user_id: val && !val.includes('@') ? val : undefined,
-                      telegram_id: newTrader.telegramId || undefined,
-                      auto_ask_publish: newTrader.askBeforePublish,
-                      win_rate: newTrader.winRate,
-                      roi_30d_pct: newTrader.roi30dPct,
-                      max_drawdown_pct: newTrader.maxDrawdownPct,
-                      risk_level: newTrader.riskLevel === 'BALANCED' ? 'MEDIUM' : newTrader.riskLevel,
-                      is_verified: true,
-                    }),
-                  });
-                  setNewTrader({
-                    ...newTrader,
-                    displayName: '',
-                    handle: '@',
-                    bioFa: '',
-                    userEmailOrId: '',
-                    telegramId: '',
-                  });
-                  setMsg(isFa ? 'کپی‌تریدر تاییدشده جدید اضافه شد!' : 'Verified Copy Trader added!');
-                  void load();
+                  try {
+                    await apiFetch('/api/admin/copy-traders', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        display_name: newTrader.displayName,
+                        handle: newTrader.handle,
+                        specialty: newTrader.specialty,
+                        bio_fa: newTrader.bioFa,
+                        user_email: val.includes('@') ? val : undefined,
+                        user_id: val && !val.includes('@') ? val : undefined,
+                        telegram_id: newTrader.telegramId || undefined,
+                        auto_ask_publish: newTrader.askBeforePublish,
+                        win_rate: newTrader.winRate,
+                        roi_30d_pct: newTrader.roi30dPct,
+                        max_drawdown_pct: newTrader.maxDrawdownPct,
+                        risk_level: newTrader.riskLevel === 'BALANCED' ? 'MEDIUM' : newTrader.riskLevel,
+                        is_verified: true,
+                      }),
+                    });
+                    setNewTrader({
+                      ...newTrader,
+                      displayName: '',
+                      handle: '@',
+                      bioFa: '',
+                      userEmailOrId: '',
+                      telegramId: '',
+                    });
+                    setMsg(isFa ? 'کپی‌تریدر تاییدشده جدید اضافه شد!' : 'Verified Copy Trader added!');
+                    void load();
+                  } catch (err) {
+                    setMsg(err instanceof Error ? err.message : 'Failed to add copy trader');
+                  }
                 }}
                 className="space-y-2"
               >
@@ -5012,34 +5251,38 @@ export function AdminPage({
                   onSubmit={async (e) => {
                     e.preventDefault();
                     const tid = tradeTargetId || copyTraders[0]!.id;
-                    await apiFetch(`/api/admin/copy-traders/${tid}/trades`, {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        symbol: newTraderTrade.symbol,
-                        direction: newTraderTrade.side,
-                        leverage: newTraderTrade.leverage,
-                        entry_price: String(newTraderTrade.entryPrice),
-                        stop_loss: String(newTraderTrade.stopLoss),
-                        tp1: String(newTraderTrade.tp1),
-                        tp2: newTraderTrade.tp2 ? String(newTraderTrade.tp2) : undefined,
-                        tp3: newTraderTrade.tp3 ? String(newTraderTrade.tp3) : undefined,
-                        status: newTraderTrade.status,
-                        pnl_pct: newTraderTrade.pnlPct,
-                        ask_confirm: newTraderTrade.askConfirm,
-                        mirror_now: newTraderTrade.mirrorNow,
-                        note: newTraderTrade.note,
-                      }),
-                    });
-                    setMsg(
-                      newTraderTrade.askConfirm
-                        ? isFa
-                          ? 'درخواست تایید انتشار برای تریدر ارسال شد!'
-                          : 'Confirmation prompt sent to trader!'
-                        : isFa
-                          ? 'معامله ثبت و برای دنبال‌کننده‌ها همگام شد!'
-                          : 'Copy trade published & mirrored!'
-                    );
-                    void load();
+                    try {
+                      await apiFetch(`/api/admin/copy-traders/${tid}/trades`, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          symbol: newTraderTrade.symbol,
+                          direction: newTraderTrade.side,
+                          leverage: newTraderTrade.leverage,
+                          entry_price: String(newTraderTrade.entryPrice),
+                          stop_loss: String(newTraderTrade.stopLoss),
+                          tp1: String(newTraderTrade.tp1),
+                          tp2: newTraderTrade.tp2 ? String(newTraderTrade.tp2) : undefined,
+                          tp3: newTraderTrade.tp3 ? String(newTraderTrade.tp3) : undefined,
+                          status: newTraderTrade.status,
+                          pnl_pct: newTraderTrade.pnlPct,
+                          askConfirm: newTraderTrade.askConfirm,
+                          mirrorNow: newTraderTrade.mirrorNow,
+                          note: newTraderTrade.note,
+                        }),
+                      });
+                      setMsg(
+                        newTraderTrade.askConfirm
+                          ? isFa
+                            ? 'درخواست تایید انتشار برای تریدر ارسال شد!'
+                            : 'Confirmation prompt sent to trader!'
+                          : isFa
+                            ? 'معامله ثبت و برای دنبال‌کننده‌ها همگام شد!'
+                            : 'Copy trade published & mirrored!'
+                      );
+                      void load();
+                    } catch (err) {
+                      setMsg(err instanceof Error ? err.message : 'Failed to publish copy trade');
+                    }
                   }}
                   className="space-y-2 pt-3 border-t hairline"
                 >
@@ -5235,13 +5478,17 @@ export function AdminPage({
                         onSubmit={async (e) => {
                           e.preventDefault();
                           if (!supReply.trim()) return;
-                          await apiFetch(`/api/admin/support/${activeTicketId}/reply`, {
-                            method: 'POST',
-                            body: JSON.stringify({ message: supReply.trim() }),
-                          });
-                          setSupReply('');
-                          await load();
-                          setMsg(isFa ? 'پاسخ ارسال شد و به تلگرام کاربر هم مخابره گردید.' : 'Reply sent & notified on Telegram.');
+                          try {
+                            await apiFetch(`/api/admin/support/${activeTicketId}/reply`, {
+                              method: 'POST',
+                              body: JSON.stringify({ message: supReply.trim() }),
+                            });
+                            setSupReply('');
+                            await load();
+                            setMsg(isFa ? 'پاسخ ارسال شد و به تلگرام کاربر هم مخابره گردید.' : 'Reply sent & notified on Telegram.');
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Support reply failed');
+                          }
                         }}
                         className="flex gap-2"
                       >
@@ -5259,12 +5506,16 @@ export function AdminPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/admin/support/${activeTicketId}/status`, {
-                            method: 'PATCH',
-                            body: JSON.stringify({ status: 'CLOSED' }),
-                          });
-                          setMsg(isFa ? 'تیکت بسته شد.' : 'Ticket closed.');
-                          void load();
+                          try {
+                            await apiFetch(`/api/admin/support/${activeTicketId}/status`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ status: 'CLOSED' }),
+                            });
+                            setMsg(isFa ? 'تیکت بسته شد.' : 'Ticket closed.');
+                            void load();
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Failed to close ticket');
+                          }
                         }}
                         className="text-[11px] font-bold text-loss hover:underline"
                       >
@@ -5486,12 +5737,16 @@ export function AdminPage({
                   <button
                     type="button"
                     onClick={async () => {
-                      await apiFetch('/api/admin/telegram/bot-token', {
-                        method: 'POST',
-                        body: JSON.stringify({ clearOverride: true }),
-                      });
-                      setMsg(isFa ? 'توکن دیتابیس پاک شد و به توکن Env برگشت.' : 'Cleared DB token override.');
-                      await load();
+                      try {
+                        await apiFetch('/api/admin/telegram/bot-token', {
+                          method: 'POST',
+                          body: JSON.stringify({ clearOverride: true }),
+                        });
+                        setMsg(isFa ? 'توکن دیتابیس پاک شد و به توکن Env برگشت.' : 'Cleared DB token override.');
+                        await load();
+                      } catch (err) {
+                        setMsg(err instanceof Error ? err.message : 'Failed to clear bot token override');
+                      }
                     }}
                     className="btn-ghost px-3 py-2 rounded-xl font-bold text-rose-400"
                   >
@@ -5965,19 +6220,23 @@ export function AdminPage({
                 <button
                   type="button"
                   onClick={async () => {
-                    await apiFetch('/api/admin/settings', {
-                      method: 'PUT',
-                      body: JSON.stringify({
-                        community_group_id: communityGroupCfg.id.trim(),
-                        community_group_invite: communityGroupCfg.invite.trim(),
-                        group_antilink_enabled: communityGroupCfg.antiLink ? 'true' : 'false',
-                        group_antiforward_enabled: communityGroupCfg.antiForward ? 'true' : 'false',
-                        group_antiscam_enabled: communityGroupCfg.antiScam ? 'true' : 'false',
-                        group_ai_assistant_enabled: communityGroupCfg.aiAssistant ? 'true' : 'false',
-                        group_welcome_enabled: communityGroupCfg.welcome ? 'true' : 'false',
-                      }),
-                    });
-                    setMsg(isFa ? 'تنظیمات 03. گروه کاربران دلارینو و مبصر هوشمند ذخیره شد ✅' : '03. Community group settings saved ✅');
+                    try {
+                      await apiFetch('/api/admin/settings', {
+                        method: 'PUT',
+                        body: JSON.stringify({
+                          community_group_id: communityGroupCfg.id.trim(),
+                          community_group_invite: communityGroupCfg.invite.trim(),
+                          group_antilink_enabled: communityGroupCfg.antiLink ? 'true' : 'false',
+                          group_antiforward_enabled: communityGroupCfg.antiForward ? 'true' : 'false',
+                          group_antiscam_enabled: communityGroupCfg.antiScam ? 'true' : 'false',
+                          group_ai_assistant_enabled: communityGroupCfg.aiAssistant ? 'true' : 'false',
+                          group_welcome_enabled: communityGroupCfg.welcome ? 'true' : 'false',
+                        }),
+                      });
+                      setMsg(isFa ? 'تنظیمات 03. گروه کاربران دلارینو و مبصر هوشمند ذخیره شد ✅' : '03. Community group settings saved ✅');
+                    } catch (err) {
+                      setMsg(err instanceof Error ? err.message : 'Failed to save community group settings');
+                    }
                   }}
                   className="px-4 py-1.5 rounded-xl btn-cobalt font-black"
                 >
@@ -6058,11 +6317,15 @@ export function AdminPage({
                   <button
                     type="button"
                     onClick={async () => {
-                      await apiFetch('/api/admin/settings', {
-                        method: 'PUT',
-                        body: JSON.stringify({ signals_channel_id: adminTvChannel.trim() }),
-                      });
-                      setMsg(isFa ? `کانال 01. سیگنال دلارینو (${adminTvChannel.trim() || 'پاک شد'}) ذخیره شد ✅` : '01. Signals channel saved ✅');
+                      try {
+                        await apiFetch('/api/admin/settings', {
+                          method: 'PUT',
+                          body: JSON.stringify({ signals_channel_id: adminTvChannel.trim() }),
+                        });
+                        setMsg(isFa ? `کانال 01. سیگنال دلارینو (${adminTvChannel.trim() || 'پاک شد'}) ذخیره شد ✅` : '01. Signals channel saved ✅');
+                      } catch (err) {
+                        setMsg(err instanceof Error ? err.message : 'Failed to save signals channel');
+                      }
                     }}
                     className="px-3 py-1.5 rounded-xl btn-ghost font-bold shrink-0"
                   >
@@ -6388,8 +6651,12 @@ export function AdminPage({
               <textarea rows={4} value={helpText} onChange={(e) => setHelpText(e.target.value)} className="w-full surface-input rounded-2xl p-3" />
               <button
                 onClick={async () => {
-                  await apiFetch('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ help_text: helpText }) });
-                  setMsg('Help message updated.');
+                  try {
+                    await apiFetch('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ help_text: helpText }) });
+                    setMsg('Help message updated.');
+                  } catch (err) {
+                    setMsg(err instanceof Error ? err.message : 'Failed to update help message');
+                  }
                 }}
                 className="px-4 py-2 rounded-xl btn-emerald font-bold"
               >
@@ -6453,28 +6720,32 @@ export function AdminPage({
                 type="button"
                 disabled={!broadcast.trim() || (!broadcastTg && !broadcastInApp)}
                 onClick={async () => {
-                  const res = await apiFetch<{ scheduled?: boolean; sent: number; deliveredInApp?: number; scheduledAt?: string }>('/api/admin/broadcast', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      title: broadcastTitle,
-                      message: broadcast,
-                      deliverTelegram: broadcastTg,
-                      deliverInApp: broadcastInApp,
-                      scheduledAt: broadcastScheduledAt || null,
-                    }),
-                  });
-                  setBroadcast('');
-                  setBroadcastScheduledAt('');
-                  await load();
-                  setMsg(
-                    res.scheduled
-                      ? isFa
-                        ? `اطلاعیه برای زمان ${res.scheduledAt} زمان‌بندی و در صف ثبت شد.`
-                        : `Broadcast scheduled for ${res.scheduledAt}.`
-                      : isFa
-                        ? `اطلاعیه برای ${res.sent} کاربر تلگرام و ${res.deliveredInApp ?? 0} اعلان وب‌اپ ارسال شد.`
-                        : `Sent to ${res.sent} Telegram & ${res.deliveredInApp ?? 0} In-App users.`
-                  );
+                  try {
+                    const res = await apiFetch<{ scheduled?: boolean; sent: number; deliveredInApp?: number; scheduledAt?: string }>('/api/admin/broadcast', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        title: broadcastTitle,
+                        message: broadcast,
+                        deliverTelegram: broadcastTg,
+                        deliverInApp: broadcastInApp,
+                        scheduledAt: broadcastScheduledAt || null,
+                      }),
+                    });
+                    setBroadcast('');
+                    setBroadcastScheduledAt('');
+                    await load();
+                    setMsg(
+                      res.scheduled
+                        ? isFa
+                          ? `اطلاعیه برای زمان ${res.scheduledAt} زمان‌بندی و در صف ثبت شد.`
+                          : `Broadcast scheduled for ${res.scheduledAt}.`
+                        : isFa
+                          ? `اطلاعیه برای ${res.sent} کاربر تلگرام و ${res.deliveredInApp ?? 0} اعلان وب‌اپ ارسال شد.`
+                          : `Sent to ${res.sent} Telegram & ${res.deliveredInApp ?? 0} In-App users.`
+                    );
+                  } catch (err) {
+                    setMsg(err instanceof Error ? err.message : 'Broadcast failed');
+                  }
                 }}
                 className="px-4 py-2 rounded-xl btn-cobalt font-bold disabled:opacity-50"
               >
@@ -6496,8 +6767,12 @@ export function AdminPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/broadcasts/${b.id}`, { method: 'DELETE' });
-                            await load();
+                            try {
+                              await apiFetch(`/api/admin/broadcasts/${b.id}`, { method: 'DELETE' });
+                              await load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to cancel broadcast');
+                            }
                           }}
                           className="text-loss font-bold text-[10px] shrink-0"
                         >

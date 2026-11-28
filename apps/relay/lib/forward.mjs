@@ -1,5 +1,31 @@
+import crypto from 'node:crypto';
+
+export function verifyRelaySecret(secret, providedHeader) {
+  if (!secret) return true;
+  const provided = Array.isArray(providedHeader) ? String(providedHeader[0] || '') : String(providedHeader || '');
+  const a = Buffer.from(secret, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length || a.length === 0) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 export async function forwardToobitRequest({ method, targetPath, queryString, headers, bodyBytes }) {
-  if (!targetPath.startsWith('/api/v1/') && !targetPath.startsWith('/quote/v1/')) {
+  const cleanPath = String(targetPath || '').trim();
+  const decodedPath = (() => {
+    try {
+      return decodeURIComponent(cleanPath);
+    } catch {
+      return '';
+    }
+  })();
+  if (
+    !cleanPath ||
+    cleanPath.includes('..') ||
+    cleanPath.includes('\\') ||
+    decodedPath.includes('..') ||
+    decodedPath.includes('\\') ||
+    (!cleanPath.startsWith('/api/v1/') && !cleanPath.startsWith('/quote/v1/'))
+  ) {
     return {
       status: 403,
       headers: { 'content-type': 'application/json' },

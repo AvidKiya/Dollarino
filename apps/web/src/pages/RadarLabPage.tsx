@@ -30,6 +30,7 @@ import {
 } from '@dollarino/core';
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
+import { priceDecimalsFor } from '../lib/tpsl';
 import { pushFloatingToast } from '../lib/toast';
 import type { DashboardPayload } from '../lib/types';
 import { CoinIcon } from '../components/CoinIcon';
@@ -332,14 +333,18 @@ export function RadarLabPage({
         apiFetch<{ candles: Candle[] }>(`/api/trading/market/klines?symbol=${btSymbol}&timeframe=${btTf}&limit=900`),
         apiFetch<{ candles: Candle[] }>(`/api/trading/market/klines?symbol=${btSymbol}&timeframe=${htf}&limit=350`),
       ]);
+      if (!Array.isArray(ltfRes.candles) || ltfRes.candles.length < 40) {
+        setNotice(isFa ? `داده کندل کافی برای ${btSymbol} (${btTf}) موجود نیست.` : `Insufficient candles for ${btSymbol} (${btTf}).`);
+        return;
+      }
       const opts = {
         symbol: btSymbol,
         strategyKey: btStrategy,
         timeframe: btTf,
         higherTimeframe: htf,
-        initialBalance: btCapital,
-        marginPct: btMarginPct,
-        leverage: btLev,
+        initialBalance: Math.max(100, Number(btCapital) || 10000),
+        marginPct: Math.min(100, Math.max(1, Number(btMarginPct) || 10)),
+        leverage: Math.min(50, Math.max(1, Number(btLev) || 5)),
         tp1ClosePct: 30,
         tp2ClosePct: 40,
         tp3ClosePct: 30,
@@ -1054,17 +1059,20 @@ export function RadarLabPage({
                       </tr>
                     </thead>
                     <tbody>
-                      {btResult.trades.slice(0, 60).map((t) => (
-                        <tr key={t.id} className="border-b hairline">
-                          <td className={`py-1.5 font-bold ${t.direction === 'LONG' ? 'text-jade' : 'text-loss'}`}>{t.direction}</td>
-                          <td className="py-1.5 text-main">${t.entryPrice.toFixed(2)}</td>
-                          <td className="py-1.5 text-main">${t.exitPrice.toFixed(2)}</td>
-                          <td className="py-1.5 text-dim">{t.exitReason}</td>
-                          <td className={`py-1.5 text-end font-bold ${t.pnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
-                            {t.pnlUsd >= 0 ? '+' : '-'}${Math.abs(t.pnlUsd).toFixed(2)}
-                          </td>
-                        </tr>
-                      ))}
+                      {btResult.trades.slice(0, 60).map((t) => {
+                        const dec = priceDecimalsFor(t.entryPrice || 1);
+                        return (
+                          <tr key={t.id} className="border-b hairline">
+                            <td className={`py-1.5 font-bold ${t.direction === 'LONG' ? 'text-jade' : 'text-loss'}`}>{t.direction}</td>
+                            <td className="py-1.5 text-main">${t.entryPrice.toFixed(dec)}</td>
+                            <td className="py-1.5 text-main">${t.exitPrice.toFixed(dec)}</td>
+                            <td className="py-1.5 text-dim">{t.exitReason}</td>
+                            <td className={`py-1.5 text-end font-bold ${t.pnlUsd >= 0 ? 'text-jade' : 'text-loss'}`}>
+                              {t.pnlUsd >= 0 ? '+' : '-'}${Math.abs(t.pnlUsd).toFixed(2)}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

@@ -1,3 +1,5 @@
+import { useId } from 'react';
+
 export function DollarinoBrandMark({
   size = 44,
   glow = false,
@@ -25,21 +27,24 @@ export function DollarinoBrandMark({
 }
 
 export function ModeGraphicAI() {
+  const uid = useId().replace(/:/g, '');
+  const g1 = `aiGrad1-${uid}`;
+  const gOrb = `aiOrb-${uid}`;
   return (
     <svg viewBox="0 0 120 76" className="w-full h-[76px]" fill="none">
       <defs>
-        <linearGradient id="aiGrad1" x1="0" y1="0" x2="120" y2="76" gradientUnits="userSpaceOnUse">
+        <linearGradient id={g1} x1="0" y1="0" x2="120" y2="76" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#0C44C8" stopOpacity="0.22" />
           <stop offset="100%" stopColor="#00B4FF" stopOpacity="0.06" />
         </linearGradient>
-        <linearGradient id="aiOrb" x1="36" y1="14" x2="84" y2="62" gradientUnits="userSpaceOnUse">
+        <linearGradient id={gOrb} x1="36" y1="14" x2="84" y2="62" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#1464F6" />
           <stop offset="100%" stopColor="#00B4FF" />
         </linearGradient>
       </defs>
-      <rect width="120" height="76" rx="16" fill="url(#aiGrad1)" />
+      <rect width="120" height="76" rx="16" fill={`url(#${g1})`} />
       <circle cx="60" cy="38" r="26" stroke="#1464F6" strokeOpacity="0.28" strokeDasharray="4 4" />
-      <circle cx="60" cy="38" r="18" fill="url(#aiOrb)" />
+      <circle cx="60" cy="38" r="18" fill={`url(#${gOrb})`} />
       {/* AI Neural Spark */}
       <path
         d="M60 25L63.2 34.8L73 38L63.2 41.2L60 51L56.8 41.2L47 38L56.8 34.8L60 25Z"
@@ -54,15 +59,17 @@ export function ModeGraphicAI() {
 }
 
 export function ModeGraphicCodex() {
+  const uid = useId().replace(/:/g, '');
+  const g = `cdxGrad-${uid}`;
   return (
     <svg viewBox="0 0 120 76" className="w-full h-[76px]" fill="none">
       <defs>
-        <linearGradient id="cdxGrad" x1="0" y1="0" x2="120" y2="76" gradientUnits="userSpaceOnUse">
+        <linearGradient id={g} x1="0" y1="0" x2="120" y2="76" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#059669" stopOpacity="0.20" />
           <stop offset="100%" stopColor="#10D856" stopOpacity="0.06" />
         </linearGradient>
       </defs>
-      <rect width="120" height="76" rx="16" fill="url(#cdxGrad)" />
+      <rect width="120" height="76" rx="16" fill={`url(#${g})`} />
       {/* 3 Ascending Green Candles matching the Dollarino Logo */}
       <line x1="34" y1="34" x2="34" y2="64" stroke="#10D856" strokeWidth="2.5" strokeLinecap="round" />
       <rect x="27" y="42" width="14" height="16" rx="3" fill="#10D856" />
@@ -77,15 +84,17 @@ export function ModeGraphicCodex() {
 }
 
 export function ModeGraphicTelegram() {
+  const uid = useId().replace(/:/g, '');
+  const g = `tgGrad-${uid}`;
   return (
     <svg viewBox="0 0 120 76" className="w-full h-[76px]" fill="none">
       <defs>
-        <linearGradient id="tgGrad" x1="0" y1="0" x2="120" y2="76" gradientUnits="userSpaceOnUse">
+        <linearGradient id={g} x1="0" y1="0" x2="120" y2="76" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#00B4FF" stopOpacity="0.22" />
           <stop offset="100%" stopColor="#FF8A00" stopOpacity="0.08" />
         </linearGradient>
       </defs>
-      <rect width="120" height="76" rx="16" fill="url(#tgGrad)" />
+      <rect width="120" height="76" rx="16" fill={`url(#${g})`} />
       {/* Signal Wave Rings */}
       <circle cx="42" cy="38" r="24" stroke="#00B4FF" strokeOpacity="0.25" strokeWidth="1.5" />
       <circle cx="42" cy="38" r="16" fill="#00B4FF" />

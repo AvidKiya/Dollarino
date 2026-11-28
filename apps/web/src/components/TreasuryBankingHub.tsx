@@ -46,7 +46,7 @@ export interface TreasuryNetworkSpec {
 export interface BankingInvoiceItem {
   invoiceNo: string;
   id: string;
-  kind: 'DEPOSIT' | 'FEE_SETTLEMENT' | 'CREDIT_TOPUP';
+  kind: 'TREASURY_DEPOSIT' | 'DEPOSIT' | 'FEE_SETTLEMENT' | 'CREDIT_TOPUP';
   titleFa: string;
   titleEn: string;
   network: string;
@@ -339,7 +339,7 @@ export function TreasuryBankingHub({
   const [autoWaitLink, setAutoWaitLink] = useState<{ sendDeepLink: string; openInTrustDappUrl: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeInvoice, setActiveInvoice] = useState<BankingInvoiceItem | null>(null);
-  const [invoiceFilter, setInvoiceFilter] = useState<'ALL' | 'DEPOSIT' | 'FEE_SETTLEMENT' | 'CREDIT_TOPUP'>('ALL');
+  const [invoiceFilter, setInvoiceFilter] = useState<'ALL' | 'TREASURY_DEPOSIT' | 'FEE_SETTLEMENT' | 'CREDIT_TOPUP'>('ALL');
   const [budgetInfo, setBudgetInfo] = useState<{
     mode: 'FULL_BALANCE' | 'FIXED_USD' | 'PERCENT_OF_BALANCE';
     value: number;
@@ -605,7 +605,13 @@ export function TreasuryBankingHub({
     }
   };
 
-  const visibleInvoices = invoices.filter((inv) => invoiceFilter === 'ALL' || inv.kind === invoiceFilter);
+  const visibleInvoices = invoices.filter((inv) => {
+    if (invoiceFilter === 'ALL') return true;
+    if (invoiceFilter === 'TREASURY_DEPOSIT') {
+      return inv.kind === 'TREASURY_DEPOSIT' || inv.kind === 'DEPOSIT';
+    }
+    return inv.kind === invoiceFilter;
+  });
   const connectedCount = [connectedEvmAddress, connectedSolanaAddress, connectedTonAddress, connectedTronAddress].filter(
     Boolean
   ).length;
@@ -1100,7 +1106,7 @@ export function TreasuryBankingHub({
               { id: 'ALL' as const, fa: 'همه', en: 'All' },
               { id: 'FEE_SETTLEMENT' as const, fa: 'تسویه ۳٪', en: '3% Settle' },
               { id: 'CREDIT_TOPUP' as const, fa: 'اعتبار کارمزد', en: 'Fee Credit' },
-              { id: 'DEPOSIT' as const, fa: 'سوابق قدیمی', en: 'Legacy' },
+              { id: 'TREASURY_DEPOSIT' as const, fa: 'سوابق خزانه', en: 'Treasury' },
             ].map((f) => (
               <button
                 key={f.id}

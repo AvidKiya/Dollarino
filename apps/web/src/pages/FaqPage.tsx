@@ -62,7 +62,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
           badge: 'آموزش ۴ · اتصال Trust Wallet و کارت سود',
           title: 'اتصال Trust Wallet، شبیه‌ساز دمو قابل تنظیم و صدور کارت سود تاییدشده',
           steps: [
-            '۱. کیف‌پول Trust Wallet را با امضای استاندارد Web3 وصل کنید یا با شبیه‌ساز دمو قابل تنظیم (\u2066$50–$10M\u2069) رایگان تمرین کنید.',
+            '۱. کیف‌پول Trust Wallet را با امضای استاندارد Web3 وصل کنید یا با شبیه‌ساز دمو قابل تنظیم (\u2066$50\u2069 تا \u2066$10M\u2069) رایگان تمرین کنید.',
             '۲. حالت دلخواه را انتخاب کنید: «تایید دستی» (امضای خودتان در تراست‌ولت) یا «تمام‌اتوترید ۲۴/۷» با Agent Key و Copy-Vault.',
             '۳. از تمام معاملات Perp DEX، کپی‌ترید V2 و شبیه‌ساز می‌توانید کارت سود تاییدشده PNG بگیرید و با شناسه اختصاصی در تلگرام به اشتراک بگذارید.',
           ],
@@ -111,12 +111,12 @@ export function FaqPage({ lang }: { lang: Lang }) {
         },
         {
           img: '/images/my-ai-brain.webp',
-          badge: 'GUIDE 3 · 4 ENGINES & VISION AI',
-          title: 'Auto AI, My Trainable AI, Dorna V1 & Vision Chart AI',
+          badge: 'GUIDE 3 · 5 ENGINES & VISION AI',
+          title: 'Auto AI, My Trainable AI, Dorna V1, Copy & Sniper',
           steps: [
             '1. Dollarino AI trades autonomously once you choose your risk profile.',
             '2. Teach your blank My AI agent in plain chat with your indicators, timeframe, and risk targets.',
-            `3. Paste or upload any chart screenshot into Floating AI Chat or /ai in ${botDisplayEn} to extract Entry, SL & 3 TPs.`,
+            `3. Combine Hunting Engine (Dorna V1), Verified Copy-Trade, and Listing Sniper, or send chart screenshots into Floating AI Chat or /ai in ${botDisplayEn} to extract Entry, SL & 3 TPs.`,
           ],
         },
         {
@@ -171,7 +171,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         ],
         [
           'تفاوت ۵ موتور معاملاتی دلارینو و اجرای همزمان (Multi-Engine) چیست؟',
-          '۱) هوش مصنوعی دلارینو، ۲) هوش مصنوعی من، ۳) استراتژی شکار / دُرنا V1، ۴) کپی‌ترید تاییدشده و ۵) اسنایپر لیستینگ صرافی و میم‌کوین‌های داغ. در نسخه جدید V11 هیچ موتور دیگری با روشن کردن کپی‌ترید یا هوش مصنوعی خاموش نمی‌شود و می‌توانید هر تعداد موتور را همزمان روشن کنید!',
+          '۱) هوش مصنوعی دلارینو، ۲) هوش مصنوعی من، ۳) استراتژی شکار / دُرنا V1، ۴) کپی‌ترید تاییدشده و ۵) اسنایپر لیستینگ‌های جدید و میم‌کوین‌های داغ. در نسخه جدید V11 هیچ موتور دیگری با روشن کردن کپی‌ترید یا هوش مصنوعی خاموش نمی‌شود و می‌توانید هر تعداد موتور را همزمان روشن کنید!',
         ],
         [
           'کارت سود تاییدشده (Profit Card) و کارت بسته شدن سیگنال چه تفاوتی دارند؟',
@@ -183,7 +183,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         ],
         [
           'آیا می‌توانم با کمتر از ۱۰ دلار در Trust Wallet ترید واقعی انجام دهم؟',
-          'حداقل موجودی موردنیاز برای باز کردن معامله واقعی در حالت Trust Wallet Live مبلغ ۱۰ دلار آمریکا است تا کارمزد شبکه باعث سوخت سرمایه کوچک نشود. با موجودی کمتر یا بدون کیف‌پول، همیشه می‌توانید از کیف‌پول دمو قابل تنظیم رایگان (\u2066$50–$10M\u2069) استفاده کنید.',
+          'حداقل موجودی موردنیاز برای باز کردن معامله واقعی در حالت Trust Wallet Live مبلغ ۱۰ دلار آمریکا است تا کارمزد شبکه باعث سوخت سرمایه کوچک نشود. با موجودی کمتر یا بدون کیف‌پول، همیشه می‌توانید از کیف‌پول دمو قابل تنظیم رایگان (\u2066$50\u2069 تا \u2066$10M\u2069) استفاده کنید.',
         ],
         [
           'آیا برای آلرت اندیکاتورهای TradingView نیاز به اکانت پولی تریدینگ‌ویو دارم؟',
@@ -191,7 +191,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         ],
         [
           'کانال و ربات رسمی دلارینو کدامند و چطور از کلاهبرداری در امان بمانیم؟',
-          `تنها مرجع رسمی دلارینو، ${channelDisplayFa} و ${botDisplayFa} (و تیکت آنلاین داخل همین وب‌اپ) است. دلارینو هیچ آیدی پشتیبانی متفرقه یا ادمینی که اول پیام بدهد ندارد و هرگز کلید خصوصی کیف‌پول شخصی یا دسترسی برداشت صرافی را نمی‌خواهد.`,
+          `تنها مرجع رسمی دلارینو، ${channelDisplayFa} و ${botDisplayFa} (و تیکت آنلاین داخل همین وب‌اپ) است. دلارینو هیچ آیدی پشتیبانی متفرقه یا ادمینی که اول پیام بدهد ندارد و هرگز عبارت بازیابی (Seed Phrase) یا کلید خصوصی کیف‌پول شخصی شما را نمی‌خواهد.`,
         ],
         [
           'تفاوت «تایید دستی» و «تمام‌اتوترید ۲۴/۷» روی Trust Wallet چیست؟',
@@ -199,7 +199,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         ],
         [
           'آیا سرمایه من در Trust Wallet و شبیه‌ساز دمو امن است؟',
-          'بله؛ سرمایه واقعی شما هرگز از کیف‌پول غیرامانی Trust Wallet خارج نمی‌شود و دلارینو هیچ نیازی به عبارت بازیابی (Seed Phrase) شما ندارد. علاوه بر این، همیشه یک حساب شبیه‌ساز دمو قابل تنظیم (\u2066$50–$10M\u2069) برای تست استراتژی‌ها در اختیار دارید.',
+          'بله؛ سرمایه واقعی شما هرگز از کیف‌پول غیرامانی Trust Wallet خارج نمی‌شود و دلارینو هیچ نیازی به عبارت بازیابی (Seed Phrase) شما ندارد. علاوه بر این، همیشه یک حساب شبیه‌ساز دمو قابل تنظیم (\u2066$50\u2069 تا \u2066$10M\u2069) برای تست استراتژی‌ها در اختیار دارید.',
         ],
         [
           'طراح، توسعه‌دهنده و سازنده پلتفرم دلارینو کیست؟',
@@ -220,8 +220,8 @@ export function FaqPage({ lang }: { lang: Lang }) {
           'Before any entry, GoPlus, Honeypot.is & RugCheck audit contract taxes, mint/freeze flags, honeypot risk, and liquidity depth. During active positions, Dev-Sell protection automatically exits if sudden developer dumps or liquidity collapses occur.',
         ],
         [
-          'What are the 4 Dollarino trading engines?',
-          `1) Dollarino AI (autonomous chart & position AI), 2) My Trainable AI (teach your personal agent via chat), 3) Hunting Engine / Dorna V1 (precision 3-TP + trailing SL scanner), and 4) Verified Copy-Trade (mirror admin-vetted live traders). The same engines sync across Web and ${botDisplayEn}.`,
+          'What are the 5 Dollarino trading engines?',
+          `1) Dollarino AI (autonomous chart & position AI), 2) My Trainable AI (teach your personal agent via chat), 3) Hunting Engine / Dorna V1 (precision 3-TP + trailing SL scanner), 4) Verified Copy-Trade (mirror admin-vetted live traders), and 5) Listing & Meme Sniper (DEX breakout scanner). All 5 engines can run simultaneously across Web and ${botDisplayEn}.`,
         ],
         [
           'How do Verified Profit Cards & Signal Closed cards work?',
@@ -257,7 +257,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         <p className="text-xs text-dim mt-1">
           {isFa ? (
             <>
-              آموزش کامل اتصال چندزنجیره‌ای Trust Wallet، شبیه‌ساز دمو (<span dir="ltr" className="inline-block font-bold" style={{ unicodeBidi: 'isolate' }}>$50–$10M</span>)، حالت ۲۴/۷ اتوترید، کپی‌ترید V2 و سپر ضدراگ.
+              آموزش کامل اتصال چندزنجیره‌ای Trust Wallet، شبیه‌ساز دمو (<bdi dir="ltr" className="font-bold">$50</bdi> تا <bdi dir="ltr" className="font-bold">$10M</bdi>)، حالت ۲۴/۷ اتوترید، کپی‌ترید V2 و سپر ضدراگ.
             </>
           ) : (
             'Complete walkthrough of Trust Wallet Multi-Chain, Custom Demo ($50–$10M), 24/7 Auto-Trade, Smart Copy V2 & Anti-Rug Shield.'

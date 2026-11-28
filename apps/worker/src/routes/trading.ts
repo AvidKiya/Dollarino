@@ -12,6 +12,7 @@ import {
   formatDollarinoSignal,
   mergeKbosParams,
   parseDollarinoSignal,
+  quantizeDown,
   resolveEffectiveBotCapital,
   resolveEngineDisplayLabel,
   rsi,
@@ -41,7 +42,7 @@ import {
   type ProfitCardPeriod,
   type ProfitCardTradeSource,
 } from '../services/profit-cards.js';
-import { decryptVaultJson, hmacSha256Hex, randomId, sha256Hex } from '../crypto.js';
+import { decryptVaultJson, hmacSha256Hex, randomId, resolveCardHmacSecret, sha256Hex } from '../crypto.js';
 import { enforceRateLimit } from '../security.js';
 import {
   getActiveEngineState,
@@ -73,6 +74,7 @@ import { getExchangeMarkets, MAJOR_LIQUID_COINS, normalizeCanonicalSymbol } from
 import { TRUST_WALLET_ASSET_MAP } from '../services/trustwallet-universe.js';
 import { publishProfitCardToTelegram, publishSignalClosedCard, publishSystemLogEvent } from '../telegram/publisher.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
+import { enforceLiveVerificationOrFail, getLiveAccountVerificationStatus } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, getUserServerFeeSummary, recordProfitShareServerFee } from '../services/server-fee.js';
 import { getTrustWalletLiveTotalUsd } from './trustwallet.js';
 import { buildTrustWalletSwapLinks, getDexTokenPools, normalizeDexChainId } from '../dex/screener.js';
@@ -84,6 +86,12 @@ import {
   isSniperDexTradeRow,
   round2,
 } from '../services/portfolio-accounting.js';
+import {
+  atomicCreditPaperBalance,
+  recordPaperWalletLedger,
+  runWithUserExecutionLock,
+} from '../services/paper-wallet.js';
+import { buildComprehensiveTradeReport, tradeReportToCsv, type ReportEngineFilter, type ReportModeFilter, type ReportPeriod, type ReportStatusFilter } from '../services/trade-reports.js';
 import type { ExchangeProviderId } from '@dollarino/core';
 
 export const tradingRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -143,11 +151,13 @@ const DASHBOARD_LITE_META_CACHE = new WeakMap<
       sniperEvents: unknown[];
       pendingPopups: unknown[];
       portfolioBreakdown: Awaited<ReturnType<typeof computeUnifiedPortfolioAccounting>> | null;
+      myAiTrained: boolean;
     }
   >
 >();
 const TICKER_QUOTE_CACHE = new Map<string, { ts: number; price: number }>();
 const DEX_QUOTE_CACHE = new Map<string, { ts: number; price: number }>();
+const DASHBOARD_TICK_COOLDOWN = new Map<string, number>();
 
 export function invalidateLiveTicksCache(db: D1Database, userId?: string): void {
   const map = LIVE_TICKS_POLL_CACHE.get(db as unknown as object);
@@ -248,6 +258,7 @@ async function buildLivePositionsSnapshot(
         risk_free_active: number;
         trailing_active?: number;
         realized_pnl: string;
+        fees_paid?: string;
         mode: string;
         exchange_provider: string;
         opened_at: string;
@@ -305,25 +316,28 @@ async function buildLivePositionsSnapshot(
         leverage: number;
         margin_usd: number;
         entry_price: number;
+        exit_price?: number | null;
         tp_price: number | null;
         sl_price: number | null;
+        pnl_usd?: number | null;
         execution_kind: string;
         external_order_id: string | null;
         status: string;
         note: string | null;
         created_at: string;
+        closed_at?: string | null;
       }>()
       .catch(() => ({ results: [] })),
   ]);
 
   const dexTradesRaw = {
     results: dexTradesQueryRes.results
-      .filter((d) => (effectiveMode === 'PAPER' ? (d.tx_hash || '').startsWith('PAPER_') : !(d.tx_hash || '').startsWith('PAPER_')))
+      .filter((d) => (effectiveMode === 'PAPER' ? isPaperDexTradeRow(d) : !isPaperDexTradeRow(d)))
       .slice(0, includeClosed ? 40 : 30),
   };
   const smartCopyRaw = {
     results: smartCopyQueryRes.results
-      .filter((p) => (effectiveMode === 'PAPER' ? p.execution_mode === 'PAPER_SIMULATOR' : p.execution_mode !== 'PAPER_SIMULATOR'))
+      .filter((p) => (effectiveMode === 'PAPER' ? isPaperCopyPositionRow(p) : !isPaperCopyPositionRow(p)))
       .slice(0, includeClosed ? 40 : 30),
   };
   const perpOrdersRaw = {
@@ -344,15 +358,19 @@ async function buildLivePositionsSnapshot(
   const uniqueCexSymbols = [...new Set(openTradesRaw.results.map((p) => p.symbol))];
   await Promise.all(
     uniqueCexSymbols.slice(0, 12).map(async (sym) => {
-      if (isLitePoll) {
-        const num = await getCachedTickerPrice(adapter, sym, 2000);
-        if (num > 0) priceCache.set(sym, num);
-      } else {
-        const k = await withFastTimeout(adapter.getKlines(sym, '5m', 24), 2500, []);
-        const last = k.length ? k[k.length - 1]!.close : await getCachedTickerPrice(adapter, sym, 2000);
-        if (last > 0) {
-          priceCache.set(sym, last);
-          sparkCache.set(sym, k.length ? k.map((c) => c.close) : [last]);
+      const [tickerPx, klines] = await Promise.all([
+        getCachedTickerPrice(adapter, sym, 2000),
+        isLitePoll ? Promise.resolve([]) : withFastTimeout(adapter.getKlines(sym, '5m', 24), 2500, []),
+      ]);
+      const last = tickerPx > 0 ? tickerPx : klines.length ? klines[klines.length - 1]!.close : 0;
+      if (last > 0) {
+        priceCache.set(sym, last);
+        if (klines.length) {
+          const pts = klines.map((c) => c.close);
+          pts[pts.length - 1] = last;
+          sparkCache.set(sym, pts);
+        } else {
+          sparkCache.set(sym, [last]);
         }
       }
     })
@@ -379,7 +397,7 @@ async function buildLivePositionsSnapshot(
       unrealized_pnl: uPnl.toFixed(2),
       roe_pct: Number(roePct.toFixed(2)),
       capital_pct: Number(capitalPct.toFixed(1)),
-      funding_usd: Number((-(margin * pos.leverage * 0.0001)).toFixed(3)),
+      funding_usd: 0,
       liq_price_est: liqEst.toFixed(liqEst >= 100 ? 2 : 4),
       sparkline: spark,
       source_key: srcInfo.sourceKey,
@@ -449,7 +467,10 @@ async function buildLivePositionsSnapshot(
     const rawPct = ((livePx - entry) / entry) * 100;
     const dirPct = cp.direction === 'SHORT' ? -rawPct : rawPct;
     const remFrac = Number(cp.remaining_pct ?? 100) / 100;
-    const openUsd = (Number(cp.margin_usd || 0) * remFrac * dirPct) / 100 + Number(cp.pnl_usd || 0);
+    const openUsd =
+      cp.status === 'OPEN'
+        ? (Number(cp.margin_usd || 0) * remFrac * dirPct) / 100
+        : Number(cp.pnl_usd || 0);
     const rowMode = isPaperCopyPositionRow(cp) ? 'PAPER' : 'LIVE';
     if (cp.status === 'OPEN' && rowMode === effectiveMode) {
       totalUnrealizedPnl += openUsd;
@@ -528,6 +549,10 @@ async function buildLivePositionsSnapshot(
     totalUnrealizedPnl: round2(totalUnrealizedPnl),
     livePricesRecord,
     dexPricesRecord,
+    prefetchedTruncated:
+      dexTradesQueryRes.results.length >= (includeClosed ? 60 : 40) ||
+      smartCopyQueryRes.results.length >= (includeClosed ? 60 : 40) ||
+      perpOrdersQueryRes.results.length >= (includeClosed ? 40 : 30),
   };
 }
 
@@ -626,9 +651,10 @@ async function resolveModeAwareWalletAndBalance(
   let displayLabel = label;
 
   if (effectiveMode === 'LIVE' && provider === 'paper') {
+    // On-chain Trust Wallet swaps/copy already exited the wallet's free USDT balance; avoid double-deducting usedLiveDexAndCopy from freeLive.
     const usedLive = round2(openLiveMargin + usedLiveDexAndCopy);
     const liveTotal = round2(Math.max(0, Number(liveReadiness.totalUsd || 0)));
-    const freeLive = round2(Math.max(0, liveTotal - usedLive));
+    const freeLive = round2(Math.max(0, liveTotal - openLiveMargin));
     const reconciledTotal = round2(freeLive + usedLive);
     balance = {
       free: freeLive.toFixed(2),
@@ -796,13 +822,18 @@ tradingRoutes.get('/dashboard', async (c) => {
   ]);
 
   if (!isLitePoll && (cfg?.bot_state === 'RUNNING_PAPER' || cfg?.bot_state === 'RUNNING_LIVE')) {
-    const doId = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
-    const doStub = c.env.TRADING_BOT_DO.get(doId);
-    const keepTick = doStub.fetch(`https://do/tick?userId=${encodeURIComponent(user.id)}`).catch(() => {});
-    try {
-      c.executionCtx.waitUntil(keepTick);
-    } catch {
-      void keepTick;
+    const lastDashTick = DASHBOARD_TICK_COOLDOWN.get(user.id) ?? 0;
+    if (Date.now() - lastDashTick >= 25_000) {
+      DASHBOARD_TICK_COOLDOWN.set(user.id, Date.now());
+      if (DASHBOARD_TICK_COOLDOWN.size > 500) DASHBOARD_TICK_COOLDOWN.clear();
+      const doId = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
+      const doStub = c.env.TRADING_BOT_DO.get(doId);
+      const keepTick = doStub.fetch(`https://do/tick?userId=${encodeURIComponent(user.id)}`).catch(() => {});
+      try {
+        c.executionCtx.waitUntil(keepTick);
+      } catch {
+        void keepTick;
+      }
     }
   }
 
@@ -839,7 +870,7 @@ tradingRoutes.get('/dashboard', async (c) => {
     }),
     useCachedDashMeta
       ? Promise.resolve({ results: cachedDashMeta!.pendingOrders })
-      : c.env.DB.prepare(`SELECT * FROM pending_orders WHERE user_id = ? AND status = 'PENDING' ORDER BY created_at DESC`).bind(user.id).all(),
+      : c.env.DB.prepare(`SELECT *, price AS limit_price FROM pending_orders WHERE user_id = ? AND status = 'PENDING' AND mode = ? ORDER BY created_at DESC`).bind(user.id, effectiveMode).all(),
     useCachedDashMeta
       ? Promise.resolve({ results: cachedDashMeta!.closedTrades })
       : c.env.DB.prepare(`SELECT * FROM trades WHERE user_id = ? AND status = 'CLOSED' AND mode = ? ORDER BY closed_at DESC LIMIT 60`).bind(user.id, effectiveMode).all(),
@@ -915,23 +946,63 @@ tradingRoutes.get('/dashboard', async (c) => {
   const totalEq = effectiveMode === 'LIVE' ? rawTotalEq : (rawTotalEq || Number(cfg?.paper_balance ?? 10000));
   const { openTrades, dexTrades, smartCopyPositions, perpOrders, totalUnrealizedPnl, livePricesRecord, dexPricesRecord } = positionsSnap;
 
-  // Derive hourly, 30d daily, 7d weekly, & chronological Equity Curve in-memory from single closedSeriesRaw scan
-  const seriesSource = isLitePoll
+  // Derive hourly, 30d daily, 7d weekly, & chronological Equity Curve across ALL 5 engines
+  const cexSeries = isLitePoll
     ? []
     : closedSeriesRaw.results.length > 0
       ? closedSeriesRaw.results
       : (closedTrades.results as Array<{ symbol: string; realized_pnl: string; closed_at: string | null }>).filter((r) => Boolean(r.closed_at));
 
-  const closedAsc = [...seriesSource].reverse();
+  const extraEngineSeries: Array<{ symbol: string; realized_pnl: number; closed_at: string }> = isLitePoll
+    ? []
+    : [
+        ...dexTrades
+          .filter((d) => d.status === 'CLOSED' && Boolean(d.closed_at))
+          .map((d) => ({ symbol: d.token_symbol, realized_pnl: Number(d.realized_pnl_usd || 0), closed_at: String(d.closed_at) })),
+        ...smartCopyPositions
+          .filter((cp) => cp.status === 'CLOSED' && Boolean(cp.closed_at))
+          .map((cp) => ({ symbol: cp.token_symbol, realized_pnl: Number(cp.pnl_usd || 0), closed_at: String(cp.closed_at) })),
+        ...perpOrders
+          .filter((po) => po.status === 'CLOSED' && Boolean(po.closed_at))
+          .map((po) => ({ symbol: po.symbol, realized_pnl: Number(po.pnl_usd || 0), closed_at: String(po.closed_at) })),
+      ];
+
+  const closedAsc = [
+    ...cexSeries.map((r) => ({ symbol: r.symbol, realized_pnl: Number(r.realized_pnl || 0), closed_at: String(r.closed_at || '') })),
+    ...extraEngineSeries,
+  ]
+    .filter((r) => Boolean(r.closed_at))
+    .sort((a, b) => a.closed_at.localeCompare(b.closed_at));
+
   const hourlyMap = new Map<string, { pnl: number; trades: number }>();
   const dailyMap = new Map<string, number>();
   const weeklyMap = new Map<string, { count: number; wins: number; pnl: number }>();
   const cutoff30dIso = new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
   const cutoff7dIso = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
 
+  const parseClosedTsSec = (raw: string | undefined | null): number => {
+    if (!raw) return NaN;
+    const norm = raw.includes('T') ? (raw.endsWith('Z') || /[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw}Z`) : `${raw.replace(' ', 'T')}Z`;
+    const ms = Date.parse(norm);
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : NaN;
+  };
+  const nowSecCutoff = Math.floor(Date.now() / 1000);
+  const cutoff24hSec = nowSecCutoff - 86400;
+  const cutoff7dSec = nowSecCutoff - 7 * 86400;
+  let unified24hPnl = 0;
+  let unified7dPnl = 0;
+  let unifiedGrossWins = 0;
+  let unifiedGrossLosses = 0;
   for (const r of closedAsc) {
     if (!r.closed_at) continue;
     const pnl = Number(r.realized_pnl || 0);
+    if (pnl > 0) unifiedGrossWins += pnl;
+    else if (pnl < 0) unifiedGrossLosses += Math.abs(pnl);
+    const tsSec = parseClosedTsSec(r.closed_at);
+    if (Number.isFinite(tsSec)) {
+      if (tsSec >= cutoff24hSec) unified24hPnl += pnl;
+      if (tsSec >= cutoff7dSec) unified7dPnl += pnl;
+    }
     const hourKey = `${r.closed_at.slice(0, 13)}:00`;
     const hPrev = hourlyMap.get(hourKey) ?? { pnl: 0, trades: 0 };
     hourlyMap.set(hourKey, { pnl: hPrev.pnl + pnl, trades: hPrev.trades + 1 });
@@ -973,7 +1044,7 @@ tradingRoutes.get('/dashboard', async (c) => {
       : Math.max(effectiveMode === 'LIVE' ? 0 : 10, currentEqTotal - closedSum - totalUnrealizedPnl);
   const curveStartEq = Math.max(effectiveMode === 'LIVE' ? 0 : 10, Number((totalEq - closedSum).toFixed(2)));
   const startUnix = closedAsc[0]?.closed_at
-    ? Math.floor(Date.parse(closedAsc[0].closed_at.replace(' ', 'T') + 'Z') / 1000) - 3600
+    ? parseClosedTsSec(closedAsc[0].closed_at) - 3600
     : Math.floor(Date.now() / 1000) - 7200;
 
   const equityCurve: Array<{ time: number; label: string; equity: number; pnl: number }> = [
@@ -992,7 +1063,7 @@ tradingRoutes.get('/dashboard', async (c) => {
     const p = Number(row.realized_pnl || 0);
     runEq += p;
     runRealized += p;
-    const rawTs = Math.floor(Date.parse(row.closed_at.replace(' ', 'T') + 'Z') / 1000);
+    const rawTs = parseClosedTsSec(row.closed_at);
     const ts = Number.isFinite(rawTs) && rawTs > lastTs ? rawTs : lastTs + 60;
     lastTs = ts;
     equityCurve.push({
@@ -1047,10 +1118,12 @@ tradingRoutes.get('/dashboard', async (c) => {
     }
   }
 
+  const pfWins = !isLitePoll && closedAsc.length > 0 ? unifiedGrossWins : (stats?.gross_wins ?? 0);
+  const pfLosses = !isLitePoll && closedAsc.length > 0 ? unifiedGrossLosses : (stats?.gross_losses ?? 0);
   const profitFactor =
-    stats && stats.gross_losses > 0
-      ? stats.gross_wins / stats.gross_losses
-      : stats && stats.gross_wins > 0
+    pfLosses > 0
+      ? Number((pfWins / pfLosses).toFixed(2))
+      : pfWins > 0
         ? 99
         : 0;
 
@@ -1088,7 +1161,7 @@ tradingRoutes.get('/dashboard', async (c) => {
       return st !== 'CLOSED' && st !== 'CANCELLED';
     });
 
-  const [iranRate, serverFeeSummary, uRiskRow, sniperEventsRows, capitalSummary, portfolioBreakdown, pendingPopupsRows] = await Promise.all([
+  const [iranRate, serverFeeSummary, uRiskRow, sniperEventsRows, capitalSummary, portfolioBreakdown, pendingPopupsRows, myAiRow] = await Promise.all([
     fetchIranUsdtRate().catch(() => null),
     useCachedDashMeta
       ? Promise.resolve(cachedDashMeta!.serverFeeSummary as Awaited<ReturnType<typeof getUserServerFeeSummary>> | null)
@@ -1111,6 +1184,21 @@ tradingRoutes.get('/dashboard', async (c) => {
           botBudgetUsd: cfg?.bot_budget_usd,
           botBudgetPct: cfg?.bot_budget_pct,
           walletStartingUsd: totalDeposited,
+          reportedUsedBalanceUsd: round2(Number(balance.used || 0)),
+          prefetched:
+            !isLitePoll &&
+            !positionsSnap.prefetchedTruncated &&
+            closedTrades.results.length < 60 &&
+            dexTrades.length < 40 &&
+            smartCopyPositions.length < 40 &&
+            perpOrders.length < 30
+              ? {
+                  trades: [...(openTrades as any[]), ...(closedTrades.results as any[])],
+                  dexTrades: dexTrades as any[],
+                  copyPositions: smartCopyPositions as any[],
+                  perpOrders: perpOrders as any[],
+                }
+              : undefined,
         }).catch(() => null),
     useCachedDashMeta
       ? Promise.resolve({ results: cachedDashMeta!.pendingPopups })
@@ -1144,6 +1232,12 @@ tradingRoutes.get('/dashboard', async (c) => {
             created_at: string;
           }>()
           .catch(() => ({ results: [] })),
+    useCachedDashMeta
+      ? Promise.resolve(null)
+      : c.env.DB.prepare(`SELECT last_trained_at, training_notes FROM user_ai_agents WHERE user_id = ? LIMIT 1`)
+          .bind(user.id)
+          .first<{ last_trained_at: string | null; training_notes: string | null }>()
+          .catch(() => null),
   ]);
 
   if (!useCachedDashMeta) {
@@ -1171,6 +1265,7 @@ tradingRoutes.get('/dashboard', async (c) => {
       sniperEvents: sniperEventsRows.results,
       pendingPopups: pendingPopupsRows.results,
       portfolioBreakdown,
+      myAiTrained: Boolean(myAiRow && (myAiRow.last_trained_at || String(myAiRow.training_notes || '').trim().length > 0)),
     });
   }
 
@@ -1211,8 +1306,15 @@ tradingRoutes.get('/dashboard', async (c) => {
       : 0;
   const unifiedTradesCount = portfolioBreakdown ? portfolioBreakdown.closedTradesCount : (stats?.total_trades ?? 0);
 
+  const accountVerification = isLitePoll ? undefined : await getLiveAccountVerificationStatus(c.env, user.id);
+  const myAiTrained = useCachedDashMeta
+    ? cachedDashMeta!.myAiTrained
+    : Boolean(myAiRow && (myAiRow.last_trained_at || String(myAiRow.training_notes || '').trim().length > 0));
+
   return c.json({
     lite: isLitePoll,
+    accountVerification,
+    myAiTrained,
     config: cfg,
     activeEngine,
     riskTermsAcceptedAt: uRiskRow?.risk_terms_accepted_at ?? null,
@@ -1258,8 +1360,8 @@ tradingRoutes.get('/dashboard', async (c) => {
       winRate: unifiedWinRate,
       totalPnl: unifiedTotalPnl,
       todayPnl: unifiedTodayPnl,
-      last24hPnl: stats?.last_24h_pnl ?? 0,
-      last7dPnl: stats?.last_7d_pnl ?? 0,
+      last24hPnl: !isLitePoll && closedAsc.length > 0 ? round2(unified24hPnl) : (stats?.last_24h_pnl ?? 0),
+      last7dPnl: !isLitePoll && closedAsc.length > 0 ? round2(unified7dPnl) : (stats?.last_7d_pnl ?? 0),
       unrealizedPnl: unifiedUnrealizedPnl,
       allTimePct: totalDeposited > 0 ? Number(((unifiedTotalPnl / totalDeposited) * 100).toFixed(2)) : 0,
       totalDeposited,
@@ -1299,17 +1401,20 @@ tradingRoutes.post('/wallet/topup', async (c) => {
   if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
     return c.json({ error: 'Amount must be between $1 and $1,000,000' }, 400);
   }
-  const cfg = await c.env.DB.prepare('SELECT trading_mode, paper_balance FROM bot_configs WHERE user_id = ?')
-    .bind(user.id).first<{ trading_mode: string; paper_balance: string }>();
-
-  const nextBal = Number(cfg?.paper_balance ?? 10000) + amount;
-  await c.env.DB.prepare('UPDATE bot_configs SET paper_balance = ?, updated_at = datetime(\'now\') WHERE user_id = ?')
-    .bind(nextBal.toFixed(2), user.id).run();
-
-  await c.env.DB.prepare(
-    `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-     VALUES (?, ?, ?, 'TOPUP', ?, ?, ?)`
-  ).bind(randomId('wl'), user.id, cfg?.trading_mode ?? 'PAPER', amount, nextBal, body.note ?? 'Instant Simulation Credit Top-Up').run();
+  const nextBal = await runWithUserExecutionLock(user.id, async () => {
+    const cfg = await c.env.DB.prepare('SELECT trading_mode FROM bot_configs WHERE user_id = ?')
+      .bind(user.id).first<{ trading_mode: string }>();
+    const updated = await atomicCreditPaperBalance(c.env.DB, user.id, amount);
+    await recordPaperWalletLedger(c.env.DB, {
+      userId: user.id,
+      mode: cfg?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
+      eventType: 'TOPUP',
+      amountUsd: amount,
+      balanceAfter: updated,
+      note: body.note ?? 'Instant Simulation Credit Top-Up',
+    });
+    return updated;
+  });
 
   await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Wallet topped up +$${amount.toFixed(2)} (Balance: $${nextBal.toFixed(2)})`);
   invalidateLiveTicksCache(c.env.DB, user.id);
@@ -1664,6 +1769,33 @@ tradingRoutes.post('/sniper/scan-now', async (c) => {
       return c.json({ error: gate.error, code: gate.code, boughtCount: 0, scannedCount: 0, candidates: [] }, 403);
     }
     const res = await runNewListingAndMemeSniperForUser(c.env, user.id, cfg, { forceExecute: shouldExecute });
+    if (res.boughtCount > 0) {
+      invalidateLiveTicksCache(c.env.DB, user.id);
+    }
+    if (!res.ok && res.reason === 'LIVE_VERIFICATION_REQUIRED') {
+      return c.json(
+        {
+          error: 'برای معاملات واقعی (LIVE)، ابتدا تایید ایمیل/احراز هویت پایه را تکمیل کنید.',
+          code: 'LIVE_VERIFICATION_REQUIRED',
+          boughtCount: 0,
+          scannedCount: 0,
+          candidates: [],
+        },
+        403
+      );
+    }
+    if (!res.ok && res.reason === 'FEE_SETTLEMENT_REQUIRED') {
+      return c.json(
+        {
+          error: 'برای ادامه معاملات واقعی (LIVE)، ابتدا کارمزد ۳٪ معوق را تسویه کنید.',
+          code: 'FEE_SETTLEMENT_REQUIRED',
+          boughtCount: 0,
+          scannedCount: 0,
+          candidates: [],
+        },
+        402
+      );
+    }
     return c.json(res);
   }
 
@@ -1741,14 +1873,35 @@ tradingRoutes.post('/sniper/buy-candidate', async (c) => {
     bypassDedupe: true,
   });
   if (!res.ok) {
+    if (res.reason === 'LIVE_VERIFICATION_REQUIRED') {
+      return c.json(
+        {
+          error: 'برای خرید واقعی (LIVE)، ابتدا تایید ایمیل/احراز هویت پایه را تکمیل کنید.',
+          code: 'LIVE_VERIFICATION_REQUIRED',
+        },
+        403
+      );
+    }
+    if (res.reason === 'FEE_SETTLEMENT_REQUIRED') {
+      return c.json(
+        {
+          error: 'برای خرید واقعی (LIVE)، ابتدا کارمزد ۳٪ معوق را تسویه کنید.',
+          code: 'FEE_SETTLEMENT_REQUIRED',
+        },
+        402
+      );
+    }
     return c.json({ error: res.reason || 'Snipe failed' }, 400);
   }
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json(res);
 });
 
 tradingRoutes.post('/wallet/reset', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json<{ balance?: number }>().catch(() => ({} as { balance?: number }));
+  const body = await c.req
+    .json<{ balance?: number; closeOpenPaper?: boolean }>()
+    .catch(() => ({} as { balance?: number; closeOpenPaper?: boolean }));
   let targetBal = Number(body.balance);
   if (!Number.isFinite(targetBal) || targetBal <= 0) {
     const curRow = await c.env.DB.prepare(`SELECT COALESCE(custom_paper_balance, 10000) AS bal FROM bot_configs WHERE user_id = ?`)
@@ -1756,20 +1909,71 @@ tradingRoutes.post('/wallet/reset', async (c) => {
     targetBal = Number(curRow?.bal ?? 10000);
   }
   targetBal = Math.max(50, Math.min(10_000_000, Math.round(targetBal * 100) / 100));
-  await c.env.DB.prepare(
-    `UPDATE bot_configs SET paper_balance = ?, custom_paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
-  )
-    .bind(targetBal.toFixed(2), targetBal, user.id).run();
-  await c.env.DB.prepare(
-    `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-     VALUES (?, ?, 'PAPER', 'TOPUP', ?, ?, ?)`
-  ).bind(randomId('wl'), user.id, targetBal, targetBal, `Set Custom Demo Balance to $${targetBal.toLocaleString('en-US')}`).run().catch(() => {});
-  await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Simulation balance configured to $${targetBal.toFixed(2)}`);
+
+  let closedPaperCount = 0;
+  await runWithUserExecutionLock(user.id, async () => {
+    if (body.closeOpenPaper) {
+      const r1 = await c.env.DB.prepare(
+        `UPDATE trades
+         SET status = 'CLOSED', remaining_quantity = '0', exit_price = entry_price, realized_pnl = '0',
+             exit_reason = 'WALLET_RESET', closed_at = datetime('now')
+         WHERE user_id = ? AND mode = 'PAPER' AND status = 'OPEN'`
+      ).bind(user.id).run();
+      const r2 = await c.env.DB.prepare(
+        `UPDATE dex_trades
+         SET status = 'CLOSED', exit_price_usd = entry_price_usd, realized_pnl_usd = 0, realized_pnl_pct = 0,
+             note = COALESCE(note, '') || ' | ریست کیف‌پول دمو', closed_at = datetime('now')
+         WHERE user_id = ? AND status = 'OPEN'
+           AND (LOWER(COALESCE(tx_hash, '')) LIKE 'paper_%' OR LOWER(COALESCE(tx_hash, '')) LIKE 'sim_%' OR (COALESCE(tx_hash, '') = '' AND (COALESCE(note, '') LIKE '%دمو%' OR LOWER(COALESCE(note, '')) LIKE '%paper%' OR LOWER(COALESCE(note, '')) LIKE '%demo%')))`
+      ).bind(user.id).run().catch(() => ({ meta: { changes: 0 } }));
+      const r3 = await c.env.DB.prepare(
+        `UPDATE copy_positions_v2
+         SET status = 'CLOSED', remaining_pct = 0, pnl_usd = 0, pnl_pct = 0,
+             ai_guard_note = COALESCE(ai_guard_note, '') || ' | ریست کیف‌پول دمو', closed_at = datetime('now')
+         WHERE user_id = ? AND status = 'OPEN'
+           AND (UPPER(COALESCE(execution_mode, '')) = 'PAPER_SIMULATOR' OR LOWER(COALESCE(tx_hash, '')) LIKE 'paper_%' OR LOWER(COALESCE(tx_hash, '')) LIKE 'sim_%')`
+      ).bind(user.id).run().catch(() => ({ meta: { changes: 0 } }));
+      await c.env.DB.prepare(
+        `UPDATE copy_follow_rules
+         SET used_margin_usd = COALESCE((
+           SELECT SUM(margin_usd * (remaining_pct / 100.0))
+           FROM copy_positions_v2
+           WHERE copy_positions_v2.rule_id = copy_follow_rules.id
+             AND copy_positions_v2.status IN ('OPEN', 'PENDING_TRUST_SIGN')
+         ), 0),
+         updated_at = datetime('now')
+         WHERE user_id = ?`
+      ).bind(user.id).run().catch(() => {});
+      await c.env.DB.prepare(
+        `UPDATE pending_orders SET status = 'CANCELLED' WHERE user_id = ? AND mode = 'PAPER' AND status = 'PENDING'`
+      ).bind(user.id).run().catch(() => {});
+      closedPaperCount =
+        Number(r1.meta?.changes || 0) + Number(r2.meta?.changes || 0) + Number(r3.meta?.changes || 0);
+    }
+
+    await c.env.DB.prepare(
+      `UPDATE bot_configs SET paper_balance = ?, custom_paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
+    )
+      .bind(targetBal.toFixed(2), targetBal, user.id).run();
+    await recordPaperWalletLedger(c.env.DB, {
+      userId: user.id,
+      eventType: 'TOPUP',
+      amountUsd: targetBal,
+      balanceAfter: targetBal,
+      note: closedPaperCount > 0
+        ? `Reset Demo Wallet to $${targetBal.toLocaleString('en-US')} (closed ${closedPaperCount} open demo positions)`
+        : `Set Custom Demo Balance to $${targetBal.toLocaleString('en-US')}`,
+    });
+  });
+
+  invalidateLiveTicksCache(c.env.DB, user.id);
+  await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Simulation balance configured to $${targetBal.toFixed(2)}${closedPaperCount > 0 ? ` (${closedPaperCount} open demo positions settled)` : ''}`);
   return c.json({
     ok: true,
     balance: targetBal,
     balanceAfter: targetBal,
     customPaperBalance: targetBal,
+    closedPaperCount,
   });
 });
 
@@ -1870,7 +2074,7 @@ tradingRoutes.on(['PATCH', 'PUT'], '/config', async (c) => {
       c.env.DB.prepare(`SELECT id FROM perp_dex_connections WHERE user_id = ? AND is_active = 1 LIMIT 1`).bind(user.id).first().catch(() => null),
       c.env.DB.prepare(`SELECT id FROM user_copy_vaults WHERE user_id = ? LIMIT 1`).bind(user.id).first().catch(() => null),
       c.env.DB.prepare(
-        `SELECT id FROM exchange_connections WHERE user_id = ? AND provider IN ('toobit', 'bitunix', 'kcex') LIMIT 1`
+        `SELECT id FROM exchange_connections WHERE user_id = ? AND provider != 'paper' AND is_active = 1 LIMIT 1`
       ).bind(user.id).first(),
     ]);
     const hasTrustWallet = Boolean(
@@ -1881,6 +2085,10 @@ tradingRoutes.on(['PATCH', 'PUT'], '/config', async (c) => {
         error: 'ابتدا در بخش «اتصال Trust Wallet» آدرس کیف‌پول تراست‌ولت خود را متصل کنید تا معاملات واقعی فعال شود.',
         code: 'NO_TRUST_WALLET',
       }, 400);
+    }
+    const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+    if (!liveVer.ok) {
+      return c.json({ error: liveVer.errorFa, code: liveVer.code, verification: liveVer.status }, 403);
     }
   }
   for (const [k, col] of Object.entries(allowedFields)) {
@@ -1993,6 +2201,7 @@ tradingRoutes.on(['PATCH', 'PUT'], '/config', async (c) => {
   }
 
   await c.env.DB.prepare(`UPDATE bot_configs SET ${sets.join(', ')} WHERE user_id = ?`).bind(...vals).run();
+  invalidateLiveTicksCache(c.env.DB, user.id);
   const [updated, activeEngine] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?').bind(user.id).first<UserBotConfigRow>(),
     getActiveEngineState(c.env.DB, user.id),
@@ -2081,14 +2290,6 @@ tradingRoutes.post('/bot/start', async (c) => {
   const targetStrategy = typeof body.strategyKey === 'string' ? body.strategyKey : (cfg?.strategy_key || 'dollarino_v01');
   void entitlement;
   const allowPaperFallback = (cfg?.trading_mode ?? 'PAPER') === 'PAPER' && !ensemble.capExceeded;
-  if (targetStrategy === 'ai_autonomous_agent' && ensemble.engines.length === 0 && nonCentralEngines.length === 0 && !allowPaperFallback) {
-    return c.json({
-      error: ensemble.capExceeded
-        ? 'سقف درخواست روزانه موتور «هوش مصنوعی دلارینو» پر شده است. لطفاً در پنل مدیریت سقف روزانه موتور را افزایش دهید.'
-        : 'موتور «هوش مصنوعی دلارینو» هنوز توسط مدیریت فعال نشده است. تا فعال‌سازی می‌توانید از «هوش مصنوعی من» یا استراتژی‌های کوانت استفاده کنید.',
-      code: ensemble.capExceeded ? 'AI_DAILY_CAP_REACHED' : 'NO_ACTIVE_AI_KEY',
-    }, 400);
-  }
 
   const { provider: activeExProvider } = await resolveUserExchangeAdapter(
     c.env,
@@ -2125,6 +2326,26 @@ tradingRoutes.post('/bot/start', async (c) => {
         }, 400);
       }
     }
+    const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+    if (!liveVer.ok) {
+      return c.json(
+        {
+          error: liveVer.errorFa,
+          code: liveVer.code,
+          verification: liveVer.status,
+        },
+        403
+      );
+    }
+  }
+
+  if (targetStrategy === 'ai_autonomous_agent' && ensemble.engines.length === 0 && nonCentralEngines.length === 0 && !allowPaperFallback) {
+    return c.json({
+      error: ensemble.capExceeded
+        ? 'سقف درخواست روزانه موتور «هوش مصنوعی دلارینو» پر شده است. لطفاً در پنل مدیریت سقف روزانه موتور را افزایش دهید.'
+        : 'موتور «هوش مصنوعی دلارینو» هنوز توسط مدیریت فعال نشده است. تا فعال‌سازی می‌توانید از «هوش مصنوعی من» یا استراتژی‌های کوانت استفاده کنید.',
+      code: ensemble.capExceeded ? 'AI_DAILY_CAP_REACHED' : 'NO_ACTIVE_AI_KEY',
+    }, 400);
   }
 
   const nextState = cfg?.trading_mode === 'LIVE' && (hasTrustConnected || activeExProvider !== 'paper') ? 'RUNNING_LIVE' : 'RUNNING_PAPER';
@@ -2277,6 +2498,14 @@ tradingRoutes.post('/bot/start', async (c) => {
     const st = await getActiveEngineState(c.env.DB, user.id);
     if (st.activeEngines.length > 0) {
       resolvedEngines = st.activeEngines;
+    } else if (!body.strategyKey && !body.scanScope) {
+      return c.json(
+        {
+          error: 'لطفاً حداقل یکی از موتورهای معاملاتی (هوش مصنوعی، استراتژی، کپی‌ترید یا اسنایپر) را فعال کنید.',
+          code: 'NO_ACTIVE_ENGINE',
+        },
+        400
+      );
     } else {
       const defaultEngine: Exclude<TradingEngineChoice, 'LISTING_SNIPER'> =
         targetStrategy === 'ai_autonomous_agent'
@@ -2321,6 +2550,7 @@ tradingRoutes.post('/bot/start', async (c) => {
     details: `کاربر ${user.username} | حالت اجرا: ${resolvedExecMode} | صرافی: ${activeExProvider} | موتورها: [${resolvedEngines.join(', ')}]`,
   }).catch(() => {});
 
+  DASHBOARD_TICK_COOLDOWN.set(user.id, Date.now());
   const id = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
   const stub = c.env.TRADING_BOT_DO.get(id);
   const runTick = Promise.all([
@@ -2370,7 +2600,8 @@ tradingRoutes.get('/config/recommended-preview', async (c) => {
       const { balance } = await resolveModeAwareWalletAndBalance(c.env, user.id, cfg, activeRow?.provider);
       walletBalanceUsd = Math.max(0, Number(balance.total || 0));
     } else {
-      walletBalanceUsd = Number(cfg?.paper_balance ?? 10000) || 10000;
+      const capPre = await resolveUserCapitalSummary(c.env.DB, user.id, cfg ?? null).catch(() => null);
+      walletBalanceUsd = capPre?.walletTotalUsd ?? (Number(cfg?.paper_balance ?? 10000) || 10000);
     }
   }
 
@@ -2474,6 +2705,7 @@ tradingRoutes.post('/config/reset-defaults', async (c) => {
     )
     .run();
 
+  invalidateLiveTicksCache(c.env.DB, user.id);
   await logAudit(c.env.DB, user.id, 'BOT', 'INFO', `تنظیمات پیش‌فرض مدیریت سرمایه اعمال شد: ${rec.summaryFa}`);
   const updated = await c.env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?').bind(user.id).first<UserBotConfigRow>();
   const nextCapitalSummary = await resolveUserCapitalSummary(c.env.DB, user.id, updated ?? null, liveBalance).catch(() => capitalSummary);
@@ -2489,85 +2721,187 @@ tradingRoutes.post('/config/reset-defaults', async (c) => {
 tradingRoutes.post('/bot/stop', async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{ settleOpen?: boolean }>().catch(() => ({ settleOpen: false }));
-  const cfg = await c.env.DB.prepare('SELECT started_at, paper_balance, trading_mode FROM bot_configs WHERE user_id = ?')
-    .bind(user.id).first<{ started_at: string | null; paper_balance: string; trading_mode: string }>();
+  const cfg = await c.env.DB.prepare('SELECT started_at, paper_balance, trading_mode, market_type FROM bot_configs WHERE user_id = ?')
+    .bind(user.id).first<{ started_at: string | null; paper_balance: string; trading_mode: string; market_type?: MarketType }>();
 
   let closedOnStop = 0;
   let stopPnl = 0;
   if (body.settleOpen) {
-    const openTrades = await c.env.DB.prepare(
-      `SELECT id, mode, market_type, symbol, direction, entry_price, initial_quantity, remaining_quantity, margin_used, realized_pnl, leverage, signal_id, strategy_key, current_stop_loss, tp1, tp1_hit, tp2_hit, tp3_hit, risk_free_active, opened_at FROM trades WHERE user_id = ? AND status = 'OPEN'`
-    ).bind(user.id).all<{
-      id: string;
-      mode: string;
-      market_type?: MarketType;
-      symbol: string;
-      direction: Direction;
-      entry_price: string;
-      initial_quantity: string;
-      remaining_quantity: string;
-      margin_used: string;
-      realized_pnl: string;
-      leverage?: number;
-      signal_id?: string | null;
-      strategy_key?: string | null;
-      current_stop_loss?: string;
-      tp1?: string;
-      tp1_hit?: number;
-      tp2_hit?: number;
-      tp3_hit?: number;
-      risk_free_active?: number;
-      opened_at?: string;
-    }>();
+    const activeRow = await c.env.DB.prepare(
+      `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
+    )
+      .bind(user.id)
+      .first<{ provider: ExchangeProviderId }>()
+      .catch(() => null);
+    const { effectiveMode, adapter, balance } = await resolveModeAwareWalletAndBalance(
+      c.env,
+      user.id,
+      (cfg as UserBotConfigRow | null) ?? null,
+      activeRow?.provider
+    );
+    const snap = await buildLivePositionsSnapshot(
+      c.env,
+      user.id,
+      effectiveMode,
+      (cfg as UserBotConfigRow | null) ?? null,
+      adapter,
+      Number(balance.total ?? 0),
+      { lite: true, includeClosed: false }
+    );
 
-    for (const t of openTrades.results) {
-      const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
-      const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `stop_settle_${Date.now()}`, t.market_type ?? 'FUTURES');
-      const exitPx = Number(cls.filledPrice);
-      const entryPx = Number(t.entry_price);
-      const qty = Number(t.remaining_quantity);
-      const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-      const totalRealized = Number(t.realized_pnl) + pnl - Number(cls.fee);
-      stopPnl += pnl - Number(cls.fee);
+    await runWithUserExecutionLock(user.id, async () => {
+      const openTrades = await c.env.DB.prepare(
+        `SELECT id, mode, market_type, symbol, direction, entry_price, initial_quantity, remaining_quantity, margin_used, realized_pnl, fees_paid, leverage, signal_id, strategy_key, current_stop_loss, tp1, tp1_hit, tp2_hit, tp3_hit, risk_free_active, opened_at FROM trades WHERE user_id = ? AND status = 'OPEN'`
+      ).bind(user.id).all<{
+        id: string;
+        mode: string;
+        market_type?: MarketType;
+        symbol: string;
+        direction: Direction;
+        entry_price: string;
+        initial_quantity: string;
+        remaining_quantity: string;
+        margin_used: string;
+        realized_pnl: string;
+        fees_paid?: string;
+        leverage?: number;
+        signal_id?: string | null;
+        strategy_key?: string | null;
+        current_stop_loss?: string;
+        tp1?: string;
+        tp1_hit?: number;
+        tp2_hit?: number;
+        tp3_hit?: number;
+        risk_free_active?: number;
+        opened_at?: string;
+      }>();
 
-      if (t.mode === 'PAPER') {
-        const curCfg = await c.env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-          .bind(user.id).first<{ paper_balance: string }>();
-        const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity)));
-        const restored = Number(curCfg?.paper_balance ?? 0) + remMargin + pnl - Number(cls.fee);
-        await c.env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-          .bind(restored.toFixed(2), user.id).run();
-      }
-      await c.env.DB.prepare(
-        `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'BOT_STOP_SETTLE', closed_at = datetime('now') WHERE id = ?`
-      ).bind(cls.filledPrice, totalRealized.toFixed(4), t.id).run();
-      if (t.signal_id) {
-        const roePct = (totalRealized / Math.max(0.01, Number(t.margin_used || 1))) * 100;
-        await publishSignalClosedCard(c.env, {
-          tradeId: t.id,
+      for (const t of openTrades.results) {
+        const { adapter: closeAdapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+        const cls = await closeAdapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `stop_settle_${Date.now()}`, t.market_type ?? 'FUTURES');
+        const exitPx = Number(cls.filledPrice);
+        const entryPx = Number(t.entry_price);
+        const qty = Number(t.remaining_quantity);
+        const fee = Number(cls.fee || 0);
+        const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+        const totalRealized = Number(t.realized_pnl) + pnl - fee;
+        const newFees = Number(t.fees_paid || 0) + fee;
+
+        const closeUpd = await c.env.DB.prepare(
+          `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = 'BOT_STOP_SETTLE', closed_at = datetime('now') WHERE id = ? AND status = 'OPEN'`
+        ).bind(cls.filledPrice, totalRealized.toFixed(4), newFees.toFixed(4), t.id).run();
+        if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) continue;
+
+        stopPnl += pnl - fee;
+        if (t.mode === 'PAPER') {
+          const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity)));
+          await atomicCreditPaperBalance(c.env.DB, user.id, remMargin + pnl - fee);
+        }
+        await recordProfitShareServerFee(c.env.DB, {
           userId: user.id,
-          signalId: t.signal_id,
+          tradeId: t.id,
+          source: 'PERP_LIVE',
           symbol: t.symbol,
-          direction: t.direction,
-          leverage: Number(t.leverage || 10),
           mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
-          strategyKey: t.strategy_key,
-          entryPrice: t.entry_price,
-          exitPrice: cls.filledPrice,
-          stopLoss: t.current_stop_loss || '0',
-          tp1: t.tp1 || '0',
-          tp1Hit: Boolean(t.tp1_hit),
-          tp2Hit: Boolean(t.tp2_hit),
-          tp3Hit: Boolean(t.tp3_hit),
-          trailingActive: Boolean(t.risk_free_active),
-          pnlUsd: totalRealized,
-          pnlPct: roePct,
-          reason: 'BOT_STOP_SETTLE',
-          openedAt: t.opened_at,
+          realizedPnlUsd: totalRealized,
+          tradeAmountUsd: Number(t.initial_quantity || qty) * entryPx,
         }).catch(() => {});
+        if (t.signal_id) {
+          const roePct = (totalRealized / Math.max(0.01, Number(t.margin_used || 1))) * 100;
+          await publishSignalClosedCard(c.env, {
+            tradeId: t.id,
+            userId: user.id,
+            signalId: t.signal_id,
+            symbol: t.symbol,
+            direction: t.direction,
+            leverage: Number(t.leverage || 10),
+            mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+            strategyKey: t.strategy_key,
+            entryPrice: t.entry_price,
+            exitPrice: cls.filledPrice,
+            stopLoss: t.current_stop_loss || '0',
+            tp1: t.tp1 || '0',
+            tp1Hit: Boolean(t.tp1_hit),
+            tp2Hit: Boolean(t.tp2_hit),
+            tp3Hit: Boolean(t.tp3_hit),
+            trailingActive: Boolean(t.risk_free_active),
+            pnlUsd: totalRealized,
+            pnlPct: roePct,
+            reason: 'BOT_STOP_SETTLE',
+            openedAt: t.opened_at,
+          }).catch(() => {});
+        }
+        closedOnStop++;
       }
-      closedOnStop++;
-    }
+
+      // Settle open DEX / Sniper positions
+      for (const d of snap.dexTrades) {
+        if (d.status !== 'OPEN') continue;
+        const exitPx = Number(d.live_price_usd || d.entry_price_usd);
+        const pnlPct = d.entry_price_usd > 0 ? ((exitPx - d.entry_price_usd) / d.entry_price_usd) * 100 : 0;
+        const pnlUsd = (Number(d.amount_usd || 0) * pnlPct) / 100;
+        const dexUpd = await c.env.DB.prepare(
+          `UPDATE dex_trades SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?, closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+        ).bind(exitPx, Number(pnlUsd.toFixed(2)), Number(pnlPct.toFixed(2)), d.id, user.id).run();
+        if (!dexUpd.meta?.changes || dexUpd.meta.changes < 1) continue;
+        stopPnl += pnlUsd;
+        if (isPaperDexTradeRow(d)) {
+          const creditUsd = Math.max(0, Number(d.amount_usd || 0) + pnlUsd);
+          const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, creditUsd);
+          await recordPaperWalletLedger(c.env.DB, {
+            userId: user.id,
+            eventType: 'DEX_CLOSE',
+            amountUsd: Number(pnlUsd.toFixed(2)),
+            balanceAfter: nextBal,
+            note: `توقف ربات و تسویه ${d.token_symbol}`,
+          });
+        } else {
+          await recordProfitShareServerFee(c.env.DB, {
+            userId: user.id,
+            tradeId: d.id,
+            source: isSniperDexTradeRow(d) ? 'SNIPER_LIVE' : 'DEX_LIVE',
+            symbol: d.token_symbol,
+            mode: 'LIVE',
+            realizedPnlUsd: Number(pnlUsd.toFixed(2)),
+            tradeAmountUsd: Number(d.amount_usd || 0),
+          }).catch(() => {});
+        }
+        closedOnStop++;
+      }
+
+      // Settle open Smart Copy V2 positions
+      for (const cp of snap.smartCopyPositions) {
+        if (cp.status !== 'OPEN') continue;
+        const exitPx = Number(cp.live_price_usd || cp.current_price_usd || cp.entry_price_usd);
+        stopPnl += Number(cp.unrealized_pnl_usd || 0);
+        await closeCopyPositionV2(c.env, cp, exitPx, 'BOT_STOP_SETTLE');
+        closedOnStop++;
+      }
+
+      // Settle open Perp DEX orders
+      for (const po of snap.perpOrders) {
+        if (po.status === 'CLOSED' || po.status === 'CANCELLED') continue;
+        const exitPx = Number(po.live_price_usd || po.entry_price || 0);
+        const uPnl = Number(po.unrealized_pnl_usd || 0);
+        const perpUpd = await c.env.DB.prepare(
+          `UPDATE perp_dex_orders SET status = 'CLOSED', exit_price = ?, pnl_usd = ?, closed_at = datetime('now'), note = COALESCE(note, '') || ' [BOT_STOP_SETTLE]' WHERE id = ? AND user_id = ? AND status NOT IN ('CLOSED', 'CANCELLED')`
+        ).bind(exitPx, Number(uPnl.toFixed(2)), po.id, user.id).run();
+        if (!perpUpd.meta?.changes || perpUpd.meta.changes < 1) continue;
+        stopPnl += uPnl;
+        if (po.mode === 'LIVE' && uPnl > 0) {
+          await recordProfitShareServerFee(c.env.DB, {
+            userId: user.id,
+            tradeId: po.id,
+            source: 'PERP_LIVE',
+            symbol: po.symbol,
+            mode: 'LIVE',
+            realizedPnlUsd: Number(uPnl.toFixed(2)),
+            tradeAmountUsd: Number(po.margin_usd || 0) * Math.max(1, Number(po.leverage || 1)),
+          }).catch(() => {});
+        }
+        closedOnStop++;
+      }
+    });
   }
 
   const sessionStats = cfg?.started_at
@@ -2624,21 +2958,55 @@ tradingRoutes.post('/bot/stop', async (c) => {
 
 tradingRoutes.post('/bot/kill-switch', async (c) => {
   const user = c.get('user');
-  await c.env.DB.prepare(`UPDATE bot_configs SET bot_state = 'STOPPED' WHERE user_id = ?`).bind(user.id).run();
+  await c.env.DB.prepare(`UPDATE bot_configs SET bot_state = 'STOPPED', updated_at = datetime('now') WHERE user_id = ?`).bind(user.id).run();
   await c.env.DB.prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE user_id = ? AND status = 'PENDING'`)
     .bind(user.id).run();
+  await c.env.DB.prepare(`UPDATE dex_trades SET status = 'CANCELLED', closed_at = datetime('now') WHERE user_id = ? AND status = 'PENDING_SIGN'`)
+    .bind(user.id).run().catch(() => {});
+  await c.env.DB.prepare(`UPDATE copy_positions_v2 SET status = 'CANCELLED', closed_at = datetime('now') WHERE user_id = ? AND status = 'PENDING_TRUST_SIGN'`)
+    .bind(user.id).run().catch(() => {});
+
+  const [cfg, activeRow] = await Promise.all([
+    c.env.DB.prepare('SELECT trading_mode, market_type, paper_balance FROM bot_configs WHERE user_id = ?')
+      .bind(user.id)
+      .first<Pick<UserBotConfigRow, 'trading_mode' | 'market_type' | 'paper_balance'>>(),
+    c.env.DB.prepare(
+      `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
+    )
+      .bind(user.id)
+      .first<{ provider: ExchangeProviderId }>()
+      .catch(() => null),
+  ]);
+  const { effectiveMode, adapter, balance } = await resolveModeAwareWalletAndBalance(
+    c.env,
+    user.id,
+    (cfg as UserBotConfigRow | null) ?? null,
+    activeRow?.provider
+  );
+  const snap = await buildLivePositionsSnapshot(
+    c.env,
+    user.id,
+    effectiveMode,
+    (cfg as UserBotConfigRow | null) ?? null,
+    adapter,
+    Number(balance.total ?? 0),
+    { lite: true, includeClosed: false }
+  );
 
   const openTrades = await c.env.DB.prepare(
     `SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN'`
   ).bind(user.id).all<{
     id: string;
     mode: string;
+    market_type?: MarketType;
     symbol: string;
     direction: Direction;
     entry_price: string;
+    initial_quantity?: string;
     remaining_quantity: string;
     margin_used: string;
     realized_pnl: string;
+    fees_paid?: string;
     leverage?: number;
     signal_id?: string | null;
     strategy_key?: string | null;
@@ -2651,54 +3019,150 @@ tradingRoutes.post('/bot/kill-switch', async (c) => {
     opened_at?: string;
   }>();
 
-  let closedCount = 0;
-  for (const t of openTrades.results) {
-    const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
-    const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `kill_${Date.now()}`);
-    const exitPx = Number(cls.filledPrice);
-    const entryPx = Number(t.entry_price);
-    const qty = Number(t.remaining_quantity);
-    const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-    const totalRealized = Number(t.realized_pnl) + pnl - Number(cls.fee);
+  const closedCount = await runWithUserExecutionLock(user.id, async () => {
+    let cnt = 0;
+    for (const t of openTrades.results) {
+      const { adapter: closeAdapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+      const cls = await closeAdapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `kill_${Date.now()}`, t.market_type ?? 'FUTURES');
+      const exitPx = Number(cls.filledPrice);
+      const entryPx = Number(t.entry_price);
+      const qty = Number(t.remaining_quantity);
+      const fee = Number(cls.fee || 0);
+      const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+      const totalRealized = Number(t.realized_pnl) + pnl - fee;
+      const newFees = Number(t.fees_paid || 0) + fee;
 
-    if (t.mode === 'PAPER') {
-      const cfg = await c.env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-        .bind(user.id).first<{ paper_balance: string }>();
-      const restored = Number(cfg?.paper_balance ?? 0) + Number(t.margin_used) + pnl - Number(cls.fee);
-      await c.env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-        .bind(restored.toFixed(2), user.id).run();
+      const closeUpd = await c.env.DB.prepare(
+        `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = 'KILL_SWITCH', closed_at = datetime('now') WHERE id = ? AND status = 'OPEN'`
+      ).bind(cls.filledPrice, totalRealized.toFixed(4), newFees.toFixed(4), t.id).run();
+      if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) continue;
+
+      if (t.mode === 'PAPER') {
+        const remMargin = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity || qty)));
+        const restored = await atomicCreditPaperBalance(c.env.DB, user.id, remMargin + pnl - fee);
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: 'KILL_SWITCH_CLOSE',
+          amountUsd: pnl - fee,
+          balanceAfter: restored,
+          note: `Kill Switch ${t.symbol} (${totalRealized >= 0 ? '+' : ''}$${totalRealized.toFixed(2)})`,
+        });
+      }
+      await recordProfitShareServerFee(c.env.DB, {
+        userId: user.id,
+        tradeId: t.id,
+        source: 'PERP_LIVE',
+        symbol: t.symbol,
+        mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        realizedPnlUsd: totalRealized,
+        tradeAmountUsd: Number(t.initial_quantity || qty) * entryPx,
+      }).catch(() => {});
+      if (t.signal_id) {
+        const roePct = (totalRealized / Math.max(0.01, Number(t.margin_used || 1))) * 100;
+        await publishSignalClosedCard(c.env, {
+          tradeId: t.id,
+          userId: user.id,
+          signalId: t.signal_id,
+          symbol: t.symbol,
+          direction: t.direction,
+          leverage: Number(t.leverage || 10),
+          mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+          strategyKey: t.strategy_key,
+          entryPrice: t.entry_price,
+          exitPrice: cls.filledPrice,
+          stopLoss: t.current_stop_loss || '0',
+          tp1: t.tp1 || '0',
+          tp1Hit: Boolean(t.tp1_hit),
+          tp2Hit: Boolean(t.tp2_hit),
+          tp3Hit: Boolean(t.tp3_hit),
+          trailingActive: Boolean(t.risk_free_active),
+          pnlUsd: totalRealized,
+          pnlPct: roePct,
+          reason: 'KILL_SWITCH',
+          openedAt: t.opened_at,
+        }).catch(() => {});
+      }
+      cnt++;
+    }
+
+    for (const d of snap.dexTrades) {
+      if (d.status !== 'OPEN') continue;
+      const exitPx = Number(d.live_price_usd || d.entry_price_usd);
+      const pnlPct = d.entry_price_usd > 0 ? ((exitPx - d.entry_price_usd) / d.entry_price_usd) * 100 : 0;
+      const pnlUsd = (Number(d.amount_usd || 0) * pnlPct) / 100;
+      const dexUpd = await c.env.DB.prepare(
+        `UPDATE dex_trades SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?, closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+      ).bind(exitPx, Number(pnlUsd.toFixed(2)), Number(pnlPct.toFixed(2)), d.id, user.id).run();
+      if (!dexUpd.meta?.changes || dexUpd.meta.changes < 1) continue;
+      if (isPaperDexTradeRow(d)) {
+        const creditUsd = Math.max(0, Number(d.amount_usd || 0) + pnlUsd);
+        const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, creditUsd);
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: 'KILL_SWITCH_CLOSE',
+          amountUsd: Number(pnlUsd.toFixed(2)),
+          balanceAfter: nextBal,
+          note: `Kill Switch DEX ${d.token_symbol}`,
+        });
+      } else {
+        await recordProfitShareServerFee(c.env.DB, {
+          userId: user.id,
+          tradeId: d.id,
+          source: isSniperDexTradeRow(d) ? 'SNIPER_LIVE' : 'DEX_LIVE',
+          symbol: d.token_symbol,
+          mode: 'LIVE',
+          realizedPnlUsd: Number(pnlUsd.toFixed(2)),
+          tradeAmountUsd: Number(d.amount_usd || 0),
+        }).catch(() => {});
+      }
+      cnt++;
+    }
+
+    for (const cp of snap.smartCopyPositions) {
+      if (cp.status !== 'OPEN') continue;
+      const exitPx = Number(cp.live_price_usd || cp.current_price_usd || cp.entry_price_usd);
+      await closeCopyPositionV2(c.env, cp, exitPx, 'KILL_SWITCH');
+      cnt++;
     }
 
     await c.env.DB.prepare(
-      `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'KILL_SWITCH', closed_at = datetime('now') WHERE id = ?`
-    ).bind(cls.filledPrice, totalRealized.toFixed(4), t.id).run();
-    if (t.signal_id) {
-      const roePct = (totalRealized / Math.max(0.01, Number(t.margin_used || 1))) * 100;
-      await publishSignalClosedCard(c.env, {
-        tradeId: t.id,
-        userId: user.id,
-        signalId: t.signal_id,
-        symbol: t.symbol,
-        direction: t.direction,
-        leverage: Number(t.leverage || 10),
-        mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
-        strategyKey: t.strategy_key,
-        entryPrice: t.entry_price,
-        exitPrice: cls.filledPrice,
-        stopLoss: t.current_stop_loss || '0',
-        tp1: t.tp1 || '0',
-        tp1Hit: Boolean(t.tp1_hit),
-        tp2Hit: Boolean(t.tp2_hit),
-        tp3Hit: Boolean(t.tp3_hit),
-        trailingActive: Boolean(t.risk_free_active),
-        pnlUsd: totalRealized,
-        pnlPct: roePct,
-        reason: 'KILL_SWITCH',
-        openedAt: t.opened_at,
-      }).catch(() => {});
+      `UPDATE copy_follow_rules
+       SET used_margin_usd = COALESCE((
+         SELECT SUM(margin_usd * (remaining_pct / 100.0))
+         FROM copy_positions_v2
+         WHERE copy_positions_v2.rule_id = copy_follow_rules.id
+           AND copy_positions_v2.status IN ('OPEN', 'PENDING_TRUST_SIGN')
+       ), 0),
+       updated_at = datetime('now')
+       WHERE user_id = ?`
+    ).bind(user.id).run().catch(() => {});
+
+    for (const po of snap.perpOrders) {
+      if (po.status === 'CLOSED' || po.status === 'CANCELLED') continue;
+      const exitPx = Number(po.live_price_usd || po.entry_price || 0);
+      const uPnl = Number(po.unrealized_pnl_usd || 0);
+      const perpUpd = await c.env.DB.prepare(
+        `UPDATE perp_dex_orders SET status = 'CLOSED', exit_price = ?, pnl_usd = ?, closed_at = datetime('now'), note = COALESCE(note, '') || ' [KILL_SWITCH]' WHERE id = ? AND user_id = ? AND status NOT IN ('CLOSED', 'CANCELLED')`
+      ).bind(exitPx, Number(uPnl.toFixed(2)), po.id, user.id).run();
+      if (!perpUpd.meta?.changes || perpUpd.meta.changes < 1) continue;
+      if (po.mode === 'LIVE' && uPnl > 0) {
+        await recordProfitShareServerFee(c.env.DB, {
+          userId: user.id,
+          tradeId: po.id,
+          source: 'PERP_LIVE',
+          symbol: po.symbol,
+          mode: 'LIVE',
+          realizedPnlUsd: Number(uPnl.toFixed(2)),
+          tradeAmountUsd: Number(po.margin_usd || 0) * Math.max(1, Number(po.leverage || 1)),
+        }).catch(() => {});
+      }
+      cnt++;
     }
-    closedCount++;
-  }
+
+    return cnt;
+  });
+
+  invalidateLiveTicksCache(c.env.DB, user.id);
 
   await logAudit(c.env.DB, user.id, 'SYSTEM', 'WARN', `EMERGENCY KILL SWITCH activated — closed ${closedCount} positions`);
   await publishSystemLogEvent(c.env, {
@@ -2715,19 +3179,53 @@ tradingRoutes.post('/bot/kill-switch', async (c) => {
 tradingRoutes.post('/positions/reconcile', async (c) => {
   const user = c.get('user');
   const updates = await reconcileOpenPositionsForUser(c.env, user.id);
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({ ok: true, updates });
 });
 
 tradingRoutes.patch('/positions/:id/tpsl', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
-  const body = await c.req.json<{ stopLoss?: string; tp1?: string; tp2?: string; tp3?: string }>();
+  const body = await c.req.json<{ stopLoss?: string | number; tp1?: string | number; tp2?: string | number | null; tp3?: string | number | null }>();
   const row = await c.env.DB.prepare(`SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`)
-    .bind(id, user.id).first<{ id: string; mode: string; market_type?: MarketType; symbol: string; direction: Direction; current_stop_loss: string; tp1: string }>();
+    .bind(id, user.id).first<{ id: string; mode: string; market_type?: MarketType; symbol: string; direction: Direction; current_stop_loss: string; tp1: string; tp2: string | null; tp3: string | null }>();
   if (!row) return c.json({ error: 'Open trade not found' }, 404);
 
-  const nextSl = body.stopLoss || row.current_stop_loss;
-  const nextTp1 = body.tp1 || row.tp1;
+  const nextSl = body.stopLoss !== undefined && String(body.stopLoss).trim() !== '' ? String(body.stopLoss).trim() : row.current_stop_loss;
+  const nextTp1 = body.tp1 !== undefined && String(body.tp1).trim() !== '' ? String(body.tp1).trim() : row.tp1;
+  const hasTp2Key = Object.prototype.hasOwnProperty.call(body, 'tp2');
+  const hasTp3Key = Object.prototype.hasOwnProperty.call(body, 'tp3');
+  const nextTp2 = hasTp2Key ? (body.tp2 !== null && String(body.tp2).trim() !== '' ? String(body.tp2).trim() : null) : row.tp2;
+  const nextTp3 = hasTp3Key ? (body.tp3 !== null && String(body.tp3).trim() !== '' ? String(body.tp3).trim() : null) : row.tp3;
+
+  const slNum = Number(nextSl);
+  const tp1Num = Number(nextTp1);
+  if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(tp1Num) || tp1Num <= 0) {
+    return c.json({ error: 'مقادیر حد ضرر (SL) و تارگت ۱ (TP1) باید اعداد مثبت معتبر باشند.' }, 400);
+  }
+  if (row.direction === 'LONG' && slNum >= tp1Num) {
+    return c.json({ error: 'در پوزیشن LONG، حد ضرر (SL) باید کمتر از تارگت ۱ (TP1) باشد.' }, 400);
+  }
+  if (row.direction === 'SHORT' && slNum <= tp1Num) {
+    return c.json({ error: 'در پوزیشن SHORT، حد ضرر (SL) باید بیشتر از تارگت ۱ (TP1) باشد.' }, 400);
+  }
+  if (nextTp2 !== null) {
+    const tp2Num = Number(nextTp2);
+    if (!Number.isFinite(tp2Num) || tp2Num <= 0 || (row.direction === 'LONG' ? tp2Num <= tp1Num : tp2Num >= tp1Num)) {
+      return c.json({ error: row.direction === 'LONG' ? 'TP2 باید بالاتر از TP1 باشد.' : 'TP2 باید پایین‌تر از TP1 باشد.' }, 400);
+    }
+    if (nextTp3 !== null) {
+      const tp3Num = Number(nextTp3);
+      if (!Number.isFinite(tp3Num) || tp3Num <= 0 || (row.direction === 'LONG' ? tp3Num <= tp2Num : tp3Num >= tp2Num)) {
+        return c.json({ error: row.direction === 'LONG' ? 'TP3 باید بالاتر از TP2 باشد.' : 'TP3 باید پایین‌تر از TP2 باشد.' }, 400);
+      }
+    }
+  } else if (nextTp3 !== null) {
+    const tp3Num = Number(nextTp3);
+    if (!Number.isFinite(tp3Num) || tp3Num <= 0 || (row.direction === 'LONG' ? tp3Num <= tp1Num : tp3Num >= tp1Num)) {
+      return c.json({ error: row.direction === 'LONG' ? 'TP3 باید بالاتر از TP1 باشد.' : 'TP3 باید پایین‌تر از TP1 باشد.' }, 400);
+    }
+  }
 
   if (row.mode === 'LIVE' && (row.market_type ?? 'FUTURES') === 'FUTURES') {
     const { adapter } = await resolveUserExchangeAdapter(c.env, user.id);
@@ -2735,9 +3233,10 @@ tradingRoutes.patch('/positions/:id/tpsl', async (c) => {
   }
 
   await c.env.DB.prepare(
-    `UPDATE trades SET current_stop_loss = ?, tp1 = ?, tp2 = COALESCE(?, tp2), tp3 = COALESCE(?, tp3) WHERE id = ?`
-  ).bind(nextSl, nextTp1, body.tp2 ?? null, body.tp3 ?? null, id).run();
+    `UPDATE trades SET current_stop_loss = ?, tp1 = ?, tp2 = ?, tp3 = ? WHERE id = ? AND user_id = ?`
+  ).bind(nextSl, nextTp1, nextTp2, nextTp3, id, user.id).run();
 
+  invalidateLiveTicksCache(c.env.DB, user.id);
   await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Updated SL/TP for ${row.symbol} (SL=${nextSl}, TP1=${nextTp1})`, row.symbol);
   return c.json({ ok: true });
 });
@@ -2745,88 +3244,305 @@ tradingRoutes.patch('/positions/:id/tpsl', async (c) => {
 tradingRoutes.post('/positions/:id/close', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
-  const t = await c.env.DB.prepare(`SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`)
-    .bind(id, user.id).first<{
-      id: string;
-      signal_id?: string | null;
-      strategy_key?: string | null;
-      mode: string;
-      market_type?: MarketType;
-      symbol: string;
-      direction: Direction;
-      leverage: number;
-      entry_price: string;
-      initial_quantity: string;
-      remaining_quantity: string;
-      margin_used: string;
-      current_stop_loss: string;
-      initial_stop_loss?: string;
-      tp1: string;
-      tp1_hit?: number;
-      tp2_hit?: number;
-      tp3_hit?: number;
-      trailing_active?: number;
-      risk_free_active?: number;
-      opened_at?: string;
-      realized_pnl: string;
-    }>();
-  if (!t) return c.json({ error: 'Open position not found' }, 404);
+  const outcome = await runWithUserExecutionLock(user.id, async () => {
+    const t = await c.env.DB.prepare(`SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`)
+      .bind(id, user.id).first<{
+        id: string;
+        signal_id?: string | null;
+        strategy_key?: string | null;
+        mode: string;
+        market_type?: MarketType;
+        symbol: string;
+        direction: Direction;
+        leverage: number;
+        entry_price: string;
+        initial_quantity: string;
+        remaining_quantity: string;
+        margin_used: string;
+        current_stop_loss: string;
+        initial_stop_loss?: string;
+        tp1: string;
+        tp1_hit?: number;
+        tp2_hit?: number;
+        tp3_hit?: number;
+        trailing_active?: number;
+        risk_free_active?: number;
+        opened_at?: string;
+        realized_pnl: string;
+        fees_paid?: string;
+      }>();
+    if (!t) return { status: 404 as const, payload: { error: 'Open position not found' } };
 
-  const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
-  const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `man_cls_${Date.now()}`, t.market_type ?? 'FUTURES');
-  const exitPx = Number(cls.filledPrice);
-  const entryPx = Number(t.entry_price);
-  const qty = Number(t.remaining_quantity);
-  const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-  const totalRealized = Number(t.realized_pnl) + pnl - Number(cls.fee);
+    const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+    const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `man_cls_${Date.now()}`, t.market_type ?? 'FUTURES');
+    const exitPx = Number(cls.filledPrice);
+    const entryPx = Number(t.entry_price);
+    const qty = Number(t.remaining_quantity);
+    const fee = Number(cls.fee || 0);
+    const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+    const totalRealized = Number(t.realized_pnl) + pnl - fee;
+    const newFees = Number(t.fees_paid || 0) + fee;
 
-  // Atomic state transition prevents concurrent double-close balance/credit duplication
-  const closeUpdate = await c.env.DB.prepare(
-    `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'MANUAL', closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
-  ).bind(cls.filledPrice, totalRealized.toFixed(4), t.id, user.id).run();
+    // Atomic state transition prevents concurrent double-close balance/credit duplication
+    const closeUpdate = await c.env.DB.prepare(
+      `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = 'MANUAL', closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+    ).bind(cls.filledPrice, totalRealized.toFixed(4), newFees.toFixed(4), t.id, user.id).run();
 
-  if (!closeUpdate.meta?.changes || closeUpdate.meta.changes < 1) {
-    return c.json({ ok: true, alreadyClosed: true, exitPrice: cls.filledPrice, realizedPnl: totalRealized });
+    if (!closeUpdate.meta?.changes || closeUpdate.meta.changes < 1) {
+      return { status: 200 as const, payload: { ok: true, alreadyClosed: true, exitPrice: cls.filledPrice, realizedPnl: totalRealized } };
+    }
+
+    if (t.mode === 'PAPER') {
+      const remMarginShare = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity || qty)));
+      const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, remMarginShare + pnl - fee);
+      await recordPaperWalletLedger(c.env.DB, {
+        userId: user.id,
+        eventType: 'MANUAL_CLOSE',
+        amountUsd: pnl - fee,
+        balanceAfter: nextBal,
+        note: `بستن دستی ${t.symbol} (${totalRealized >= 0 ? '+' : ''}$${totalRealized.toFixed(2)})`,
+      });
+    }
+
+    await recordProfitShareServerFee(c.env.DB, {
+      userId: user.id,
+      tradeId: t.id,
+      source: 'PERP_LIVE',
+      symbol: t.symbol,
+      mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+      realizedPnlUsd: totalRealized,
+      tradeAmountUsd: Number(t.initial_quantity || qty) * entryPx,
+    }).catch(() => {});
+
+    const pnlPct = Number(t.margin_used) > 0 ? (totalRealized / Number(t.margin_used)) * 100 : 0;
+    await publishSignalClosedCard(c.env, {
+      tradeId: t.id,
+      userId: user.id,
+      signalId: t.signal_id,
+      symbol: t.symbol,
+      direction: t.direction,
+      leverage: t.leverage ?? 1,
+      mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+      strategyKey: t.strategy_key,
+      entryPrice: t.entry_price,
+      exitPrice: cls.filledPrice,
+      stopLoss: t.initial_stop_loss ?? t.current_stop_loss,
+      tp1: t.tp1,
+      tp1Hit: Boolean(t.tp1_hit || totalRealized > 0),
+      tp2Hit: Boolean(t.tp2_hit),
+      tp3Hit: Boolean(t.tp3_hit),
+      trailingActive: Boolean(t.trailing_active || t.risk_free_active),
+      trailingSl: t.current_stop_loss,
+      pnlUsd: totalRealized,
+      pnlPct,
+      reason: 'MANUAL',
+      openedAt: t.opened_at,
+      closedAt: new Date().toISOString(),
+    }).catch(() => {});
+
+    await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Manual close ${t.symbol} @ ${cls.filledPrice} (PnL ${totalRealized.toFixed(2)})`, t.symbol);
+    invalidateLiveTicksCache(c.env.DB, user.id);
+    return { status: 200 as const, payload: { ok: true, exitPrice: cls.filledPrice, realizedPnl: totalRealized } };
+  });
+  return c.json(outcome.payload, outcome.status);
+});
+
+tradingRoutes.post('/positions/:id/partial-close', async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json<{ closePct?: number }>().catch(() => ({} as { closePct?: number }));
+  const reqPct = Number(body.closePct ?? 50);
+  if (!Number.isFinite(reqPct) || reqPct < 10 || reqPct > 100) {
+    return c.json({ error: 'درصد بستن پله‌ای باید بین ۱۰٪ تا ۱۰۰٪ باشد.' }, 400);
   }
 
-  if (t.mode === 'PAPER') {
-    const cfg = await c.env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-      .bind(user.id).first<{ paper_balance: string }>();
-    const remMarginShare = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity)));
-    const nextBal = Number(cfg?.paper_balance ?? 0) + remMarginShare + pnl - Number(cls.fee);
-    await c.env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-      .bind(nextBal.toFixed(2), user.id).run();
-  }
+  const outcome = await runWithUserExecutionLock(user.id, async () => {
+    const t = await c.env.DB.prepare(`SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`)
+      .bind(id, user.id)
+      .first<{
+        id: string;
+        signal_id?: string | null;
+        strategy_key?: string | null;
+        mode: string;
+        market_type?: MarketType;
+        symbol: string;
+        direction: Direction;
+        leverage: number;
+        entry_price: string;
+        initial_quantity: string;
+        remaining_quantity: string;
+        margin_used: string;
+        current_stop_loss: string;
+        initial_stop_loss?: string;
+        tp1: string;
+        tp1_hit?: number;
+        tp2_hit?: number;
+        tp3_hit?: number;
+        trailing_active?: number;
+        risk_free_active?: number;
+        opened_at?: string;
+        realized_pnl: string;
+        fees_paid?: string;
+      }>();
+    if (!t) return { status: 404 as const, payload: { error: 'Open position not found' } };
 
-  const pnlPct = Number(t.margin_used) > 0 ? (totalRealized / Number(t.margin_used)) * 100 : 0;
-  await publishSignalClosedCard(c.env, {
-    tradeId: t.id,
-    userId: user.id,
-    signalId: t.signal_id,
-    symbol: t.symbol,
-    direction: t.direction,
-    leverage: t.leverage ?? 1,
-    mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
-    strategyKey: t.strategy_key,
-    entryPrice: t.entry_price,
-    exitPrice: cls.filledPrice,
-    stopLoss: t.initial_stop_loss ?? t.current_stop_loss,
-    tp1: t.tp1,
-    tp1Hit: Boolean(t.tp1_hit || totalRealized > 0),
-    tp2Hit: Boolean(t.tp2_hit),
-    tp3Hit: Boolean(t.tp3_hit),
-    trailingActive: Boolean(t.trailing_active || t.risk_free_active),
-    trailingSl: t.current_stop_loss,
-    pnlUsd: totalRealized,
-    pnlPct,
-    reason: 'MANUAL',
-    openedAt: t.opened_at,
-    closedAt: new Date().toISOString(),
-  }).catch(() => {});
+    const remQty = Number(t.remaining_quantity);
+    if (!Number.isFinite(remQty) || remQty <= 0) {
+      return { status: 400 as const, payload: { error: 'Remaining position quantity is zero' } };
+    }
 
-  await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Manual close ${t.symbol} @ ${cls.filledPrice} (PnL ${totalRealized.toFixed(2)})`, t.symbol);
-  invalidateLiveTicksCache(c.env.DB, user.id);
-  return c.json({ ok: true, exitPrice: cls.filledPrice, realizedPnl: totalRealized });
+    const marketType: MarketType = t.market_type ?? 'FUTURES';
+    const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+    const spec = await adapter.getInstrumentSpec(t.symbol, marketType);
+    const rawTargetQ = reqPct >= 99 ? remQty : remQty * (reqPct / 100);
+    const qStr = reqPct >= 99
+      ? t.remaining_quantity
+      : quantizeDown(rawTargetQ.toFixed(spec.basePrecision + 2), spec.basePrecision);
+    const q = Number(qStr);
+    const minTradeVol = Math.max(0, Number(spec.minTradeVolume || '0') || 0);
+    if (!Number.isFinite(q) || q <= 0) {
+      return { status: 400 as const, payload: { error: 'حجم انتخاب‌شده کمتر از حداقل مقدار مجاز نماد است؛ درصد بالاتری انتخاب کنید.' } };
+    }
+
+    const isFullClose = reqPct >= 99 || remQty - q <= Math.max(minTradeVol * 0.5, 1e-8);
+    const actualQ = isFullClose ? remQty : q;
+    const actualQStr = isFullClose ? t.remaining_quantity : qStr;
+
+    const cls = await adapter.closePositionPartialOrFull(
+      t.symbol,
+      t.direction,
+      actualQStr,
+      `man_part_${Date.now()}`,
+      marketType
+    );
+    const exitPx = Number(cls.filledPrice);
+    const entryPx = Number(t.entry_price);
+    const fee = Number(cls.fee || 0);
+    const chunkGrossPnl = t.direction === 'LONG' ? (exitPx - entryPx) * actualQ : (entryPx - exitPx) * actualQ;
+    const chunkNetPnl = chunkGrossPnl - fee;
+    const totalRealized = Number(t.realized_pnl) + chunkNetPnl;
+    const newFees = Number(t.fees_paid || 0) + fee;
+    const initQ = Math.max(1e-9, Number(t.initial_quantity || remQty));
+    const marginShare = Number(t.margin_used) * (actualQ / initQ);
+
+    if (isFullClose) {
+      const upd = await c.env.DB.prepare(
+        `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = 'MANUAL', closed_at = datetime('now')
+         WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+      ).bind(cls.filledPrice, totalRealized.toFixed(4), newFees.toFixed(4), t.id, user.id).run();
+      if (!upd.meta?.changes || upd.meta.changes < 1) {
+        return { status: 200 as const, payload: { ok: true, alreadyClosed: true, fullyClosed: true } };
+      }
+
+      if (t.mode === 'PAPER') {
+        const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, marginShare + chunkNetPnl);
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: 'MANUAL_CLOSE',
+          amountUsd: chunkNetPnl,
+          balanceAfter: nextBal,
+          note: `بستن کامل ${t.symbol} (${totalRealized >= 0 ? '+' : ''}$${totalRealized.toFixed(2)})`,
+        });
+      }
+
+      await recordProfitShareServerFee(c.env.DB, {
+        userId: user.id,
+        tradeId: t.id,
+        source: 'PERP_LIVE',
+        symbol: t.symbol,
+        mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        realizedPnlUsd: totalRealized,
+        tradeAmountUsd: initQ * entryPx,
+      }).catch(() => {});
+
+      const pnlPct = Number(t.margin_used) > 0 ? (totalRealized / Number(t.margin_used)) * 100 : 0;
+      await publishSignalClosedCard(c.env, {
+        tradeId: t.id,
+        userId: user.id,
+        signalId: t.signal_id,
+        symbol: t.symbol,
+        direction: t.direction,
+        leverage: t.leverage ?? 1,
+        mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        strategyKey: t.strategy_key,
+        entryPrice: t.entry_price,
+        exitPrice: cls.filledPrice,
+        stopLoss: t.initial_stop_loss ?? t.current_stop_loss,
+        tp1: t.tp1,
+        tp1Hit: Boolean(t.tp1_hit || totalRealized > 0),
+        tp2Hit: Boolean(t.tp2_hit),
+        tp3Hit: Boolean(t.tp3_hit),
+        trailingActive: Boolean(t.trailing_active || t.risk_free_active),
+        trailingSl: t.current_stop_loss,
+        pnlUsd: totalRealized,
+        pnlPct,
+        reason: 'MANUAL',
+        openedAt: t.opened_at,
+        closedAt: new Date().toISOString(),
+      }).catch(() => {});
+
+      await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Manual close (100%) ${t.symbol} @ ${cls.filledPrice}`, t.symbol);
+      invalidateLiveTicksCache(c.env.DB, user.id);
+      return {
+        status: 200 as const,
+        payload: {
+          ok: true,
+          fullyClosed: true,
+          closedPct: 100,
+          closedQty: actualQStr,
+          remainingQty: '0',
+          exitPrice: cls.filledPrice,
+          chunkPnl: chunkNetPnl,
+          realizedPnl: totalRealized,
+        },
+      };
+    }
+
+    const nextRemStr = quantizeDown(Math.max(0, remQty - actualQ).toFixed(spec.basePrecision + 2), spec.basePrecision);
+    const upd = await c.env.DB.prepare(
+      `UPDATE trades SET remaining_quantity = ?, realized_pnl = ?, fees_paid = ?
+       WHERE id = ? AND user_id = ? AND status = 'OPEN' AND remaining_quantity = ?`
+    ).bind(nextRemStr, totalRealized.toFixed(4), newFees.toFixed(4), t.id, user.id, t.remaining_quantity).run();
+
+    if (!upd.meta?.changes || upd.meta.changes < 1) {
+      return { status: 409 as const, payload: { error: 'وضعیت پوزیشن همزمان تغییر کرد؛ لطفاً صفحه را رفرش کنید.' } };
+    }
+
+    if (t.mode === 'PAPER') {
+      const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, marginShare + chunkNetPnl);
+      await recordPaperWalletLedger(c.env.DB, {
+        userId: user.id,
+        eventType: 'PARTIAL_CLOSE',
+        amountUsd: chunkNetPnl,
+        balanceAfter: nextBal,
+        note: `بستن پله‌ای ${Math.round(reqPct)}% ${t.symbol} (${chunkNetPnl >= 0 ? '+' : ''}$${chunkNetPnl.toFixed(2)})`,
+      });
+    }
+
+    await logAudit(
+      c.env.DB,
+      user.id,
+      'ORDER',
+      'INFO',
+      `Partial close (${Math.round(reqPct)}%) ${t.symbol} qty=${actualQStr} @ ${cls.filledPrice} (chunkPnL=${chunkNetPnl.toFixed(2)})`,
+      t.symbol
+    );
+    invalidateLiveTicksCache(c.env.DB, user.id);
+    return {
+      status: 200 as const,
+      payload: {
+        ok: true,
+        fullyClosed: false,
+        closedPct: Math.round(reqPct),
+        closedQty: actualQStr,
+        remainingQty: nextRemStr,
+        exitPrice: cls.filledPrice,
+        chunkPnl: chunkNetPnl,
+        realizedPnl: totalRealized,
+      },
+    };
+  });
+  return c.json(outcome.payload, outcome.status);
 });
 
 tradingRoutes.get('/live-ticks', async (c) => {
@@ -2864,6 +3580,76 @@ tradingRoutes.get('/live-ticks', async (c) => {
     includeClosed: false,
   });
 
+  // Zero-extra-D1-query lightweight portfolio summary for live polling
+  const r2 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+  const makeBucket = () => ({ openCount: 0, lockedUsd: 0, unrealizedPnlUsd: 0 });
+  const liveByMode = {
+    futures: makeBucket(),
+    spot: makeBucket(),
+    dex: makeBucket(),
+    sniper: makeBucket(),
+    copy: makeBucket(),
+  };
+  let totalLocked = 0;
+  for (const t of snap.openTrades) {
+    const b = t.market_type === 'SPOT' ? liveByMode.spot : liveByMode.futures;
+    const initQ = Math.max(1e-9, Number(t.initial_quantity || t.remaining_quantity || 1));
+    const remQ = Math.max(0, Number(t.remaining_quantity || 0));
+    const locked = Math.max(0, Number(t.margin_used || 0) * Math.min(1, remQ / initQ));
+    const uPnl = Number(t.unrealized_pnl || 0);
+    b.openCount += 1;
+    b.lockedUsd = r2(b.lockedUsd + locked);
+    b.unrealizedPnlUsd = r2(b.unrealizedPnlUsd + uPnl);
+    totalLocked += locked;
+  }
+  for (const po of snap.perpOrders) {
+    if (po.status === 'CLOSED' || po.status === 'CANCELLED') continue;
+    const locked = Math.max(0, Number(po.margin_usd || 0));
+    const uPnl = Number(po.unrealized_pnl_usd || 0);
+    liveByMode.futures.openCount += 1;
+    liveByMode.futures.lockedUsd = r2(liveByMode.futures.lockedUsd + locked);
+    liveByMode.futures.unrealizedPnlUsd = r2(liveByMode.futures.unrealizedPnlUsd + uPnl);
+    totalLocked += locked;
+  }
+  for (const d of snap.dexTrades) {
+    if (d.status !== 'OPEN') continue;
+    if (isPaperDexTradeRow(d) !== (effectiveMode === 'PAPER')) continue;
+    const b = isSniperDexTradeRow(d) ? liveByMode.sniper : liveByMode.dex;
+    const locked = Math.max(0, Number(d.amount_usd || 0));
+    const uPnl = Number(d.unrealized_pnl_usd || 0);
+    b.openCount += 1;
+    b.lockedUsd = r2(b.lockedUsd + locked);
+    b.unrealizedPnlUsd = r2(b.unrealizedPnlUsd + uPnl);
+    totalLocked += locked;
+  }
+  for (const cp of snap.smartCopyPositions) {
+    if (cp.status !== 'OPEN') continue;
+    if (isPaperCopyPositionRow(cp) !== (effectiveMode === 'PAPER')) continue;
+    const remPct = Math.max(0, Math.min(100, Number(cp.remaining_pct ?? 100))) / 100;
+    const locked = Math.max(0, Number(cp.margin_usd || 0) * remPct);
+    const uPnl = Number(cp.unrealized_pnl_usd || 0);
+    liveByMode.copy.openCount += 1;
+    liveByMode.copy.lockedUsd = r2(liveByMode.copy.lockedUsd + locked);
+    liveByMode.copy.unrealizedPnlUsd = r2(liveByMode.copy.unrealizedPnlUsd + uPnl);
+    totalLocked += locked;
+  }
+  const freeBal = r2(Number(balance.free ?? 0));
+  const lockedRound = r2(totalLocked);
+  const unrealRound = r2(snap.totalUnrealizedPnl);
+  const liveAccounting = {
+    freeBalanceUsd: freeBal,
+    lockedMarginUsd: lockedRound,
+    unrealizedPnlUsd: unrealRound,
+    totalEquityUsd: r2(freeBal + lockedRound + unrealRound),
+    openPositionsCount:
+      liveByMode.futures.openCount +
+      liveByMode.spot.openCount +
+      liveByMode.dex.openCount +
+      liveByMode.sniper.openCount +
+      liveByMode.copy.openCount,
+    byMode: liveByMode,
+  };
+
   const payload = {
     ok: true,
     serverTime: new Date().toISOString(),
@@ -2874,6 +3660,7 @@ tradingRoutes.get('/live-ticks', async (c) => {
     smartCopyPositions: snap.smartCopyPositions,
     perpOrders: snap.perpOrders,
     totalUnrealizedPnl: Number(snap.totalUnrealizedPnl.toFixed(2)),
+    liveAccounting,
   };
 
   if (isPoll) {
@@ -2927,119 +3714,149 @@ tradingRoutes.post('/positions/close-batch', async (c) => {
   const reasonTag = scope === 'ALL_PROFITABLE' ? 'BATCH_TAKE_PROFIT' : 'BATCH_STOP_LOSING';
   const reasonFa = scope === 'ALL_PROFITABLE' ? 'بستن یکجای سودها (Take All Profit)' : 'بستن یکجای ضررها (Close All Losing)';
 
-  const closedItems: Array<{ kind: 'CEX' | 'DEX' | 'COPY_V2' | 'PERP'; id: string; symbol: string; realizedPnlUsd: number }> = [];
-  let realizedTotalUsd = 0;
+  const { closedItems, realizedTotalUsd } = await runWithUserExecutionLock(user.id, async () => {
+    const items: Array<{ kind: 'CEX' | 'DEX' | 'COPY_V2' | 'PERP'; id: string; symbol: string; realizedPnlUsd: number }> = [];
+    let total = 0;
 
-  // 1) Close matching CEX positions
-  for (const t of snap.openTrades) {
-    const uPnl = Number(t.unrealized_pnl || 0);
-    if (!matchScope(uPnl)) continue;
-    const { adapter: closeAdapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
-    const cls = await closeAdapter
-      .closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `batch_${Date.now()}`, t.market_type ?? 'FUTURES')
-      .catch(() => null);
-    const exitPx = Number(cls?.filledPrice || t.mark_price || t.entry_price);
-    const fee = Number(cls?.fee || 0);
-    const entryPx = Number(t.entry_price);
-    const qty = Number(t.remaining_quantity);
-    const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-    const totalRealized = Number(t.realized_pnl || 0) + pnl - fee;
-
-    if (t.mode === 'PAPER') {
-      const cfgRow = await c.env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-        .bind(user.id)
-        .first<{ paper_balance: string }>();
-      const remMarginShare = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity || qty)));
-      const nextBal = Number(cfgRow?.paper_balance ?? 0) + remMarginShare + pnl - fee;
-      await c.env.DB.prepare('UPDATE bot_configs SET paper_balance = ?, updated_at = datetime(\'now\') WHERE user_id = ?')
-        .bind(nextBal.toFixed(2), user.id)
-        .run();
-    }
-
-    await c.env.DB.prepare(
-      `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = ?, closed_at = datetime('now') WHERE id = ? AND user_id = ?`
-    )
-      .bind(String(exitPx), totalRealized.toFixed(4), reasonTag, t.id, user.id)
-      .run();
-
-    realizedTotalUsd += totalRealized;
-    closedItems.push({ kind: 'CEX', id: t.id, symbol: t.symbol, realizedPnlUsd: Number(totalRealized.toFixed(2)) });
-  }
-
-  // 2) Close matching DEX / Sniper OPEN positions
-  for (const d of snap.dexTrades) {
-    if (d.status !== 'OPEN') continue;
-    const uPnl = Number(d.unrealized_pnl_usd || 0);
-    if (!matchScope(uPnl)) continue;
-    const exitPx = Number(d.live_price_usd || d.entry_price_usd);
-    const pnlPct = d.entry_price_usd > 0 ? ((exitPx - d.entry_price_usd) / d.entry_price_usd) * 100 : 0;
-    const pnlUsd = (Number(d.amount_usd || 0) * pnlPct) / 100;
-
-    await c.env.DB.prepare(
-      `UPDATE dex_trades SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?, closed_at = datetime('now') WHERE id = ? AND user_id = ?`
-    )
-      .bind(exitPx, Number(pnlUsd.toFixed(2)), Number(pnlPct.toFixed(2)), d.id, user.id)
-      .run();
-
-    const isPaper = isPaperDexTradeRow(d);
-    if (isPaper) {
-      const balRow = await c.env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-        .bind(user.id)
-        .first<{ paper_balance: string }>()
+    // 1) Close matching CEX positions
+    for (const t of snap.openTrades) {
+      const uPnl = Number(t.unrealized_pnl || 0);
+      if (!matchScope(uPnl)) continue;
+      const { adapter: closeAdapter } = await resolveUserExchangeAdapter(c.env, user.id, t.mode === 'PAPER' ? 'paper' : undefined);
+      const cls = await closeAdapter
+        .closePositionPartialOrFull(t.symbol, t.direction, t.remaining_quantity, `batch_${Date.now()}`, t.market_type ?? 'FUTURES')
         .catch(() => null);
-      const nextBal = Number((Number(balRow?.paper_balance ?? 0) + Math.max(0, Number(d.amount_usd || 0) + pnlUsd)).toFixed(2));
-      await c.env.DB.prepare(`UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`)
-        .bind(String(nextBal), user.id)
-        .run()
-        .catch(() => {});
-      await c.env.DB.prepare(
-        `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-         VALUES (?, ?, 'PAPER', 'DEX_CLOSE', ?, ?, ?)`
+      const exitPx = Number(cls?.filledPrice || t.mark_price || t.entry_price);
+      const fee = Number(cls?.fee || 0);
+      const entryPx = Number(t.entry_price);
+      const qty = Number(t.remaining_quantity);
+      const pnl = t.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+      const totalRealized = Number(t.realized_pnl || 0) + pnl - fee;
+      const newFees = Number(t.fees_paid || 0) + fee;
+
+      const closeUpd = await c.env.DB.prepare(
+        `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = ?, closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
       )
-        .bind(randomId('wl'), user.id, Number(pnlUsd.toFixed(2)), nextBal, `${reasonFa} - ${d.token_symbol}`)
-        .run()
-        .catch(() => {});
-    } else {
+        .bind(String(exitPx), totalRealized.toFixed(4), newFees.toFixed(4), reasonTag, t.id, user.id)
+        .run();
+      if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) continue;
+
+      if (t.mode === 'PAPER') {
+        const remMarginShare = Number(t.margin_used) * (qty / Math.max(1e-9, Number(t.initial_quantity || qty)));
+        const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, remMarginShare + pnl - fee);
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: reasonTag,
+          amountUsd: pnl - fee,
+          balanceAfter: nextBal,
+          note: `${reasonFa} - ${t.symbol}`,
+        });
+      }
+
       await recordProfitShareServerFee(c.env.DB, {
         userId: user.id,
-        tradeId: d.id,
-        source: isSniperDexTradeRow(d) ? 'SNIPER_LIVE' : 'DEX_LIVE',
-        symbol: d.token_symbol,
-        mode: 'LIVE',
-        realizedPnlUsd: Number(pnlUsd.toFixed(2)),
-        tradeAmountUsd: Number(d.amount_usd || 0),
-        note: `${reasonFa} (${d.token_symbol})`,
+        tradeId: t.id,
+        source: 'PERP_LIVE',
+        symbol: t.symbol,
+        mode: t.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        realizedPnlUsd: totalRealized,
+        tradeAmountUsd: Number(t.initial_quantity || qty) * entryPx,
       }).catch(() => {});
+
+      total += totalRealized;
+      items.push({ kind: 'CEX', id: t.id, symbol: t.symbol, realizedPnlUsd: Number(totalRealized.toFixed(2)) });
     }
 
-    realizedTotalUsd += pnlUsd;
-    closedItems.push({ kind: 'DEX', id: d.id, symbol: d.token_symbol, realizedPnlUsd: Number(pnlUsd.toFixed(2)) });
-  }
+    // 2) Close matching DEX / Sniper OPEN positions
+    for (const d of snap.dexTrades) {
+      if (d.status !== 'OPEN') continue;
+      const uPnl = Number(d.unrealized_pnl_usd || 0);
+      if (!matchScope(uPnl)) continue;
+      const exitPx = Number(d.live_price_usd || d.entry_price_usd);
+      const pnlPct = d.entry_price_usd > 0 ? ((exitPx - d.entry_price_usd) / d.entry_price_usd) * 100 : 0;
+      const pnlUsd = (Number(d.amount_usd || 0) * pnlPct) / 100;
 
-  // 3) Close matching Smart Copy V2 positions
-  for (const cp of snap.smartCopyPositions) {
-    if (cp.status !== 'OPEN') continue;
-    const uPnl = Number(cp.unrealized_pnl_usd || 0);
-    if (!matchScope(uPnl)) continue;
-    const exitPx = Number(cp.live_price_usd || cp.current_price_usd || cp.entry_price_usd);
-    await closeCopyPositionV2(c.env, cp, exitPx, reasonFa);
-    realizedTotalUsd += uPnl;
-    closedItems.push({ kind: 'COPY_V2', id: cp.id, symbol: cp.token_symbol, realizedPnlUsd: Number(uPnl.toFixed(2)) });
-  }
+      const dexUpd = await c.env.DB.prepare(
+        `UPDATE dex_trades SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?, closed_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'OPEN'`
+      )
+        .bind(exitPx, Number(pnlUsd.toFixed(2)), Number(pnlPct.toFixed(2)), d.id, user.id)
+        .run();
+      if (!dexUpd.meta?.changes || dexUpd.meta.changes < 1) continue;
 
-  // 4) Close matching Perp DEX orders
-  for (const po of snap.perpOrders) {
-    if (po.status === 'CLOSED' || po.status === 'CANCELLED') continue;
-    const uPnl = Number(po.unrealized_pnl_usd || 0);
-    if (!matchScope(uPnl)) continue;
-    await c.env.DB.prepare(
-      `UPDATE perp_dex_orders SET status = 'CLOSED', note = COALESCE(note, '') || ? WHERE id = ? AND user_id = ?`
-    )
-      .bind(` [${reasonFa}: ${uPnl >= 0 ? '+' : ''}$${uPnl.toFixed(2)}]`, po.id, user.id)
-      .run();
-    realizedTotalUsd += uPnl;
-    closedItems.push({ kind: 'PERP', id: po.id, symbol: po.symbol, realizedPnlUsd: Number(uPnl.toFixed(2)) });
-  }
+      const isPaper = isPaperDexTradeRow(d);
+      if (isPaper) {
+        const creditUsd = Math.max(0, Number(d.amount_usd || 0) + pnlUsd);
+        const nextBal = await atomicCreditPaperBalance(c.env.DB, user.id, creditUsd);
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: 'DEX_CLOSE',
+          amountUsd: Number(pnlUsd.toFixed(2)),
+          balanceAfter: nextBal,
+          note: `${reasonFa} - ${d.token_symbol}`,
+        });
+      } else {
+        await recordProfitShareServerFee(c.env.DB, {
+          userId: user.id,
+          tradeId: d.id,
+          source: isSniperDexTradeRow(d) ? 'SNIPER_LIVE' : 'DEX_LIVE',
+          symbol: d.token_symbol,
+          mode: 'LIVE',
+          realizedPnlUsd: Number(pnlUsd.toFixed(2)),
+          tradeAmountUsd: Number(d.amount_usd || 0),
+          note: `${reasonFa} (${d.token_symbol})`,
+        }).catch(() => {});
+      }
+
+      total += pnlUsd;
+      items.push({ kind: 'DEX', id: d.id, symbol: d.token_symbol, realizedPnlUsd: Number(pnlUsd.toFixed(2)) });
+    }
+
+    // 3) Close matching Smart Copy V2 positions
+    for (const cp of snap.smartCopyPositions) {
+      if (cp.status !== 'OPEN') continue;
+      const uPnl = Number(cp.unrealized_pnl_usd || 0);
+      if (!matchScope(uPnl)) continue;
+      const exitPx = Number(cp.live_price_usd || cp.current_price_usd || cp.entry_price_usd);
+      await closeCopyPositionV2(c.env, cp, exitPx, reasonFa);
+      total += uPnl;
+      items.push({ kind: 'COPY_V2', id: cp.id, symbol: cp.token_symbol, realizedPnlUsd: Number(uPnl.toFixed(2)) });
+    }
+
+    // 4) Close matching Perp DEX orders
+    for (const po of snap.perpOrders) {
+      if (po.status === 'CLOSED' || po.status === 'CANCELLED') continue;
+      const uPnl = Number(po.unrealized_pnl_usd || 0);
+      if (!matchScope(uPnl)) continue;
+      const exitPx = Number(po.live_price_usd || po.entry_price || 0);
+      const perpUpd = await c.env.DB.prepare(
+        `UPDATE perp_dex_orders
+         SET status = 'CLOSED',
+             exit_price = ?,
+             pnl_usd = ?,
+             closed_at = datetime('now'),
+             note = COALESCE(note, '') || ?
+         WHERE id = ? AND user_id = ? AND status NOT IN ('CLOSED', 'CANCELLED')`
+      )
+        .bind(exitPx, Number(uPnl.toFixed(2)), ` [${reasonFa}: ${uPnl >= 0 ? '+' : ''}$${uPnl.toFixed(2)}]`, po.id, user.id)
+        .run();
+      if (!perpUpd.meta?.changes || perpUpd.meta.changes < 1) continue;
+      if (po.mode === 'LIVE' && uPnl > 0) {
+        await recordProfitShareServerFee(c.env.DB, {
+          userId: user.id,
+          tradeId: po.id,
+          source: 'PERP_LIVE',
+          symbol: po.symbol,
+          mode: 'LIVE',
+          realizedPnlUsd: Number(uPnl.toFixed(2)),
+          tradeAmountUsd: Number(po.margin_usd || 0) * Math.max(1, Number(po.leverage || 1)),
+        }).catch(() => {});
+      }
+      total += uPnl;
+      items.push({ kind: 'PERP', id: po.id, symbol: po.symbol, realizedPnlUsd: Number(uPnl.toFixed(2)) });
+    }
+
+    return { closedItems: items, realizedTotalUsd: total };
+  });
 
   if (closedItems.length > 0) {
     invalidateLiveTicksCache(c.env.DB, user.id);
@@ -3102,13 +3919,56 @@ tradingRoutes.post('/orders/manual', async (c) => {
       bot_budget_pct?: number;
     }>();
   const marketType: MarketType = body.marketType ?? cfgRow?.market_type ?? 'FUTURES';
+  const effectiveMarginMode: MarginMode = body.marginMode === 'CROSS' ? 'CROSS' : 'ISOLATED';
   const effectiveLeverage = marketType === 'SPOT' ? 1 : Math.max(1, Number(body.leverage || 1));
+  const cleanSymbol = String(body.symbol || '').trim().toUpperCase();
+  if (!cleanSymbol || (body.direction !== 'LONG' && body.direction !== 'SHORT')) {
+    return c.json({ ok: false, error: 'نماد و جهت معامله (LONG/SHORT) الزامی است.' }, 400);
+  }
+  if (body.marginPct !== undefined && (!Number.isFinite(Number(body.marginPct)) || Number(body.marginPct) <= 0 || Number(body.marginPct) > 100)) {
+    return c.json({ ok: false, error: 'درصد سرمایه درگیر باید بین ۰.۱٪ تا ۱۰۰٪ باشد.' }, 400);
+  }
 
   if (marketType === 'SPOT' && body.direction === 'SHORT') {
     return c.json({ ok: false, error: 'در بازار اسپات امکان باز کردن پوزیشن Short مارجین وجود ندارد؛ فقط خرید (Buy / Long) یا بستن موجودی مجاز است.' }, 400);
   }
 
-  if (body.orderType === 'LIMIT' && body.limitPrice && Number(body.limitPrice) > 0) {
+  let resolvedStopLoss = String(body.stopLoss ?? '').trim();
+  let resolvedTp1 = String(body.tp1 ?? '').trim();
+  if (marketType === 'SPOT' && (!resolvedStopLoss || Number(resolvedStopLoss) <= 0 || !resolvedTp1 || Number(resolvedTp1) <= 0)) {
+    let refPx = Number(body.limitPrice || 0);
+    if (!(refPx > 0)) {
+      const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, cfgRow?.trading_mode === 'PAPER' ? 'paper' : undefined);
+      refPx = await getCachedTickerPrice(adapter, cleanSymbol, 2500);
+    }
+    if (refPx > 0) {
+      const decs = refPx >= 1000 ? 2 : refPx >= 1 ? 4 : refPx >= 0.01 ? 5 : refPx >= 0.0001 ? 7 : 10;
+      if (!resolvedStopLoss || Number(resolvedStopLoss) <= 0) resolvedStopLoss = (refPx * 0.9).toFixed(decs);
+      if (!resolvedTp1 || Number(resolvedTp1) <= 0) resolvedTp1 = (refPx * 1.15).toFixed(decs);
+    }
+  }
+
+  if (body.marginMode && marketType === 'FUTURES') {
+    await c.env.DB.prepare(`UPDATE bot_configs SET margin_mode = ? WHERE user_id = ?`).bind(effectiveMarginMode, user.id).run().catch(() => {});
+  }
+
+  if (body.orderType === 'LIMIT') {
+    const limPxNum = Number(body.limitPrice);
+    if (!body.limitPrice || !Number.isFinite(limPxNum) || limPxNum <= 0) {
+      return c.json({ ok: false, error: 'برای سفارش لیمیت، وارد کردن قیمت ورود معتبر الزامی است.' }, 400);
+    }
+    const slNum = Number(resolvedStopLoss);
+    const tp1Num = Number(resolvedTp1);
+    if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(tp1Num) || tp1Num <= 0) {
+      return c.json({ ok: false, error: 'در سفارش لیمیت مقادیر حد ضرر (SL) و تارگت ۱ (TP1) الزامی است.' }, 400);
+    }
+    if (body.direction === 'LONG' && (slNum >= limPxNum || tp1Num <= limPxNum)) {
+      return c.json({ ok: false, error: 'در سفارش لیمیت LONG باید حد ضرر کمتر از قیمت لیمیت و TP1 بیشتر از آن باشد.' }, 400);
+    }
+    if (body.direction === 'SHORT' && (slNum <= limPxNum || tp1Num >= limPxNum)) {
+      return c.json({ ok: false, error: 'در سفارش لیمیت SHORT باید حد ضرر بیشتر از قیمت لیمیت و TP1 کمتر از آن باشد.' }, 400);
+    }
+
     const activeRow = await c.env.DB.prepare(
       `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
     ).bind(user.id).first<{ provider: ExchangeProviderId }>();
@@ -3124,6 +3984,10 @@ tradingRoutes.post('/orders/manual', async (c) => {
           },
           403
         );
+      }
+      const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+      if (!liveVer.ok) {
+        return c.json({ ok: false, error: liveVer.errorFa, code: liveVer.code, verification: liveVer.status }, 403);
       }
     }
 
@@ -3161,30 +4025,38 @@ tradingRoutes.post('/orders/manual', async (c) => {
       return c.json({ ok: false, error: 'موجودی آزاد یا سقف سرمایه مجاز برای ثبت سفارش کافی نیست.' }, 400);
     }
 
-    const pct = body.marginPct && Number.isFinite(body.marginPct) ? body.marginPct : (cfgRow?.margin_pct ?? 10);
-    const rawQty = ((bal * (pct / 100)) * effectiveLeverage) / Number(body.limitPrice);
+    const pct = body.marginPct && Number.isFinite(Number(body.marginPct)) ? Number(body.marginPct) : (cfgRow?.margin_pct ?? 10);
+    const rawQty = ((bal * (pct / 100)) * effectiveLeverage) / limPxNum;
     const qty = rawQty >= 100 ? rawQty.toFixed(1) : rawQty >= 1 ? rawQty.toFixed(3) : rawQty.toFixed(5);
     const exProvider = cfgRow?.trading_mode === 'PAPER' ? 'paper' : resolvedWallet.provider;
     const id = randomId('ord');
     await c.env.DB.prepare(
-      `INSERT INTO pending_orders (id, user_id, mode, exchange_provider, symbol, strategy_key, direction, order_type, price, quantity, leverage, stop_loss, tp1, tp2, tp3)
-       VALUES (?, ?, ?, ?, ?, 'manual_limit', ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO pending_orders (id, user_id, mode, exchange_provider, symbol, strategy_key, direction, order_type, market_type, margin_pct, margin_mode, price, quantity, leverage, stop_loss, tp1, tp2, tp3)
+       VALUES (?, ?, ?, ?, ?, 'manual_limit', ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       id,
       user.id,
       cfgRow?.trading_mode ?? 'PAPER',
       exProvider,
-      body.symbol.toUpperCase(),
+      cleanSymbol,
       body.direction,
-      body.limitPrice,
+      marketType,
+      pct,
+      effectiveMarginMode,
+      String(body.limitPrice).trim(),
       qty,
       effectiveLeverage,
-      body.stopLoss,
-      body.tp1,
+      resolvedStopLoss,
+      resolvedTp1,
       body.tp2 ?? null,
       body.tp3 ?? null
     ).run();
-    await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Queued ${marketType} LIMIT ${body.direction} ${body.symbol} @ ${body.limitPrice}`, body.symbol);
+
+    const doId = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
+    await c.env.TRADING_BOT_DO.get(doId).fetch('https://do/start').catch(() => {});
+
+    invalidateLiveTicksCache(c.env.DB, user.id);
+    await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Queued ${marketType} LIMIT ${body.direction} ${cleanSymbol} @ ${body.limitPrice} (${pct}%)`, cleanSymbol);
     return c.json({ ok: true, pendingOrderId: id });
   }
 
@@ -3192,31 +4064,43 @@ tradingRoutes.post('/orders/manual', async (c) => {
     c.env,
     user.id,
     {
-      symbol: body.symbol.toUpperCase(),
+      symbol: cleanSymbol,
       direction: body.direction,
       timeframe: body.timeframe || '15m',
       price: body.limitPrice || '0',
-      stopLoss: body.stopLoss,
+      stopLoss: resolvedStopLoss,
       leverage: effectiveLeverage,
-      tp1: body.tp1,
+      tp1: resolvedTp1,
       tp2: body.tp2,
       tp3: body.tp3,
     },
     {
       forceBypassState: true,
+      manualConfirmed: true,
       strategyKey: 'manual_terminal',
       marketType,
-      orderType: body.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET',
+      orderType: 'MARKET',
       marginPctOverride: body.marginPct,
     }
   );
+  if (!execRes.ok) {
+    return c.json(execRes, 400);
+  }
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json(execRes);
 });
 
 tradingRoutes.delete('/pending/:id', async (c) => {
   const user = c.get('user');
-  await c.env.DB.prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ? AND user_id = ?`)
-    .bind(c.req.param('id'), user.id).run();
+  const id = c.req.param('id');
+  const res = await c.env.DB.prepare(
+    `UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ? AND user_id = ? AND status = 'PENDING'`
+  ).bind(id, user.id).run();
+  if (!res.meta?.changes || res.meta.changes < 1) {
+    return c.json({ error: 'Pending order not found or already processed' }, 404);
+  }
+  invalidateLiveTicksCache(c.env.DB, user.id);
+  await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Cancelled pending LIMIT order ${id}`).catch(() => {});
   return c.json({ ok: true });
 });
 
@@ -3263,6 +4147,7 @@ tradingRoutes.post('/signals/execute', async (c) => {
   const execRes = await executeSignalForUser(c.env, user.id, parsed, {
     signalId: sigId,
     forceBypassState: true,
+    manualConfirmed: true,
     strategyKey: body.source === 'scanner' ? 'scanner_signal' : 'manual_signal',
   });
 
@@ -3270,6 +4155,162 @@ tradingRoutes.post('/signals/execute', async (c) => {
     await c.env.DB.prepare(`UPDATE signals SET status = 'EXECUTED' WHERE id = ?`).bind(sigId).run();
   }
   return c.json({ ok: execRes.ok, signalId: sigId, tradeId: execRes.tradeId, error: execRes.error, formatted });
+});
+
+tradingRoutes.post('/signals/:id/confirm', async (c) => {
+  const user = c.get('user');
+  const sigId = c.req.param('id');
+  const sig = await c.env.DB.prepare(
+    `SELECT id, user_id, source, symbol, direction, timeframe, price, stop_loss, leverage, tp1, tp2, tp3, sl_pct, tp1_pct, tp2_pct, tp3_pct, raw_text, status
+     FROM signals WHERE id = ? AND user_id = ?`
+  )
+    .bind(sigId, user.id)
+    .first<{
+      id: string;
+      user_id: string;
+      source: string;
+      symbol: string;
+      direction: Direction;
+      timeframe: string;
+      price: string;
+      stop_loss: string;
+      leverage: number;
+      tp1: string;
+      tp2: string | null;
+      tp3: string | null;
+      sl_pct: string | null;
+      tp1_pct: string | null;
+      tp2_pct: string | null;
+      tp3_pct: string | null;
+      raw_text: string;
+      status: string;
+    }>();
+
+  if (!sig) return c.json({ ok: false, error: 'سیگنال در انتظار تایید پیدا نشد.' }, 404);
+  if (sig.status === 'EXECUTED') {
+    return c.json({ ok: true, alreadyExecuted: true, signalId: sig.id });
+  }
+  if (sig.status !== 'PENDING_CONFIRM' && sig.status !== 'NEW') {
+    return c.json({ ok: false, error: `این سیگنال قبلاً در وضعیت ${sig.status} قرار گرفته است.` }, 409);
+  }
+
+  const onboardingGate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+  if (!onboardingGate.ok) {
+    return c.json({ ok: false, error: onboardingGate.error, code: onboardingGate.code }, 403);
+  }
+
+  if (sig.source === 'sniper_pending' || sig.source.startsWith('sniper:')) {
+    const [, chainRaw, tokenAddrRaw] = sig.source.split(':');
+    const cfg = await c.env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?')
+      .bind(user.id)
+      .first<UserBotConfigRow>();
+    if (!cfg) {
+      return c.json({ ok: false, error: 'تنظیمات ربات یافت نشد.' }, 404);
+    }
+    const claim = await c.env.DB.prepare(
+      `UPDATE signals SET status = 'CONFIRMING' WHERE id = ? AND user_id = ? AND status IN ('PENDING_CONFIRM', 'NEW')`
+    ).bind(sig.id, user.id).run();
+    if (!claim.meta?.changes || claim.meta.changes < 1) {
+      return c.json({ ok: false, error: 'سیگنال قبلاً پردازش شده است.' }, 409);
+    }
+    const chainId = normalizeDexChainId(chainRaw || 'solana');
+    const tokenAddress = tokenAddrRaw || sig.symbol;
+    const twLinks = buildTrustWalletSwapLinks(chainId, tokenAddress);
+    const { executeSniperBuyForCandidate } = await import('../engine/listing-sniper');
+    const sniperRes = await executeSniperBuyForCandidate({
+      env: c.env,
+      userId: user.id,
+      cfg,
+      bypassDedupe: true,
+      pick: {
+        symbol: sig.symbol,
+        name: sig.symbol,
+        chainId,
+        tokenAddress,
+        pairAddress: tokenAddress,
+        dexId: 'dex',
+        source: 'DEX_BOOM_MEME',
+        safetyScore: 75,
+        liquidityUsd: 0,
+        priceUsd: Number(sig.price),
+        change5mPct: 0,
+        change1hPct: 0,
+        change24hPct: 0,
+        volume24hUsd: 0,
+        buys1h: 0,
+        sells1h: 0,
+        ageHours: 1,
+        mcapUsd: null,
+        isOnCentralizedHint: false,
+        riskFlags: [],
+        trustWalletSwapUrl: twLinks.trustWalletDappUrl,
+        dexScreenerUrl: twLinks.dexScreenerUrl,
+      },
+    });
+    await c.env.DB.prepare(`UPDATE signals SET status = ? WHERE id = ?`)
+      .bind(sniperRes.ok ? 'EXECUTED' : 'FAILED', sig.id)
+      .run();
+    invalidateLiveTicksCache(c.env.DB, user.id);
+    if (!sniperRes.ok) {
+      return c.json({ ok: false, error: sniperRes.reason || 'اجرای اسنایپر ناموفق بود.', signalId: sig.id }, 400);
+    }
+    return c.json({ ok: true, signalId: sig.id, tradeId: sniperRes.tradeId, kind: 'SNIPER' });
+  }
+
+  const parsed = parseDollarinoSignal(sig.raw_text) ?? {
+    symbol: sig.symbol,
+    direction: sig.direction,
+    timeframe: sig.timeframe as Timeframe,
+    price: sig.price,
+    stopLoss: sig.stop_loss,
+    leverage: Number(sig.leverage || 5),
+    tp1: sig.tp1,
+    tp2: sig.tp2 ?? undefined,
+    tp3: sig.tp3 ?? undefined,
+    slPct: sig.sl_pct ?? undefined,
+    tp1Pct: sig.tp1_pct ?? undefined,
+    tp2Pct: sig.tp2_pct ?? undefined,
+    tp3Pct: sig.tp3_pct ?? undefined,
+  };
+
+  const claim = await c.env.DB.prepare(
+    `UPDATE signals SET status = 'CONFIRMING' WHERE id = ? AND user_id = ? AND status IN ('PENDING_CONFIRM', 'NEW')`
+  ).bind(sig.id, user.id).run();
+  if (!claim.meta?.changes || claim.meta.changes < 1) {
+    return c.json({ ok: false, error: 'این سیگنال قبلاً پردازش شده است.' }, 409);
+  }
+
+  const execRes = await executeSignalForUser(c.env, user.id, parsed, {
+    signalId: sig.id,
+    strategyKey: sig.source || 'manual_confirm',
+    forceBypassState: true,
+    manualConfirmed: true,
+  });
+
+  await c.env.DB.prepare(`UPDATE signals SET status = ? WHERE id = ?`)
+    .bind(execRes.ok ? 'EXECUTED' : 'FAILED', sig.id)
+    .run();
+  invalidateLiveTicksCache(c.env.DB, user.id);
+
+  if (!execRes.ok) {
+    return c.json({ ok: false, error: execRes.error || 'اجرای معامله ناموفق بود.', signalId: sig.id }, 400);
+  }
+  return c.json({ ok: true, signalId: sig.id, tradeId: execRes.tradeId, kind: 'TRADE' });
+});
+
+tradingRoutes.post('/signals/:id/dismiss', async (c) => {
+  const user = c.get('user');
+  const sigId = c.req.param('id');
+  const upd = await c.env.DB.prepare(
+    `UPDATE signals SET status = 'DISMISSED' WHERE id = ? AND user_id = ? AND status IN ('PENDING_CONFIRM', 'NEW')`
+  )
+    .bind(sigId, user.id)
+    .run();
+  if (!upd.meta?.changes || upd.meta.changes < 1) {
+    return c.json({ ok: false, error: 'سیگنال قابل رد کردن پیدا نشد.' }, 404);
+  }
+  invalidateLiveTicksCache(c.env.DB, user.id);
+  return c.json({ ok: true, signalId: sigId, status: 'DISMISSED' });
 });
 
 tradingRoutes.get('/market/klines', async (c) => {
@@ -3699,13 +4740,14 @@ tradingRoutes.post('/ai-agent/run', async (c) => {
     adapter.getOrderBook(symbol, 15).catch(() => ({ bids: [], asks: [] })),
     adapter.getMarket24h(symbol).catch(() => null),
     c.env.DB.prepare(
-      `SELECT id, direction, entry_price, current_stop_loss, tp1, remaining_quantity, margin_used, realized_pnl, mode FROM trades WHERE user_id = ? AND symbol = ? AND status = 'OPEN' LIMIT 1`
+      `SELECT id, direction, entry_price, current_stop_loss, tp1, initial_quantity, remaining_quantity, margin_used, realized_pnl, mode FROM trades WHERE user_id = ? AND symbol = ? AND status = 'OPEN' LIMIT 1`
     ).bind(user.id, symbol).first<{
       id: string;
       direction: Direction;
       entry_price: string;
       current_stop_loss: string;
       tp1: string;
+      initial_quantity?: string;
       remaining_quantity: string;
       margin_used: string;
       realized_pnl: string;
@@ -3781,23 +4823,39 @@ tradingRoutes.post('/ai-agent/run', async (c) => {
     decision
   );
 
-  let executed: { ok: boolean; tradeId?: string; error?: string; closed?: boolean } | null = null;
+  let executed: { ok: boolean; tradeId?: string; error?: string; closed?: boolean; pendingConfirm?: boolean } | null = null;
   if (body.executeIfSignal) {
+    const onboardingGate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+    if (!onboardingGate.ok) {
+      return c.json({ ok: false, error: onboardingGate.error, code: onboardingGate.code, decision }, 403);
+    }
     if (decision.action === 'CLOSE' && openOnSymbol) {
-      const cls = await adapter.closePositionPartialOrFull(symbol, openOnSymbol.direction, openOnSymbol.remaining_quantity, `ai_manual_exit_${Date.now()}`);
-      const exitPx = Number(cls.filledPrice);
-      const entryPx = Number(openOnSymbol.entry_price);
-      const qty = Number(openOnSymbol.remaining_quantity);
-      const pnl = openOnSymbol.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
-      const totalRealized = Number(openOnSymbol.realized_pnl) + pnl - Number(cls.fee);
-      if (openOnSymbol.mode === 'PAPER') {
-        const restored = Number(cfg.paper_balance) + Number(openOnSymbol.margin_used) + pnl - Number(cls.fee);
-        await c.env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?').bind(restored.toFixed(2), user.id).run();
-      }
-      await c.env.DB.prepare(
-        `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'AI_EXIT', closed_at = datetime('now') WHERE id = ?`
-      ).bind(cls.filledPrice, totalRealized.toFixed(4), openOnSymbol.id).run();
-      executed = { ok: true, tradeId: openOnSymbol.id, closed: true };
+      await runWithUserExecutionLock(user.id, async () => {
+        const cls = await adapter.closePositionPartialOrFull(symbol, openOnSymbol.direction, openOnSymbol.remaining_quantity, `ai_manual_exit_${Date.now()}`);
+        const exitPx = Number(cls.filledPrice);
+        const entryPx = Number(openOnSymbol.entry_price);
+        const qty = Number(openOnSymbol.remaining_quantity);
+        const pnl = openOnSymbol.direction === 'LONG' ? (exitPx - entryPx) * qty : (entryPx - exitPx) * qty;
+        const totalRealized = Number(openOnSymbol.realized_pnl) + pnl - Number(cls.fee);
+        const closeUpd = await c.env.DB.prepare(
+          `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, exit_reason = 'AI_EXIT', closed_at = datetime('now') WHERE id = ? AND status = 'OPEN'`
+        ).bind(cls.filledPrice, totalRealized.toFixed(4), openOnSymbol.id).run();
+        if (closeUpd.meta?.changes && closeUpd.meta.changes >= 1) {
+          if (openOnSymbol.mode === 'PAPER') {
+            const remMargin = Number(openOnSymbol.margin_used) * (qty / Math.max(1e-9, Number(openOnSymbol.initial_quantity || qty)));
+            const restored = await atomicCreditPaperBalance(c.env.DB, user.id, remMargin + pnl - Number(cls.fee));
+            await recordPaperWalletLedger(c.env.DB, {
+              userId: user.id,
+              eventType: 'AI_EXIT',
+              amountUsd: pnl - Number(cls.fee),
+              balanceAfter: restored,
+              note: `بستن توسط AI برای ${symbol}`,
+            });
+          }
+          invalidateLiveTicksCache(c.env.DB, user.id);
+          executed = { ok: true, tradeId: openOnSymbol.id, closed: true };
+        }
+      });
     } else if ((decision.action === 'LONG' || decision.action === 'SHORT') && decision.confidence >= (cfg.ai_min_confidence ?? 65)) {
       const sig = {
         symbol,
@@ -3805,7 +4863,7 @@ tradingRoutes.post('/ai-agent/run', async (c) => {
         timeframe,
         price: String(decision.entry),
         stopLoss: String(decision.stopLoss),
-        leverage: decision.leverage,
+        leverage: cfg.market_type === 'SPOT' ? 1 : decision.leverage,
         tp1: String(decision.tp1),
         tp2: String(decision.tp2),
         tp3: String(decision.tp3),
@@ -3818,15 +4876,26 @@ tradingRoutes.post('/ai-agent/run', async (c) => {
          VALUES (?, ?, 'ai_agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW')`
       ).bind(sigId, user.id, sig.symbol, sig.direction, sig.timeframe, sig.price, sig.stopLoss, sig.leverage, sig.tp1, sig.tp2, sig.tp3, formatDollarinoSignal(sig)).run();
 
-      executed = await executeSignalForUser(c.env, user.id, sig, {
+      const execRes = await executeSignalForUser(c.env, user.id, sig, {
         signalId: sigId,
         forceBypassState: true,
         strategyKey: 'ai_autonomous_agent',
         aiConfidence: decision.confidence,
         aiReasoning: decision.thesis,
+        marketType: cfg.market_type ?? 'FUTURES',
       });
-      if (executed.ok) {
+      const errStr = 'error' in execRes ? String(execRes.error || '') : '';
+      const pendingConfirm = !execRes.ok && errStr.startsWith('MANUAL_CONFIRM_REQUIRED');
+      executed = {
+        ok: Boolean(execRes.ok),
+        tradeId: 'tradeId' in execRes ? execRes.tradeId : undefined,
+        error: errStr || undefined,
+        pendingConfirm,
+      };
+      if (execRes.ok) {
         await c.env.DB.prepare(`UPDATE signals SET status = 'EXECUTED' WHERE id = ?`).bind(sigId).run();
+      } else if (pendingConfirm) {
+        await c.env.DB.prepare(`UPDATE signals SET status = 'PENDING_CONFIRM' WHERE id = ?`).bind(sigId).run();
       }
     }
   }
@@ -4094,7 +5163,7 @@ tradingRoutes.post('/cards/issue', async (c) => {
 
   const cardId = `DLR-${randomId('').slice(0, 10).toUpperCase()}`;
   const issuedAt = new Date().toISOString();
-  const cardSecret = c.env.SESSION_JWT_SECRET || c.env.MASTER_ENCRYPTION_KEY || 'dollarino-card-hmac-secret';
+  const cardSecret = resolveCardHmacSecret(c.env);
 
   const canonical = buildVerifiedCardCanonicalPayload({
     id: cardId,
@@ -4662,6 +5731,7 @@ tradingRoutes.post('/ai-scan-now', async (c) => {
 
         let signalId: string | null = null;
         let executed = false;
+        let pendingConfirm = false;
         let executeNote = '';
 
         if (decision.ok && (decision.action === 'LONG' || decision.action === 'SHORT')) {
@@ -4707,9 +5777,17 @@ tradingRoutes.post('/ai-scan-now', async (c) => {
               marketType: cfg?.market_type ?? 'FUTURES',
             }).catch((e) => ({ ok: false, error: e instanceof Error ? e.message : 'Execution skipped' }));
             executed = Boolean(execRes.ok);
-            executeNote = ('error' in execRes ? execRes.error : '') || ('tradeId' in execRes && execRes.tradeId ? `Trade #${execRes.tradeId}` : '');
+            const errStr = 'error' in execRes ? String(execRes.error || '') : '';
+            pendingConfirm = !executed && errStr.startsWith('MANUAL_CONFIRM_REQUIRED');
+            executeNote = pendingConfirm
+              ? 'در صف تایید دستی شما قرار گرفت'
+              : errStr || ('tradeId' in execRes && execRes.tradeId ? `Trade #${execRes.tradeId}` : '');
             if (executed) {
               await c.env.DB.prepare(`UPDATE signals SET status = 'EXECUTED' WHERE id = ?`).bind(signalId).run().catch(() => {});
+              invalidateLiveTicksCache(c.env.DB, user.id);
+            } else if (pendingConfirm) {
+              await c.env.DB.prepare(`UPDATE signals SET status = 'PENDING_CONFIRM' WHERE id = ?`).bind(signalId).run().catch(() => {});
+              invalidateLiveTicksCache(c.env.DB, user.id);
             }
           }
         }
@@ -4729,6 +5807,7 @@ tradingRoutes.post('/ai-scan-now', async (c) => {
           timeframe: tf,
           signalId,
           executed,
+          pendingConfirm,
           executeNote,
           ...decision,
         };
@@ -4867,5 +5946,83 @@ tradingRoutes.delete('/notes/:id', async (c) => {
   await c.env.DB.prepare(`DELETE FROM account_notes WHERE id = ? AND user_id = ?`).bind(id, user.id).run();
   return c.json({ ok: true });
 });
+
+// =========================================================================
+// Institutional-Grade Multi-Engine Trade Reports & Export (CSV / JSON)
+// =========================================================================
+
+tradingRoutes.get('/reports', async (c) => {
+  const user = c.get('user');
+  const modeQ = String(c.req.query('mode') || '').toUpperCase();
+  const cfgModeRow =
+    modeQ === 'PAPER' || modeQ === 'LIVE' || modeQ === 'ALL'
+      ? null
+      : await c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+          .bind(user.id)
+          .first<{ trading_mode: string }>()
+          .catch(() => null);
+
+  const resolvedMode: ReportModeFilter =
+    modeQ === 'LIVE' || modeQ === 'PAPER' || modeQ === 'ALL'
+      ? (modeQ as ReportModeFilter)
+      : cfgModeRow?.trading_mode === 'LIVE'
+        ? 'LIVE'
+        : 'PAPER';
+
+  const engineQ = String(c.req.query('engine') || 'ALL').toLowerCase();
+  const periodQ = String(c.req.query('period') || 'ALL').toUpperCase();
+  const statusQ = String(c.req.query('status') || 'CLOSED').toUpperCase();
+  const directionQ = String(c.req.query('direction') || 'ALL').toUpperCase();
+  const symbolQ = String(c.req.query('symbol') || '').trim();
+  const limitQ = Number(c.req.query('limit') || 300);
+
+  const report = await buildComprehensiveTradeReport(c.env, user.id, {
+    mode: resolvedMode,
+    engine: (['futures', 'spot', 'dex', 'sniper', 'copy'].includes(engineQ) ? engineQ : 'ALL') as ReportEngineFilter,
+    period: (['24H', '7D', '30D', '90D', 'ALL'].includes(periodQ) ? periodQ : 'ALL') as ReportPeriod,
+    status: (['CLOSED', 'OPEN', 'ALL'].includes(statusQ) ? statusQ : 'CLOSED') as ReportStatusFilter,
+    direction: directionQ === 'LONG' || directionQ === 'SHORT' ? directionQ : 'ALL',
+    symbol: symbolQ || undefined,
+    limit: Number.isFinite(limitQ) ? limitQ : 300,
+  });
+  return c.json({ ok: true, report });
+});
+
+tradingRoutes.get('/reports/export', async (c) => {
+  const user = c.get('user');
+  const format = String(c.req.query('format') || 'csv').toLowerCase();
+  const modeQ = String(c.req.query('mode') || 'PAPER').toUpperCase();
+  const engineQ = String(c.req.query('engine') || 'ALL').toLowerCase();
+  const periodQ = String(c.req.query('period') || 'ALL').toUpperCase();
+  const statusQ = String(c.req.query('status') || 'CLOSED').toUpperCase();
+
+  const report = await buildComprehensiveTradeReport(c.env, user.id, {
+    mode: (['PAPER', 'LIVE', 'ALL'].includes(modeQ) ? modeQ : 'PAPER') as ReportModeFilter,
+    engine: (['futures', 'spot', 'dex', 'sniper', 'copy'].includes(engineQ) ? engineQ : 'ALL') as ReportEngineFilter,
+    period: (['24H', '7D', '30D', '90D', 'ALL'].includes(periodQ) ? periodQ : 'ALL') as ReportPeriod,
+    status: (['CLOSED', 'OPEN', 'ALL'].includes(statusQ) ? statusQ : 'CLOSED') as ReportStatusFilter,
+    symbol: String(c.req.query('symbol') || '').trim() || undefined,
+    limit: 500,
+  });
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  if (format === 'json') {
+    return new Response(JSON.stringify({ ok: true, report }, null, 2), {
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="dollarino-trade-report-${stamp}.json"`,
+      },
+    });
+  }
+
+  const csv = tradeReportToCsv(report);
+  return new Response(csv, {
+    headers: {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="dollarino-trade-report-${stamp}.csv"`,
+    },
+  });
+});
+
 
 

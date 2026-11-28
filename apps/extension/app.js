@@ -183,7 +183,32 @@
     } catch { /* ignore */ }
   }
 
+  function isSafeApiUrl(raw) {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.username || u.password) return false;
+      if (u.protocol === 'https:') return Boolean(u.hostname);
+      if (u.protocol === 'http:') return u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function isSafeExternalUrl(raw) {
+    try {
+      const u = new URL(String(raw || '').trim());
+      return ['https:', 'http:', 'tg:', 'trust:', 'tonkeeper:', 'phantom:', 'mailto:'].includes(u.protocol);
+    } catch {
+      return false;
+    }
+  }
+
   function openExternalUrl(url) {
+    if (!isSafeExternalUrl(url)) {
+      setToast('آدرس نامعتبر یا غیرمجاز است', 'err');
+      return;
+    }
     try {
       if (ext?.tabs?.create) {
         ext.tabs.create({ url });
@@ -951,7 +976,7 @@
     // Unified Open Positions across all 4 sources
     const posRows = [
       ...openTrades.map((t) => ({
-        kind: 'CEX',
+        kind: 'FUTURES',
         id: t.id,
         symbol: t.symbol,
         dir: t.direction,
@@ -1648,7 +1673,12 @@
     }
 
     if (action === 'set-api-preset') {
-      state.apiBase = btn.dataset.url || DEFAULT_BASE;
+      const nextUrl = btn.dataset.url || DEFAULT_BASE;
+      if (!isSafeApiUrl(nextUrl)) {
+        setToast('آدرس سرور نامعتبر است (فقط HTTPS یا localhost مجاز است)', 'err');
+        return;
+      }
+      state.apiBase = nextUrl.replace(/\/$/, '');
       await storageSet({ apiBase: state.apiBase });
       await loadPublicMeta();
       setToast(`سرور: ${state.apiBase}`, 'ok');
@@ -1658,12 +1688,14 @@
 
     if (action === 'save-api-base') {
       const val = document.getElementById('dlr-api-base-input')?.value?.trim();
-      if (val && /^https?:\/\//i.test(val)) {
-        state.apiBase = val.replace(/\/$/, '');
+      if (val && isSafeApiUrl(val)) {
+        state.apiBase = new URL(val).origin;
         await storageSet({ apiBase: state.apiBase });
         await loadPublicMeta();
         setToast(`سرور ذخیره شد: ${state.apiBase}`, 'ok');
         render();
+      } else {
+        setToast('آدرس سرور نامعتبر است (فقط HTTPS یا localhost مجاز است)', 'err');
       }
       return;
     }
@@ -2037,7 +2069,9 @@
   // ---------- Boot ----------
   async function boot() {
     const stored = await storageGet(['apiBase', 'authToken', 'extKey', 'theme']);
-    if (stored.apiBase) state.apiBase = stored.apiBase;
+    if (stored.apiBase && isSafeApiUrl(stored.apiBase)) {
+      state.apiBase = new URL(stored.apiBase).origin;
+    }
     if (stored.authToken) state.authToken = stored.authToken;
     if (stored.extKey) state.extKey = stored.extKey;
     applyTheme(stored.theme || 'paper');

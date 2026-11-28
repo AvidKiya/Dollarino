@@ -31,7 +31,12 @@ import {
 } from '../dex/perp-dex.js';
 import type { AuthUser, Env } from '../env.js';
 import { enforceRateLimit } from '../security.js';
-import { checkLiveFeeEnforcement } from '../services/server-fee.js';
+import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
+import { atomicCreditPaperBalance, atomicDebitPaperBalance, recordPaperWalletLedger, runWithUserExecutionLock } from '../services/paper-wallet.js';
+import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
+import { invalidateLiveTicksCache } from './trading.js';
+import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
+import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { isValidEvm, isValidSolana } from './trustwallet.js';
 
 export const dexRoutes = new Hono<{ Bindings: Env; Variables: { user: AuthUser } }>();
@@ -378,49 +383,62 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
   const normalizedChain = normalizeDexChainId(body.chainId);
   const slUsd = Number((entryPx * (1 - slPct / 100)).toPrecision(6));
   const tp1Usd = Number((entryPx * (1 + tpPct / 100)).toPrecision(6));
-  const tokenQty = amountUsd / entryPx;
+  // Reflect 0.30% realistic DEX swap LP fee + slippage inside received token units
+  const swapFeeRate = 0.003;
+  const tokenQty = (amountUsd * (1 - swapFeeRate)) / entryPx;
   const id = randomId('dext');
   const twLinks = buildTrustWalletSwapLinks(normalizedChain, body.tokenAddress);
 
   if (mode === 'PAPER') {
-    if (paperBal < amountUsd) {
-      return c.json(
-        { error: `موجودی کیف‌پول دمو ($${paperBal.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.` },
-        400
-      );
+    const paperRes = await runWithUserExecutionLock(user.id, async () => {
+      const debit = await atomicDebitPaperBalance(c.env.DB, user.id, amountUsd);
+      if (!debit.ok) {
+        return {
+          ok: false as const,
+          error: `موجودی کیف‌پول دمو ($${debit.balanceAfter.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.`,
+        };
+      }
+      try {
+        await c.env.DB.prepare(
+          `INSERT INTO dex_trades (
+            id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
+            direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, 'PAPER_SIMULATOR', ?, 'OPEN', ?)`
+        ).bind(
+          id,
+          user.id,
+          normalizedChain,
+          dexId,
+          pairAddr,
+          body.tokenAddress,
+          resolvedSymbol.toUpperCase(),
+          body.quoteSymbol || 'USDT',
+          amountUsd,
+          tokenQty,
+          entryPx,
+          entryPx,
+          slUsd,
+          tp1Usd,
+          `PAPER_${id}`,
+          `خرید مستقیم سایت (کارمزد شبیه‌سازی DEX 0.3% · TP +${tpPct}% / SL -${slPct}%)`
+        ).run();
+        await recordPaperWalletLedger(c.env.DB, {
+          userId: user.id,
+          eventType: 'DEX_OPEN',
+          amountUsd: -round2(amountUsd),
+          balanceAfter: debit.balanceAfter,
+          note: `خرید دمو DEX ${resolvedSymbol.toUpperCase()} ($${round2(amountUsd)})`,
+        });
+        invalidateLiveTicksCache(c.env.DB, user.id);
+        return { ok: true as const };
+      } catch (err) {
+        await atomicCreditPaperBalance(c.env.DB, user.id, amountUsd).catch(() => {});
+        throw err;
+      }
+    });
+    if (!paperRes.ok) {
+      return c.json({ error: paperRes.error }, 400);
     }
-    const nextBal = round2(Math.max(0, paperBal - amountUsd));
-    await c.env.DB.batch([
-      c.env.DB.prepare(
-        `UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
-      ).bind(String(nextBal), user.id),
-      c.env.DB.prepare(
-        `INSERT INTO dex_trades (
-          id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
-          direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, 'PAPER_SIMULATOR', ?, 'OPEN', ?)`
-      ).bind(
-        id,
-        user.id,
-        normalizedChain,
-        dexId,
-        pairAddr,
-        body.tokenAddress,
-        resolvedSymbol.toUpperCase(),
-        body.quoteSymbol || 'USDT',
-        amountUsd,
-        tokenQty,
-        entryPx,
-        slUsd,
-        tp1Usd,
-        `paper_${id}`,
-        `خرید مستقیم سایت (تنظیمات از پیش تعیین‌شده · TP +${tpPct}% / SL -${slPct}%)`
-      ),
-      c.env.DB.prepare(
-        `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-         VALUES (?, ?, 'PAPER', 'DEX_OPEN', ?, ?, ?)`
-      ).bind(randomId('wl'), user.id, -round2(amountUsd), nextBal, `خرید دمو DEX ${resolvedSymbol.toUpperCase()} ($${round2(amountUsd)})`),
-    ]);
 
     return c.json({
       ok: true,
@@ -438,7 +456,15 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
     });
   }
 
-  // LIVE Mode: require fee check + either signed txHash or connected wallet confirmation
+  // LIVE Mode: require onboarding acceptance + verified identity + fee check + connected wallet
+  const gate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+  if (!gate.ok) {
+    return c.json({ error: gate.error, code: gate.code }, 403);
+  }
+  const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+  if (!liveVer.ok) {
+    return c.json({ error: liveVer.errorFa, code: liveVer.code, verification: liveVer.status }, 403);
+  }
   const feeCheck = await checkLiveFeeEnforcement(c.env.DB, user.id);
   if (!feeCheck.allowed) {
     return c.json(
@@ -471,8 +497,8 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
     await c.env.DB.prepare(
       `INSERT INTO dex_trades (
         id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
-        direction, amount_usd, token_qty, entry_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+        direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
     ).bind(
       id,
       user.id,
@@ -485,12 +511,15 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
       amountUsd,
       tokenQty,
       entryPx,
+      entryPx,
       slUsd,
       tp1Usd,
       walletAddr || null,
       body.txHash.trim(),
       `خرید مستقیم آن‌چین با تنظیمات سایت (TP +${tpPct}% / SL -${slPct}%)`
     ).run();
+
+    invalidateLiveTicksCache(c.env.DB, user.id);
 
     return c.json({
       ok: true,
@@ -631,6 +660,16 @@ dexRoutes.post('/perp-connect', requireAuth, async (c) => {
 
 dexRoutes.post('/perp-order', requireAuth, async (c) => {
   const user = c.get('user');
+  const modeRow = await c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+    .bind(user.id)
+    .first<{ trading_mode: string }>()
+    .catch(() => null);
+  if (modeRow?.trading_mode === 'LIVE') {
+    const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+    if (!liveVer.ok) {
+      return c.json({ error: liveVer.errorFa, code: liveVer.code, verification: liveVer.status }, 403);
+    }
+  }
   const feeCheck = await checkLiveFeeEnforcement(c.env.DB, user.id);
   if (!feeCheck.allowed) {
     return c.json({
@@ -669,6 +708,7 @@ dexRoutes.post('/perp-order', requireAuth, async (c) => {
     tpPrice: body.tpPrice,
     slPrice: body.slPrice,
   });
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({
     ...res,
     dappRedirectUrl: res.dappLink.trustWalletDappUrl,
@@ -802,7 +842,17 @@ dexRoutes.post('/build-swap-tx', requireAuth, async (c) => {
     return c.json({ error: 'شبکه (chainId) و آدرس توکن مقصد الزامی هستند.' }, 400);
   }
 
-  // Enforce fee check for live swaps
+  // Enforce fee & live account verification checks for LIVE swaps
+  const modeRow = await c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+    .bind(user.id)
+    .first<{ trading_mode: string }>()
+    .catch(() => null);
+  if (modeRow?.trading_mode === 'LIVE') {
+    const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+    if (!liveVer.ok) {
+      return c.json({ error: liveVer.errorFa, code: liveVer.code, verification: liveVer.status }, 403);
+    }
+  }
   const feeCheck = await checkLiveFeeEnforcement(c.env.DB, user.id);
   if (!feeCheck.allowed) {
     return c.json({ error: feeCheck.reasonFa || 'تسویه کارمزد ۳٪ معوق لازم است.', code: 'FEE_SETTLEMENT_REQUIRED' }, 402);
@@ -953,8 +1003,10 @@ dexRoutes.post('/build-swap-tx', requireAuth, async (c) => {
 dexRoutes.post('/perp-orders/:id/close', requireAuth, async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
-  const row = await c.env.DB.prepare(
-    `SELECT id, venue, symbol, side, leverage, margin_usd, entry_price, execution_kind, status
+
+  // Pre-fetch candidate ticker outside user lock so network latency does not hold the lock
+  const preRow = await c.env.DB.prepare(
+    `SELECT id, venue, symbol, side, leverage, margin_usd, entry_price, exit_price, pnl_usd, execution_kind, status
      FROM perp_dex_orders WHERE id = ? AND user_id = ? LIMIT 1`
   )
     .bind(id, user.id)
@@ -966,33 +1018,146 @@ dexRoutes.post('/perp-orders/:id/close', requireAuth, async (c) => {
       leverage: number;
       margin_usd: number;
       entry_price: number;
+      exit_price: number | null;
+      pnl_usd: number | null;
       execution_kind: string;
       status: string;
     }>();
-  if (!row) return c.json({ error: 'سفارش یا پوزیشن Perp DEX یافت نشد.' }, 404);
-  if (row.status === 'CLOSED' || row.status === 'CANCELLED') {
-    return c.json({ ok: true, id, status: row.status });
-  }
-
-  let exchangeCloseNote = '[بسته‌شده توسط کاربر]';
-  let closedOnExchange = false;
-  if (row.venue === 'hyperliquid' && row.execution_kind === 'HYPERLIQUID_AGENT_LIVE') {
-    const res = await executeHyperliquidReduceOnlyClose(c.env, user.id, {
-      symbol: row.symbol,
-      side: row.side,
-      marginUsd: row.margin_usd,
-      leverage: row.leverage,
-      entryPrice: row.entry_price,
+  if (!preRow) return c.json({ error: 'سفارش یا پوزیشن Perp DEX یافت نشد.' }, 404);
+  if (preRow.status === 'CLOSED' || preRow.status === 'CANCELLED') {
+    return c.json({
+      ok: true,
+      id,
+      status: preRow.status,
+      exitPrice: preRow.exit_price ?? preRow.entry_price,
+      pnlUsd: preRow.pnl_usd ?? 0,
     });
-    closedOnExchange = res.closedOnExchange;
-    exchangeCloseNote = `[بسته‌شده توسط کاربر: ${res.note}]`;
   }
 
-  await c.env.DB.prepare(
-    `UPDATE perp_dex_orders SET status = 'CLOSED', note = COALESCE(note, '') || ' ' || ? WHERE id = ? AND user_id = ?`
-  )
-    .bind(exchangeCloseNote, id, user.id)
-    .run();
-  return c.json({ ok: true, id, status: 'CLOSED', symbol: row.symbol, closedOnExchange, note: exchangeCloseNote });
+  let fetchedExitPrice = Number(preRow.entry_price || 0);
+  try {
+    const base = String(preRow.symbol || '').replace(/-PERP$/i, '').toUpperCase();
+    const symPair = base.endsWith('USDT') ? base : `${base}USDT`;
+    const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
+    const pxStr = await Promise.race([
+      adapter.getTickerPrice(symPair).catch(() => '0'),
+      new Promise<string>((r) => setTimeout(() => r('0'), 1500)),
+    ]);
+    const px = Number(pxStr || 0);
+    if (Number.isFinite(px) && px > 0) fetchedExitPrice = px;
+  } catch {
+    // Fallback to entry price if offline
+  }
+
+  const result = await runWithUserExecutionLock(user.id, async () => {
+    const row = await c.env.DB.prepare(
+      `SELECT id, venue, symbol, side, leverage, margin_usd, entry_price, exit_price, pnl_usd, execution_kind, status
+       FROM perp_dex_orders WHERE id = ? AND user_id = ? LIMIT 1`
+    )
+      .bind(id, user.id)
+      .first<typeof preRow>();
+    if (!row) return { status: 'NOT_FOUND' as const };
+    if (row.status === 'CLOSED' || row.status === 'CANCELLED') {
+      return {
+        status: 'ALREADY_CLOSED' as const,
+        rowStatus: row.status,
+        exitPrice: row.exit_price ?? row.entry_price,
+        pnlUsd: row.pnl_usd ?? 0,
+      };
+    }
+
+    let exchangeCloseNote = '[بسته‌شده توسط کاربر]';
+    let closedOnExchange = false;
+    let exitPrice = fetchedExitPrice;
+    if (row.venue === 'hyperliquid' && row.execution_kind === 'HYPERLIQUID_AGENT_LIVE') {
+      const res = await executeHyperliquidReduceOnlyClose(c.env, user.id, {
+        symbol: row.symbol,
+        side: row.side,
+        marginUsd: row.margin_usd,
+        leverage: row.leverage,
+        entryPrice: row.entry_price,
+      });
+      closedOnExchange = res.closedOnExchange;
+      if (res.markPrice && res.markPrice > 0) exitPrice = res.markPrice;
+      exchangeCloseNote = `[بسته‌شده توسط کاربر: ${res.note}]`;
+    }
+
+    const dirMult = row.side === 'SHORT' ? -1 : 1;
+    const pnlUsd =
+      row.entry_price > 0 && exitPrice > 0
+        ? round2(Number(row.margin_usd || 0) * ((exitPrice - row.entry_price) / row.entry_price) * dirMult * Math.max(1, Number(row.leverage || 1)))
+        : 0;
+
+    const upd = await c.env.DB.prepare(
+      `UPDATE perp_dex_orders
+       SET status = 'CLOSED',
+           exit_price = ?,
+           pnl_usd = ?,
+           closed_at = datetime('now'),
+           note = COALESCE(note, '') || ' ' || ?
+       WHERE id = ? AND user_id = ? AND status NOT IN ('CLOSED', 'CANCELLED')`
+    )
+      .bind(exitPrice, pnlUsd, exchangeCloseNote, id, user.id)
+      .run();
+
+    if (!upd.meta?.changes || upd.meta.changes < 1) {
+      return {
+        status: 'ALREADY_CLOSED' as const,
+        rowStatus: 'CLOSED',
+        exitPrice,
+        pnlUsd,
+      };
+    }
+
+    const isPaperPerp = row.execution_kind === 'PAPER' || row.execution_kind === 'PAPER_SIMULATOR';
+    if (!isPaperPerp && pnlUsd > 0) {
+      await recordProfitShareServerFee(c.env.DB, {
+        userId: user.id,
+        tradeId: row.id,
+        source: 'PERP_LIVE',
+        symbol: row.symbol,
+        mode: 'LIVE',
+        realizedPnlUsd: pnlUsd,
+        tradeAmountUsd: Number(row.margin_usd || 0) * Math.max(1, Number(row.leverage || 1)),
+        note: `بستن پوزیشن Perp DEX (${row.venue})`,
+      }).catch(() => {});
+    }
+
+    invalidateLiveTicksCache(c.env.DB, user.id);
+
+    return {
+      status: 'CLOSED_NOW' as const,
+      symbol: row.symbol,
+      exitPrice,
+      pnlUsd,
+      closedOnExchange,
+      note: exchangeCloseNote,
+    };
+  });
+
+  if (result.status === 'NOT_FOUND') {
+    return c.json({ error: 'سفارش یا پوزیشن Perp DEX یافت نشد.' }, 404);
+  }
+  if (result.status === 'ALREADY_CLOSED') {
+    return c.json({
+      ok: true,
+      id,
+      status: result.rowStatus,
+      alreadyClosed: true,
+      exitPrice: result.exitPrice,
+      pnlUsd: result.pnlUsd,
+    });
+  }
+
+  return c.json({
+    ok: true,
+    id,
+    status: 'CLOSED',
+    symbol: result.symbol,
+    exitPrice: result.exitPrice,
+    pnlUsd: result.pnlUsd,
+    closedOnExchange: result.closedOnExchange,
+    note: result.note,
+  });
 });
 

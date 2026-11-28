@@ -57,10 +57,16 @@ function storageSet(obj) {
 
 function buildSimpleUrl(rawBase) {
   const clean = (rawBase || DEFAULT_SITE).trim().replace(/\/+$/, '');
-  const u = new URL(clean.startsWith('http') ? clean : `https://${clean}`);
-  u.searchParams.set('ui_mode', 'simple');
-  u.searchParams.set('embed', 'sidepanel');
-  return u.toString();
+  const u = new URL(/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) ? clean : `https://${clean}`);
+  const isHttps = u.protocol === 'https:';
+  const isLocalHttp = u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
+  if ((!isHttps && !isLocalHttp) || !u.hostname || u.username || u.password) {
+    throw new Error('Unsafe sidepanel URL');
+  }
+  const safe = new URL(u.origin);
+  safe.searchParams.set('ui_mode', 'simple');
+  safe.searchParams.set('embed', 'sidepanel');
+  return safe.toString();
 }
 
 function loadSite(rawBase) {

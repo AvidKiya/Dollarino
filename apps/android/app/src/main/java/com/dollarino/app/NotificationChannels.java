@@ -122,8 +122,11 @@ public final class NotificationChannels {
         intent.setAction(Intent.ACTION_VIEW);
         intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         if (!TextUtils.isEmpty(deepLink)) {
-            intent.setData(Uri.parse(deepLink));
-            intent.putExtra(MainActivity.EXTRA_DEEP_LINK, deepLink);
+            Uri parsed = Uri.parse(deepLink.trim());
+            if ("dollarino".equalsIgnoreCase(parsed.getScheme())) {
+                intent.setData(parsed);
+                intent.putExtra(MainActivity.EXTRA_DEEP_LINK, deepLink.trim());
+            }
         }
 
         int requestCode = Math.abs(notificationId.hashCode());

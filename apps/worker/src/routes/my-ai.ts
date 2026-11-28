@@ -12,8 +12,10 @@ import { requireAuth, type AppVariables } from '../auth.js';
 import { randomId } from '../crypto.js';
 import { toggleTradingEngine } from '../engine/exclusive-engine.js';
 import { logAudit } from '../engine/executor.js';
+import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import type { Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
+import { normalizeCanonicalSymbol } from '../exchanges/markets.js';
 import { resolveUserEntitlement } from './subscriptions.js';
 
 export interface TrainedAIRules {
@@ -64,11 +66,22 @@ function parseRulesJson(raw: string | null | undefined): TrainedAIRules {
   }
 }
 
+function normalizeDigitsToEn(input: string): string {
+  const persian = '۰۱۲۳۴۵۶۷۸۹';
+  const arabic = '٠١٢٣٤٥٦٧٨٩';
+  return input
+    .replace(/[۰-۹]/g, (d) => String(persian.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String(arabic.indexOf(d)))
+    .replace(/٫/g, '.')
+    .replace(/،/g, ',');
+}
+
 export function extractRulesFromConversation(message: string, current: TrainedAIRules): {
   next: TrainedAIRules;
   learnedHighlights: string[];
 } {
-  const txt = message.trim();
+  const rawTrimmed = message.trim();
+  const txt = normalizeDigitsToEn(rawTrimmed);
   const lower = txt.toLowerCase();
   const next: TrainedAIRules = {
     ...current,
@@ -78,15 +91,15 @@ export function extractRulesFromConversation(message: string, current: TrainedAI
   };
   const highlights: string[] = [];
 
-  // Timeframe extraction (Persian & English)
+  // Timeframe extraction (Persian & English, after Persian digit normalization)
   const tfMatches: Array<[RegExp, Timeframe]> = [
-    [/(?:\b1m\b|یک\s*دقیق|1\s*دقیق)/i, '1m'],
-    [/(?:\b5m\b|پنج\s*دقیق|5\s*دقیق)/i, '5m'],
-    [/(?:\b15m\b|پانزده\s*دقیق|15\s*دقیق)/i, '15m'],
-    [/(?:\b30m\b|سی\s*دقیق|30\s*دقیق)/i, '30m'],
-    [/(?:\b1h\b|یک\s*ساعت|1\s*ساعت)/i, '1h'],
-    [/(?:\b4h\b|چهار\s*ساعت|4\s*ساعت)/i, '4h'],
-    [/(?:\b1d\b|روزانه)/i, '1d'],
+    [/(?:\b1m\b|یک\s*دقیق|\b1\s*دقیق)/i, '1m'],
+    [/(?:\b5m\b|پنج\s*دقیق|\b5\s*دقیق)/i, '5m'],
+    [/(?:\b15m\b|پانزده\s*دقیق|\b15\s*دقیق)/i, '15m'],
+    [/(?:\b30m\b|سی\s*دقیق|\b30\s*دقیق)/i, '30m'],
+    [/(?:\b1h\b|یک\s*ساعت|\b1\s*ساعت)/i, '1h'],
+    [/(?:\b4h\b|چهار\s*ساعت|\b4\s*ساعت)/i, '4h'],
+    [/(?:\b1d\b|روزانه|\b1\s*روز)/i, '1d'],
   ];
   for (const [re, tf] of tfMatches) {
     if (re.test(txt)) {
@@ -120,9 +133,31 @@ export function extractRulesFromConversation(message: string, current: TrainedAI
     highlights.push('معامله دوطرفه (Long + Short)');
   }
 
-  // Symbols extraction
-  const knownCoins = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX', 'TON', 'LINK', 'SUI', 'PEPE'];
-  const mentionedCoins = knownCoins.filter((c) => new RegExp(`\\b${c}(?:USDT)?\\b`, 'i').test(txt));
+  // Symbols extraction (English tickers + Persian coin aliases)
+  const knownCoins = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX', 'TON', 'LINK', 'SUI', 'PEPE', 'SHIB', 'PAXG'];
+  const persianCoinAliases: Array<[RegExp, string]> = [
+    [/بیت[\s‌]*کوین/i, 'BTC'],
+    [/اتریوم/i, 'ETH'],
+    [/سولانا/i, 'SOL'],
+    [/بایننس|بی[\s‌]*ان[\s‌]*بی/i, 'BNB'],
+    [/ریپل/i, 'XRP'],
+    [/دوج[\s‌]*کوین|دوج/i, 'DOGE'],
+    [/کاردانو/i, 'ADA'],
+    [/اولنچ/i, 'AVAX'],
+    [/تون[\s‌]*کوین/i, 'TON'],
+    [/چین[\s‌]*لینک/i, 'LINK'],
+    [/سویی/i, 'SUI'],
+    [/پپه/i, 'PEPE'],
+    [/شیبا/i, 'SHIB'],
+    [/طلا|پکس[\s‌]*جی/i, 'PAXG'],
+  ];
+  const coinSet = new Set<string>(
+    knownCoins.filter((c) => new RegExp(`\\b${c}(?:USDT)?\\b`, 'i').test(txt))
+  );
+  for (const [re, sym] of persianCoinAliases) {
+    if (re.test(txt)) coinSet.add(sym);
+  }
+  const mentionedCoins = Array.from(coinSet);
   if (mentionedCoins.length > 0) {
     next.symbols = Array.from(new Set(mentionedCoins.map((c) => `${c}USDT`)));
     highlights.push(`ارزها: ${next.symbols.join('، ')}`);
@@ -209,8 +244,17 @@ export function compileTrainedRulesToVisualDef(
     shortRules.push({ id: 'ai_s_ema', kind: 'EMA_CROSS_BELOW', param1: rules.emaFast, param2: rules.emaSlow });
   }
   if (rules.indicators.includes('RSI')) {
-    longRules.push({ id: 'ai_l_rsi', kind: 'RSI_ABOVE', param1: Math.min(48, rules.rsiOversold + 8) });
-    shortRules.push({ id: 'ai_s_rsi', kind: 'RSI_BELOW', param1: Math.max(52, rules.rsiOverbought - 8) });
+    const hasCrossTrigger = rules.indicators.includes('EMA_CROSS') || rules.indicators.includes('MACD');
+    longRules.push({
+      id: 'ai_l_rsi',
+      kind: 'RSI_BELOW',
+      param1: hasCrossTrigger ? Math.min(48, rules.rsiOversold + 8) : rules.rsiOversold,
+    });
+    shortRules.push({
+      id: 'ai_s_rsi',
+      kind: 'RSI_ABOVE',
+      param1: hasCrossTrigger ? Math.max(52, rules.rsiOverbought - 8) : rules.rsiOverbought,
+    });
   }
   if (rules.indicators.includes('MACD')) {
     longRules.push({ id: 'ai_l_macd', kind: 'MACD_CROSS_UP', param1: 12, param2: 26 });
@@ -290,9 +334,11 @@ myAiRoutes.get('/', async (c) => {
     resolveUserEntitlement(c.env.DB, user),
   ]);
 
+  const isTrained = Boolean(agent.last_trained_at || String(agent.training_notes || '').trim().length > 0);
   return c.json({
     agent: {
       ...agent,
+      isTrained,
       rules: parseRulesJson(agent.system_rules_json),
     },
     messages: messagesRes.results,
@@ -424,21 +470,41 @@ myAiRoutes.post('/chat', async (c) => {
 
   return c.json({
     ok: true,
+    isTrained: true,
     reply: replyText,
     rules: next,
     learnedHighlights,
   });
 });
 
+function ensureUsdtSymbol(raw: string): string {
+  const clean = normalizeCanonicalSymbol(raw || 'BTCUSDT');
+  if (!clean) return 'BTCUSDT';
+  return clean.endsWith('USDT') || clean.endsWith('USDC') || clean.endsWith('USD') ? clean : `${clean}USDT`;
+}
+
 myAiRoutes.post('/test', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json<{ symbol?: string }>().catch(() => ({} as { symbol?: string }));
+  const body = await c.req.json<{ symbol?: string; initialBalance?: number }>().catch(
+    () => ({} as { symbol?: string; initialBalance?: number })
+  );
   const agent = await ensureAgent(c.env.DB, user.id);
   const rules = parseRulesJson(agent.system_rules_json);
-  const symbol = (body.symbol || rules.symbols[0] || 'BTCUSDT').toUpperCase();
+  const symbol = ensureUsdtSymbol(body.symbol || rules.symbols[0] || 'BTCUSDT');
   const tf = rules.timeframe || '15m';
 
-  const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
+  const [{ adapter }, cfgRow] = await Promise.all([
+    resolveUserExchangeAdapter(c.env, user.id, 'paper'),
+    c.env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`).bind(user.id).first<{ paper_balance?: string }>().catch(() => null),
+  ]);
+  const userPaperCap = Number(cfgRow?.paper_balance || 0);
+  const initialBalance =
+    typeof body.initialBalance === 'number' && Number.isFinite(body.initialBalance) && body.initialBalance >= 100
+      ? Math.min(1_000_000, body.initialBalance)
+      : userPaperCap >= 100
+        ? userPaperCap
+        : 10000;
+
   const candles = await adapter.getKlines(symbol, tf, 320);
   const visualDef = compileTrainedRulesToVisualDef(rules, agent.name);
   const evalRes = evaluateCustomStrategy('visual', JSON.stringify(visualDef), candles, tf);
@@ -448,7 +514,7 @@ myAiRoutes.post('/test', async (c) => {
         symbol,
         strategyKey: 'my_custom_ai',
         timeframe: tf,
-        initialBalance: 10000,
+        initialBalance,
         marginPct: 10,
         leverage: rules.maxLeverage,
         tp1ClosePct: 40,
@@ -464,6 +530,7 @@ myAiRoutes.post('/test', async (c) => {
     ok: true,
     symbol,
     timeframe: tf,
+    initialBalance,
     latestSignal: evalRes.latestSignal,
     markersCount: evalRes.markers.length,
     backtest: bt ? { metrics: bt.metrics, equityCurve: bt.equityCurve } : null,
@@ -479,8 +546,27 @@ myAiRoutes.post('/activate', async (c) => {
 
   const agent = await ensureAgent(c.env.DB, user.id);
   const rules = parseRulesJson(agent.system_rules_json);
+  const isTrained = Boolean(agent.last_trained_at || String(agent.training_notes || '').trim().length > 0);
 
   if (active) {
+    if (!isTrained) {
+      return c.json(
+        {
+          ok: false,
+          code: 'MY_AI_UNTRAINED',
+          error: 'هوش مصنوعی شخصی شما هنوز آموزش ندیده است. ابتدا حداقل یک قانون یا استراتژی به آن آموزش دهید.',
+        },
+        400
+      );
+    }
+
+    if (body.startBot) {
+      const onboardingGate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+      if (!onboardingGate.ok) {
+        return c.json({ ok: false, error: onboardingGate.error, code: onboardingGate.code }, 403);
+      }
+    }
+
     // V11.0 Multi-Engine: enable MY_AI concurrently without disabling Copy-Trade, Central AI, Strategy, or Sniper
     await toggleTradingEngine(c.env.DB, user.id, 'MY_AI', true, {
       auditSource: 'my_ai_activate',
@@ -528,6 +614,9 @@ myAiRoutes.post('/reset', async (c) => {
      SET training_notes = '', system_rules_json = ?, is_active_for_trading = 0, last_trained_at = NULL, updated_at = datetime('now')
      WHERE user_id = ?`
   ).bind(JSON.stringify(DEFAULT_TRAINED_RULES), user.id).run();
+  await toggleTradingEngine(c.env.DB, user.id, 'MY_AI', false, {
+    auditSource: 'my_ai_reset',
+  }).catch(() => {});
   await c.env.DB.prepare(`DELETE FROM user_ai_messages WHERE user_id = ?`).bind(user.id).run();
   await c.env.DB.prepare(
     `INSERT INTO user_ai_messages (id, user_id, role, content) VALUES (?, ?, 'assistant', ?)`
@@ -537,7 +626,7 @@ myAiRoutes.post('/reset', async (c) => {
     '🔄 حافظه هوش مصنوعی خام ریست شد! حالا می‌توانید استراتژی جدید خودتان را از صفر به من آموزش دهید.'
   ).run();
 
-  return c.json({ ok: true, rules: DEFAULT_TRAINED_RULES });
+  return c.json({ ok: true, isTrained: false, rules: DEFAULT_TRAINED_RULES });
 });
 
 function buildPineFromRules(title: string, r: TrainedAIRules): string {

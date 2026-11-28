@@ -13,6 +13,9 @@ import { runAlwaysOnAiIntel, runAlwaysOnSignalRadar } from '../engine/market-int
 import { formatTradeClosedCard } from '../telegram/formatter.js';
 import { handleTelegramUpdate } from '../telegram/handler.js';
 import { publishSignalBroadcast } from '../telegram/publisher.js';
+import { saveAndConfigureTelegramBot } from '../telegram/token.js';
+import { syncTelegramBotAutoOnVersion } from '../routes/webhooks.js';
+import { invalidateSettingsCache } from '../services/settings-cache.js';
 
 interface RecordedTgCall {
   method: string;
@@ -148,6 +151,23 @@ describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extensio
         if (method === 'getFile') {
           return new Response(
             JSON.stringify({ ok: true, result: { file_id: 'tg_photo_file_123', file_path: 'photos/file_123.jpg' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (method === 'getMe') {
+          tgCalls.push({ method, body });
+          return new Response(
+            JSON.stringify({ ok: true, result: { id: 888999, username: 'Dollarino_bot', first_name: 'Dollarino' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (method === 'getWebhookInfo') {
+          tgCalls.push({ method, body });
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { url: 'https://worker.dollarino.test/api/webhook/telegram', pending_update_count: 0 },
+            }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
@@ -1850,7 +1870,17 @@ describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extensio
     expect(cfgRow?.bot_state).toBe('RUNNING_PAPER');
     expect(cfgRow?.strategy_key).toBe('ai_autonomous_agent');
 
-    // 3. Activate My Custom AI -> V11.0 Multi-Engine runs concurrently WITHOUT cancelling Copy Trade subscriptions
+    // 3. Train & Activate My Custom AI -> V11.0 Multi-Engine runs concurrently WITHOUT cancelling Copy Trade subscriptions
+    const trainMyAiRes = await worker.fetch(
+      new Request('https://dollarino.local/api/my-ai/chat', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ message: '15m BTCUSDT EMA 9/21 RSI below 35 SL 1.5% TP 4% 5x' }),
+      }),
+      env
+    );
+    expect(trainMyAiRes.status).toBe(200);
+
     const myAiRes = await worker.fetch(
       new Request('https://dollarino.local/api/my-ai/activate', {
         method: 'POST',
@@ -1980,5 +2010,75 @@ describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extensio
       publishToChannel: true,
     });
     expect(tgCalls.some((c) => c.method === 'sendMessage' && String(c.body.chat_id) === '-100777888999')).toBe(true);
+  });
+
+  it('auto-enables public Telegram auth on bot setup, auto-heals botUsername in /providers, preserves HTTPS webhook, and allows non-admin /start & /start web_auth via webhook', async () => {
+    const env = makeEnv();
+
+    // Simulate a Cloudflare DB left with 0048 clean-slate disabled flags and blank bot_username
+    await db.prepare(`INSERT OR REPLACE INTO system_settings (key, value) VALUES ('auth_telegram_enabled', 'false')`).run();
+    await db.prepare(`INSERT OR REPLACE INTO system_settings (key, value) VALUES ('bot_private_admin_only', 'true')`).run();
+    await db.prepare(`INSERT OR REPLACE INTO system_settings (key, value) VALUES ('bot_username', '')`).run();
+    await db.prepare(`INSERT OR REPLACE INTO system_settings (key, value) VALUES ('require_telegram_phone_kyc', 'false')`).run();
+    invalidateSettingsCache(db);
+
+    // 1. /api/auth/providers self-heals botUsername via getMe when botToken exists
+    const provRes = await worker.fetch(new Request('https://worker.dollarino.test/api/auth/providers'), env);
+    expect(provRes.status).toBe(200);
+    const provJson = (await provRes.json()) as { botUsername?: string; telegramBotUrl?: string };
+    expect(provJson.botUsername).toBe('Dollarino_bot');
+    expect(provJson.telegramBotUrl).toBe('https://t.me/Dollarino_bot?start=web_auth');
+
+    // 2. Re-lock flags and invoke saveAndConfigureTelegramBot (as Admin Panel does) -> unlocks public non-admin Telegram access
+    await db.prepare(`INSERT OR REPLACE INTO system_settings (key, value) VALUES ('auth_telegram_enabled', 'false')`).run();
+    await db.prepare(`INSERT OR REPLACE INTO system_settings (key, value) VALUES ('bot_private_admin_only', 'true')`).run();
+    invalidateSettingsCache(db);
+
+    tgCalls = [];
+    const setupRes = await saveAndConfigureTelegramBot(env, {
+      webhookBaseUrl: 'https://worker.dollarino.test',
+      webAppUrl: 'https://dollarino.pages.dev',
+    });
+    expect(setupRes.ok).toBe(true);
+    expect(setupRes.webhookUrl).toBe('https://worker.dollarino.test/api/webhook/telegram');
+    expect(setupRes.webhookSet).toBe(true);
+
+    // 3. syncTelegramBotAutoOnVersion must NOT overwrite an already-configured HTTPS webhook URL with PUBLIC_WEB_URL
+    tgCalls = [];
+    await db.prepare(`DELETE FROM system_settings WHERE key = 'tg_bot_synced_version'`).run();
+    invalidateSettingsCache(db);
+    await syncTelegramBotAutoOnVersion(env, '11.9.5-test');
+    expect(tgCalls.some((c) => c.method === 'setWebhook')).toBe(false);
+
+    // 4. Non-admin Telegram user sends `/start@Dollarino_bot web_auth` through the actual /api/webhook/telegram endpoint
+    tgCalls = [];
+    const whRes = await worker.fetch(
+      new Request('https://worker.dollarino.test/api/webhook/telegram', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': env.TELEGRAM_WEBHOOK_SECRET!,
+        },
+        body: JSON.stringify({
+          update_id: 99911,
+          message: {
+            message_id: 99911,
+            from: { id: 77112233, first_name: 'Sara', username: 'sara_beginner' },
+            chat: { id: 77112233, type: 'private' },
+            text: '/start@Dollarino_bot web_auth',
+          },
+        }),
+      }),
+      env
+    );
+    expect(whRes.status).toBe(200);
+    const sara = await db
+      .prepare(`SELECT id, role, auth_provider, web_magic_token FROM users WHERE telegram_id = '77112233'`)
+      .first<{ id: string; role: string; auth_provider: string; web_magic_token: string | null }>();
+    expect(sara?.role).toBe('user');
+    expect(sara?.auth_provider).toBe('telegram');
+    expect(sara?.web_magic_token).toMatch(/^tglm_/);
+    expect(tgCalls.some((c) => c.method === 'sendMessage' && String(c.body.chat_id) === '77112233' && String(c.body.text).includes('tg_login='))).toBe(true);
+    expect(tgCalls.some((c) => c.method === 'sendMessage' && String(c.body.text).includes('هنوز توسط مدیر سایت فعال نشده'))).toBe(false);
   });
 });

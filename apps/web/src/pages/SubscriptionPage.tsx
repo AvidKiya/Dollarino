@@ -180,14 +180,28 @@ export function SubscriptionPage({
     setBusy(true);
     setMsg(null);
     try {
-      const res = await apiFetch<{ ok: boolean }>('/api/subscriptions/redeem-gift', {
+      const res = await apiFetch<{
+        ok: boolean;
+        codeType?: string;
+        creditUsd?: number;
+        addedCreditUsd?: number;
+        durationDays?: number;
+      }>('/api/subscriptions/redeem-gift', {
         method: 'POST',
         body: JSON.stringify({ code: giftCode }),
       });
       if (res.ok) {
-        setMsg(isFa ? 'کد هدیه با موفقیت ثبت شد' : 'Gift code redeemed');
+        if (Number(res.creditUsd || 0) > 0) {
+          setMsg(
+            isFa
+              ? `کد هدیه اعمال شد: +$${Number(res.creditUsd).toFixed(2)} به اعتبار کارمزد ۳٪ شما اضافه شد`
+              : `Gift code redeemed: +$${Number(res.creditUsd).toFixed(2)} fee credit added`
+          );
+        } else {
+          setMsg(isFa ? 'کد هدیه با موفقیت ثبت شد' : 'Gift code redeemed');
+        }
         setGiftCode('');
-        await onRefreshDashboard();
+        await Promise.all([loadAll(), onRefreshDashboard()]);
       }
     } catch (e) {
       setMsg(e instanceof Error ? e.message : 'Invalid code');
@@ -229,7 +243,7 @@ export function SubscriptionPage({
             <p className="text-xs sm:text-sm text-white/85 leading-relaxed">
               {isFa ? (
                 <>
-                  در دلارینو تمام امکانات رایگان است، کیف‌پول دمو دلخواه (<span dir="ltr" className="inline-block font-bold">$50–$10M</span>) رایگان است و ۳ معامله سودده اول واقعی شما بدون کارمزد (۰٪) محاسبه می‌شود؛ از معامله سودده چهارم به بعد ۹۷٪ سود برای شما و فقط ۳٪ کارمزد سرور محاسبه می‌گردد. برخلاف پلتفرم‌های اشتراکی که پول اشتراک را اول می‌گیرند و سود یا ضرر کاربر برایشان مهم نیست، دلارینو تمام تلاشش را برای سود شما می‌کند چون ما فقط وقتی بیشتر درآمد داریم که شما سود بیشتری بگیرید! (پوزیشن‌های باز شما حتی هنگام تسویه کارمزد همیشه مدیریت می‌شوند.)
+                  در دلارینو تمام امکانات رایگان است، کیف‌پول دمو دلخواه (<bdi dir="ltr" className="font-bold">$50</bdi> تا <bdi dir="ltr" className="font-bold">$10M</bdi>) رایگان است و ۳ معامله سودده اول واقعی شما بدون کارمزد (۰٪) محاسبه می‌شود؛ از معامله سودده چهارم به بعد ۹۷٪ سود برای شما و فقط ۳٪ کارمزد سرور محاسبه می‌گردد. برخلاف پلتفرم‌های اشتراکی که پول اشتراک را اول می‌گیرند و سود یا ضرر کاربر برایشان مهم نیست، دلارینو تمام تلاشش را برای سود شما می‌کند چون ما فقط وقتی بیشتر درآمد داریم که شما سود بیشتری بگیرید! (پوزیشن‌های باز شما حتی هنگام تسویه کارمزد همیشه مدیریت می‌شوند.)
                 </>
               ) : (
                 `All tools and customizable demo wallets ($50–$10M) are 100% free. Unlike subscription bots that take your money upfront whether you lose or win, Dollarino charges $0 subscription and works relentlessly for your profit because our 3% server fee (after your first 3 free live wins, keeping 97%) grows ONLY when you earn more!`
@@ -463,7 +477,7 @@ export function SubscriptionPage({
                 <span>
                   {isFa ? (
                     <>
-                      بدون اشتراک ماهانه · شبیه‌ساز دمو قابل تنظیم (<span dir="ltr" className="inline-block">$50–$10M</span>)
+                      بدون اشتراک ماهانه · شبیه‌ساز دمو قابل تنظیم (<bdi dir="ltr">$50</bdi> تا <bdi dir="ltr">$10M</bdi>)
                     </>
                   ) : (
                     '$0 Monthly Sub · Free Custom Demo ($50–$10M)'

@@ -118,12 +118,16 @@ const DEFAULT_RULE_FORM = {
 
 export function SmartCopyProHub({
   lang,
+  tradingMode = 'PAPER',
   onMsg,
+  onRefreshDashboard,
   externalSiteTrader,
   onClearExternalTrader,
 }: {
   lang: Lang;
+  tradingMode?: 'PAPER' | 'LIVE';
   onMsg: (text: string, err?: boolean) => void;
+  onRefreshDashboard?: () => Promise<void>;
   externalSiteTrader?: { id: string; display_name: string } | null;
   onClearExternalTrader?: () => void;
 }) {
@@ -290,9 +294,12 @@ export function SmartCopyProHub({
         isActive: Boolean(existing.is_active),
       });
     } else {
-      setRuleForm({ ...DEFAULT_RULE_FORM });
+      setRuleForm({
+        ...DEFAULT_RULE_FORM,
+        executionMode: tradingMode === 'PAPER' ? 'PAPER_SIMULATOR' : 'TRUST_ONE_CLICK',
+      });
     }
-  }, [rules]);
+  }, [rules, tradingMode]);
 
   useEffect(() => {
     if (!externalSiteTrader) return;
@@ -420,7 +427,7 @@ export function SmartCopyProHub({
       });
       onMsg(res.message);
       setSubTab('live');
-      await loadAll(false);
+      await Promise.all([loadAll(false), onRefreshDashboard?.()]);
     } catch (err) {
       onMsg(err instanceof Error ? err.message : 'Signal test failed', true);
     } finally {
@@ -435,7 +442,7 @@ export function SmartCopyProHub({
         body: JSON.stringify({ action }),
       });
       onMsg(res.message);
-      await loadAll(false);
+      await Promise.all([loadAll(false), onRefreshDashboard?.()]);
     } catch (err) {
       onMsg(err instanceof Error ? err.message : 'Action failed', true);
     }
@@ -615,7 +622,12 @@ export function SmartCopyProHub({
                   </span>
                 </span>
                 <span dir="ltr" className="inline-flex items-center gap-1">
-                  {activeRule.execution_mode === 'TRUST_ONE_CLICK' ? (
+                  {tradingMode === 'PAPER' || activeRule.execution_mode === 'PAPER_SIMULATOR' ? (
+                    <>
+                      <Activity className="w-3 h-3" />
+                      <span>{isFa ? 'دمو شبیه‌ساز' : 'Paper Sim'}</span>
+                    </>
+                  ) : activeRule.execution_mode === 'TRUST_ONE_CLICK' ? (
                     <>
                       <Wallet className="w-3 h-3" />
                       <span>Trust 1-Click</span>
@@ -1260,14 +1272,18 @@ export function SmartCopyProHub({
               <button
                 type="button"
                 onClick={async () => {
-                  await apiFetch('/api/copy-trade/vault/settings', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      allowanceLimitUsd: vaultLimit,
-                      autoWithdrawToTrust: vaultAutoWithdraw,
-                    }),
-                  });
-                  onMsg(isFa ? 'تنظیمات امنیتی خزانه ذخیره شد.' : 'Vault settings saved.');
+                  try {
+                    await apiFetch('/api/copy-trade/vault/settings', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        allowanceLimitUsd: vaultLimit,
+                        autoWithdrawToTrust: vaultAutoWithdraw,
+                      }),
+                    });
+                    onMsg(isFa ? 'تنظیمات امنیتی خزانه ذخیره شد.' : 'Vault settings saved.');
+                  } catch (err) {
+                    onMsg(err instanceof Error ? err.message : 'Save failed', true);
+                  }
                 }}
                 className="btn-cobalt px-4 py-1.5 rounded-xl text-xs font-black"
               >
@@ -1601,7 +1617,7 @@ export function SmartCopyProHub({
       {subTab === 'live' && (
         <div className="space-y-4 tab-enter">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <input
                 value={testTokenAddr}
                 onChange={(e) => setTestTokenAddr(e.target.value)}
@@ -1626,7 +1642,9 @@ export function SmartCopyProHub({
                         ? `اسکن زنده ولت‌ها انجام شد: ${res.checked} ولت بررسی و ${res.triggered} ورود جدید کشف شد${res.baselined ? ` (${res.baselined} ولت ثبت پایه برای رصد بعدی)` : ''}.`
                         : `Polled ${res.checked} wallets, triggered ${res.triggered} entries${res.baselined ? ` (${res.baselined} baselined)` : ''}.`
                     );
-                    await loadAll(false);
+                    await Promise.all([loadAll(false), onRefreshDashboard?.()]);
+                  } catch (err) {
+                    onMsg(err instanceof Error ? err.message : 'Poll failed', true);
                   } finally {
                     setPollingNow(false);
                   }
@@ -1690,9 +1708,13 @@ export function SmartCopyProHub({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/copy-trade/rules/${r.id}`, { method: 'DELETE' });
-                            onMsg(isFa ? 'قانون حذف شد.' : 'Rule deleted.');
-                            await loadAll(false);
+                            try {
+                              await apiFetch(`/api/copy-trade/rules/${r.id}`, { method: 'DELETE' });
+                              onMsg(isFa ? 'قانون حذف شد.' : 'Rule deleted.');
+                              await Promise.all([loadAll(false), onRefreshDashboard?.()]);
+                            } catch (err) {
+                              onMsg(err instanceof Error ? err.message : 'Delete failed', true);
+                            }
                           }}
                           className="btn-ghost p-1.5 rounded-xl text-loss"
                         >
@@ -1734,7 +1756,15 @@ export function SmartCopyProHub({
                                 : 'bg-slate-500/15 text-dim'
                         }`}
                       >
-                        {p.status}
+                        {p.status === 'OPEN'
+                          ? isFa ? 'باز' : 'OPEN'
+                          : p.status === 'PENDING_TRUST_SIGN'
+                            ? isFa ? 'در انتظار امضا' : 'PENDING SIGN'
+                            : p.status === 'CLOSED'
+                              ? isFa ? 'بسته' : 'CLOSED'
+                              : p.status === 'CANCELLED'
+                                ? isFa ? 'لغوشده' : 'CANCELLED'
+                                : p.status}
                       </span>
                     </div>
                     <p className="text-[11px] text-sub">

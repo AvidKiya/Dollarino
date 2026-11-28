@@ -129,7 +129,7 @@ export function TrustWalletConnectInline({
   }) => {
     setSaving(true);
     try {
-      const res = await apiFetch<{ ok: boolean; message: string }>('/api/trustwallet/execution-mode', {
+      const res = await apiFetch<{ ok: boolean; message: string; warningCode?: string }>('/api/trustwallet/execution-mode', {
         method: 'POST',
         body: JSON.stringify({
           executionMode: next.executionMode ?? execState?.executionMode ?? 'AUTO',
@@ -138,6 +138,9 @@ export function TrustWalletConnectInline({
         }),
       });
       await Promise.all([load(), onRefresh()]);
+      if (res.warningCode === 'LIVE_VERIFICATION_REQUIRED') {
+        window.dispatchEvent(new CustomEvent('dollarino:open-live-verify'));
+      }
       onMsg(res.message);
     } catch (e) {
       onMsg(e instanceof Error ? e.message : 'Error updating mode', true);

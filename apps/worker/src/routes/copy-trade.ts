@@ -1,9 +1,9 @@
-import type { DollarinoSignal } from '@dollarino/core';
+import { priceDecimalsFor, type DollarinoSignal } from '@dollarino/core';
 import { Hono } from 'hono';
 import { requireAuth, type AppVariables } from '../auth.js';
-import { hmacSha256Hex, randomId, sha256Hex, verifyPassword } from '../crypto.js';
+import { hmacSha256Hex, randomId, resolveCardHmacSecret, sha256Hex, verifyPassword } from '../crypto.js';
 import { enforceRateLimit } from '../security.js';
-import { fetchDexTrendingOverview, searchDexPairs } from '../dex/screener.js';
+import { fetchDexTrendingOverview, getDexTokenPools, searchDexPairs } from '../dex/screener.js';
 import {
   baselineWalletTxIfEmpty,
   closeCopyPositionV2,
@@ -13,6 +13,7 @@ import {
   executeSmartCopySignalForRule,
   exportUserCopyVaultKeys,
   inspectAndAddCustomWallet,
+  partialCloseCopyPositionV2,
   pollWatchedWalletsForNewTrades,
   reconcileCopyPositionsV2,
   runTokenRugAndSafetyScan,
@@ -25,9 +26,12 @@ import {
 import { confirmAndMirrorCopyTrade } from '../engine/copy-mirror.js';
 import { activateExclusiveTradingEngine, getActiveEngineState } from '../engine/exclusive-engine.js';
 import { executeSignalForUser, logAudit, notifyUserTelegram } from '../engine/executor.js';
+import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import type { Env } from '../env.js';
+import { runWithUserExecutionLock } from '../services/paper-wallet.js';
+import { isPaperCopyPositionRow } from '../services/portfolio-accounting.js';
 import { resolveUserEntitlement } from './subscriptions.js';
-import { buildVerifiedCardCanonicalPayload } from './trading.js';
+import { buildVerifiedCardCanonicalPayload, invalidateLiveTicksCache } from './trading.js';
 import { syncAutoTopSiteTraders } from '../services/site-traders.js';
 import { fetchEvmNativeBalance, fetchSolanaBalance, fetchTronBalances } from './trustwallet.js';
 
@@ -237,18 +241,29 @@ copyTradeRoutes.post('/trades/:tradeId/confirm-publish', async (c) => {
 copyTradeRoutes.post('/copy-now/:tradeId', async (c) => {
   const user = c.get('user');
 
+  const onboardingGate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+  if (!onboardingGate.ok) {
+    return c.json(
+      { ok: false, code: onboardingGate.code, error: onboardingGate.error },
+      403
+    );
+  }
+
   const tradeId = c.req.param('tradeId');
   const trade = await c.env.DB.prepare(
     `SELECT ctt.*, ct.display_name
      FROM copy_trader_trades ctt
      JOIN copy_traders ct ON ct.id = ctt.trader_id
-     WHERE ctt.id = ? AND ct.is_active = 1 AND ct.is_verified = 1 LIMIT 1`
+     WHERE ctt.id = ? AND ct.is_active = 1 AND ct.is_verified = 1
+       AND COALESCE(ctt.publish_status, 'PUBLISHED') = 'PUBLISHED'
+     LIMIT 1`
   ).bind(tradeId).first<CopyTraderTradeRow & { display_name: string }>();
 
   if (!trade) return c.json({ error: 'معامله تاییدشده یافت نشد.' }, 404);
   if (trade.status !== 'OPEN') return c.json({ error: 'این معامله بسته شده است؛ فقط معاملات باز قابل کپی فوری هستند.' }, 400);
 
   const entry = Number(trade.entry_price);
+  const pxDec = priceDecimalsFor(entry);
   const sl = Number(trade.stop_loss || (trade.direction === 'LONG' ? entry * 0.975 : entry * 1.025));
   const tp1 = Number(trade.tp1 || (trade.direction === 'LONG' ? entry * 1.03 : entry * 0.97));
   const dist = Math.max(entry * 0.015, Math.abs(tp1 - entry));
@@ -263,8 +278,8 @@ copyTradeRoutes.post('/copy-now/:tradeId', async (c) => {
     stopLoss: String(sl),
     leverage: Math.max(1, trade.leverage || 5),
     tp1: String(tp1),
-    tp2: String(Number(tp2.toFixed(4))),
-    tp3: String(Number(tp3.toFixed(4))),
+    tp2: String(Number(tp2.toFixed(pxDec))),
+    tp3: String(Number(tp3.toFixed(pxDec))),
     engineKey: 'copy_trade',
     engineLabel: `🏆 کپی‌ترید تاییدشده · ${trade.display_name}`,
     reason: `کپی معامله از تریدر تاییدشده ${trade.display_name}`,
@@ -297,6 +312,7 @@ copyTradeRoutes.post('/copy-now/:tradeId', async (c) => {
 
   if (execRes.ok) {
     await c.env.DB.prepare(`UPDATE signals SET status = 'EXECUTED' WHERE id = ?`).bind(sigId).run();
+    invalidateLiveTicksCache(c.env.DB, user.id);
     return c.json({ ok: true, tradeId: execRes.tradeId, message: `معامله ${trade.symbol} با موفقیت کپی شد!` });
   }
   return c.json({ ok: false, error: execRes.error || 'خطا در اجرای کپی‌ترید' }, 400);
@@ -374,6 +390,14 @@ copyTradeRoutes.delete('/smart-wallets/custom/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
   await c.env.DB.prepare(
+    `UPDATE copy_positions_v2
+     SET status = 'CANCELLED', remaining_pct = 0, closed_at = datetime('now')
+     WHERE user_id = ? AND trader_id = ? AND status = 'PENDING_TRUST_SIGN'`
+  )
+    .bind(user.id, id)
+    .run()
+    .catch(() => {});
+  await c.env.DB.prepare(
     `DELETE FROM smart_wallet_traders WHERE id = ? AND added_by_user_id = ? AND source_type = 'USER_CUSTOM'`
   )
     .bind(id, user.id)
@@ -381,6 +405,7 @@ copyTradeRoutes.delete('/smart-wallets/custom/:id', async (c) => {
   await c.env.DB.prepare(`DELETE FROM copy_follow_rules WHERE trader_id = ? AND user_id = ?`)
     .bind(id, user.id)
     .run();
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({ ok: true });
 });
 
@@ -618,12 +643,28 @@ copyTradeRoutes.post('/rules', async (c) => {
 copyTradeRoutes.delete('/rules/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
+  await c.env.DB.prepare(
+    `UPDATE copy_positions_v2
+     SET status = 'CANCELLED', remaining_pct = 0, closed_at = datetime('now')
+     WHERE user_id = ? AND rule_id = ? AND status = 'PENDING_TRUST_SIGN'`
+  )
+    .bind(user.id, id)
+    .run()
+    .catch(() => {});
   await c.env.DB.prepare(`DELETE FROM copy_follow_rules WHERE id = ? AND user_id = ?`).bind(id, user.id).run();
+  invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({ ok: true });
 });
 
 copyTradeRoutes.post('/rules/:id/test-signal', async (c) => {
   const user = c.get('user');
+  const onboardingGate = await checkPreTradeOnboardingGate(c.env.DB, user.id);
+  if (!onboardingGate.ok) {
+    return c.json(
+      { ok: false, code: onboardingGate.code, error: onboardingGate.error },
+      403
+    );
+  }
   const id = c.req.param('id');
   const rule = await c.env.DB.prepare(`SELECT * FROM copy_follow_rules WHERE id = ? AND user_id = ? LIMIT 1`)
     .bind(id, user.id)
@@ -673,6 +714,9 @@ copyTradeRoutes.post('/rules/:id/test-signal', async (c) => {
     side: body.side || 'BUY',
   });
 
+  if (result.ok) {
+    invalidateLiveTicksCache(c.env.DB, user.id);
+  }
   return c.json(result, result.ok ? 200 : 400);
 });
 
@@ -788,7 +832,8 @@ copyTradeRoutes.post('/vault/settings', async (c) => {
 copyTradeRoutes.get('/positions-v2', async (c) => {
   const user = c.get('user');
   if (c.req.query('reconcile') === '1') {
-    await reconcileCopyPositionsV2(c.env, user.id).catch(() => {});
+    const reconciled = await reconcileCopyPositionsV2(c.env, user.id).catch(() => 0);
+    if (reconciled > 0) invalidateLiveTicksCache(c.env.DB, user.id);
   }
   const rows = await c.env.DB.prepare(
     `SELECT * FROM copy_positions_v2 WHERE user_id = ? ORDER BY opened_at DESC LIMIT 80`
@@ -807,41 +852,103 @@ copyTradeRoutes.post('/positions-v2/:id/action', async (c) => {
     action?: 'CONFIRM' | 'CLOSE' | 'CLOSE_50' | 'DISMISS';
     txHash?: string;
   };
-  const pos = await c.env.DB.prepare(`SELECT * FROM copy_positions_v2 WHERE id = ? AND user_id = ? LIMIT 1`)
+  const prePos = await c.env.DB.prepare(`SELECT * FROM copy_positions_v2 WHERE id = ? AND user_id = ? LIMIT 1`)
     .bind(id, user.id)
     .first<CopyPositionV2Row>();
-  if (!pos) return c.json({ error: 'پوزیشن یافت نشد.' }, 404);
+  if (!prePos) return c.json({ error: 'پوزیشن یافت نشد.' }, 404);
 
-  if (body.action === 'CONFIRM') {
-    await c.env.DB.prepare(
-      `UPDATE copy_positions_v2 SET status = 'OPEN', tx_hash = COALESCE(?, tx_hash) WHERE id = ?`
-    )
-      .bind(body.txHash?.trim() || null, id)
-      .run();
-    return c.json({ ok: true, status: 'OPEN', message: 'پوزیشن روی Trust Wallet تایید و فعال شد.' });
+  let prefetchedLivePrice = Number(prePos.current_price_usd || prePos.entry_price_usd);
+  if (body.action === 'CLOSE' || body.action === 'CLOSE_50') {
+    const pools = await getDexTokenPools(prePos.chain_id, prePos.token_address).catch(() => []);
+    const livePx = Number(pools[0]?.priceUsd || 0);
+    if (Number.isFinite(livePx) && livePx > 0) {
+      prefetchedLivePrice = livePx;
+    }
   }
 
-  if (body.action === 'DISMISS') {
-    await c.env.DB.batch([
-      c.env.DB.prepare(`UPDATE copy_positions_v2 SET status = 'CLOSED', remaining_pct = 0, closed_at = datetime('now'), ai_guard_note = 'لغو توسط کاربر' WHERE id = ?`).bind(id),
-      c.env.DB.prepare(`UPDATE copy_follow_rules SET used_margin_usd = MAX(0, used_margin_usd - ?) WHERE id = ?`).bind(pos.margin_usd, pos.rule_id),
-    ]);
-    return c.json({ ok: true, status: 'CLOSED', message: 'سیگنال لغو و مارجین به باکس تریدر برگشت.' });
-  }
+  const outcome = await runWithUserExecutionLock(user.id, async () => {
+    const pos = await c.env.DB.prepare(`SELECT * FROM copy_positions_v2 WHERE id = ? AND user_id = ? LIMIT 1`)
+      .bind(id, user.id)
+      .first<CopyPositionV2Row>();
+    if (!pos) return { httpStatus: 404 as const, body: { error: 'پوزیشن یافت نشد.' } };
 
-  if (body.action === 'CLOSE_50' && pos.status === 'OPEN') {
-    const half = Math.max(0, Number(pos.remaining_pct) / 2);
-    const partialUsd = (Number(pos.margin_usd) * (half / 100) * Number(pos.pnl_pct)) / 100;
-    await c.env.DB.prepare(
-      `UPDATE copy_positions_v2 SET remaining_pct = ?, pnl_usd = pnl_usd + ? WHERE id = ?`
-    )
-      .bind(Number(half.toFixed(1)), Number(partialUsd.toFixed(2)), id)
-      .run();
-    return c.json({ ok: true, message: '۵۰٪ حجم پوزیشن سیو سود شد.' });
-  }
+    if (body.action === 'CONFIRM') {
+      if (pos.status !== 'PENDING_TRUST_SIGN') {
+        return { httpStatus: 409 as const, body: { error: 'این پوزیشن در انتظار تایید تراست‌ولت نیست.' } };
+      }
+      const upd = await c.env.DB.prepare(
+        `UPDATE copy_positions_v2 SET status = 'OPEN', tx_hash = COALESCE(?, tx_hash) WHERE id = ? AND user_id = ? AND status = 'PENDING_TRUST_SIGN'`
+      )
+        .bind(body.txHash?.trim() || null, id, user.id)
+        .run();
+      if (!upd.meta?.changes || upd.meta.changes < 1) {
+        return { httpStatus: 409 as const, body: { error: 'وضعیت پوزیشن تغییر کرده است.' } };
+      }
+      invalidateLiveTicksCache(c.env.DB, user.id);
+      return { httpStatus: 200 as const, body: { ok: true, status: 'OPEN', message: 'پوزیشن روی Trust Wallet تایید و فعال شد.' } };
+    }
 
-  await closeCopyPositionV2(c.env, pos, Number(pos.current_price_usd || pos.entry_price_usd), 'Manual Close');
-  return c.json({ ok: true, status: 'CLOSED', message: 'پوزیشن بسته و مارجین آزاد شد.' });
+    if (body.action === 'DISMISS') {
+      if (pos.status !== 'PENDING_TRUST_SIGN') {
+        return { httpStatus: 409 as const, body: { error: 'فقط سیگنال‌های در انتظار امضا قابل لغو هستند؛ برای پوزیشن باز از دکمه بستن استفاده کنید.' } };
+      }
+      const upd = await c.env.DB.prepare(
+        `UPDATE copy_positions_v2
+         SET status = 'CLOSED', remaining_pct = 0, closed_at = datetime('now'), ai_guard_note = 'لغو توسط کاربر'
+         WHERE id = ? AND user_id = ? AND status = 'PENDING_TRUST_SIGN'`
+      )
+        .bind(id, user.id)
+        .run();
+      if (!upd.meta?.changes || upd.meta.changes < 1) {
+        return { httpStatus: 409 as const, body: { error: 'این سیگنال قبلاً پردازش شده است.' } };
+      }
+      await c.env.DB.prepare(
+        `UPDATE copy_follow_rules SET used_margin_usd = MAX(0, used_margin_usd - ?), updated_at = datetime('now') WHERE id = ?`
+      )
+        .bind(pos.margin_usd, pos.rule_id)
+        .run();
+      invalidateLiveTicksCache(c.env.DB, user.id);
+      return { httpStatus: 200 as const, body: { ok: true, status: 'CLOSED', message: 'سیگنال لغو و مارجین به باکس تریدر برگشت.' } };
+    }
+
+    if (body.action === 'CLOSE_50') {
+      if (pos.status !== 'OPEN' || Number(pos.remaining_pct) <= 1) {
+        return { httpStatus: 409 as const, body: { error: 'فقط پوزیشن‌های باز امکان سیو سود ۵۰٪ دارند.' } };
+      }
+      const res = await partialCloseCopyPositionV2(
+        c.env,
+        pos,
+        50,
+        prefetchedLivePrice,
+        'سیو سود دستی ۵۰٪'
+      );
+      if (!res.ok) {
+        return { httpStatus: 409 as const, body: { error: 'امکان سیو سود ۵۰٪ برای این پوزیشن وجود ندارد.' } };
+      }
+      invalidateLiveTicksCache(c.env.DB, user.id);
+      return {
+        httpStatus: 200 as const,
+        body: {
+          ok: true,
+          status: res.status,
+          remainingPct: res.remainingPct,
+          realizedLegUsd: res.realizedLegUsd,
+          message: res.closedFully
+            ? 'باقیمانده پوزیشن به‌طور کامل بسته و تسویه شد.'
+            : '۵۰٪ حجم پوزیشن با قیمت لحظه‌ای سیو سود و مارجین آزاد شد.',
+        },
+      };
+    }
+
+    if (pos.status !== 'OPEN') {
+      return { httpStatus: 409 as const, body: { error: 'این پوزیشن هم‌اکنون بسته است یا باز نشده است.' } };
+    }
+    await closeCopyPositionV2(c.env, pos, prefetchedLivePrice, 'Manual Close');
+    invalidateLiveTicksCache(c.env.DB, user.id);
+    return { httpStatus: 200 as const, body: { ok: true, status: 'CLOSED', message: 'پوزیشن بسته و مارجین آزاد شد.' } };
+  });
+
+  return c.json(outcome.body, outcome.httpStatus);
 });
 
 copyTradeRoutes.get('/token-safety', async (c) => {
@@ -1035,8 +1142,12 @@ copyTradeRoutes.post('/vault/withdraw', async (c) => {
 });
 
 copyTradeRoutes.post('/poll-now', async (c) => {
+  const user = c.get('user');
   const res = await pollWatchedWalletsForNewTrades(c.env);
-  const reconciled = await reconcileCopyPositionsV2(c.env, c.get('user').id).catch(() => 0);
+  const reconciled = await reconcileCopyPositionsV2(c.env, user.id).catch(() => 0);
+  if (reconciled > 0 || res.triggered > 0) {
+    invalidateLiveTicksCache(c.env.DB, user.id);
+  }
   return c.json({ ok: true, ...res, reconciled });
 });
 
@@ -1050,7 +1161,8 @@ copyTradeRoutes.post('/positions-v2/:id/profit-card', async (c) => {
 
   const cardId = `DLR-${randomId('').slice(0, 10).toUpperCase()}`;
   const issuedAt = new Date().toISOString();
-  const mode = pos.tx_hash ? 'LIVE' : 'PAPER';
+  const isPaper = isPaperCopyPositionRow(pos);
+  const mode: 'PAPER' | 'LIVE' = isPaper ? 'PAPER' : pos.tx_hash ? 'LIVE' : 'PAPER';
   const startDate = pos.opened_at;
   const endDate = pos.closed_at || issuedAt;
   const pnlUsd = Number(Number(pos.pnl_usd || 0).toFixed(2));
@@ -1060,7 +1172,7 @@ copyTradeRoutes.post('/positions-v2/:id/profit-card', async (c) => {
   const exchangeProvider = `${pos.chain_id.toUpperCase()} · ${pos.dex_name}`;
   const strategyName = `کپی‌ترید ${pos.trader_label}`;
   const tradesHash = await sha256Hex(`${pos.id}:${pnlUsd}:${endDate}`);
-  const cardSecret = c.env.SESSION_JWT_SECRET || c.env.MASTER_ENCRYPTION_KEY || 'dollarino-card-hmac-secret';
+  const cardSecret = resolveCardHmacSecret(c.env);
 
   const canonical = buildVerifiedCardCanonicalPayload({
     id: cardId,
@@ -1083,10 +1195,16 @@ copyTradeRoutes.post('/positions-v2/:id/profit-card', async (c) => {
 
   const payloadSnapshot = JSON.stringify({
     cardStyle: 'gold',
+    tradeSource: 'COPY',
     symbol: `${pos.token_symbol}/${pos.chain_id.toUpperCase()}`,
+    baseSymbol: pos.token_symbol,
+    chainId: pos.chain_id,
+    tokenAddress: pos.token_address,
     direction: pos.direction,
-    isVerifiedReal: Boolean(pos.tx_hash),
-    txHash: pos.tx_hash || null,
+    entryPrice: Number(pos.entry_price_usd),
+    exitPrice: Number(pos.current_price_usd || pos.entry_price_usd),
+    isVerifiedReal: mode === 'LIVE' && Boolean(pos.tx_hash),
+    txHash: mode === 'LIVE' ? pos.tx_hash || null : null,
     tradesHash,
   });
 
@@ -1094,8 +1212,9 @@ copyTradeRoutes.post('/positions-v2/:id/profit-card', async (c) => {
     `INSERT INTO verified_profit_cards (
        id, user_id, mode, period, start_date, end_date,
        trades_count, win_rate, net_pnl_usd, roi_pct, profit_factor,
-       exchange_provider, strategy_name, payload_json, hmac_signature, issued_at
-     ) VALUES (?, ?, ?, 'TRADE', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       exchange_provider, strategy_name, trade_source, entry_price, exit_price,
+       token_address, chain_id, payload_json, hmac_signature, issued_at
+     ) VALUES (?, ?, ?, 'TRADE', ?, ?, 1, ?, ?, ?, ?, ?, ?, 'COPY', ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       cardId,
@@ -1109,6 +1228,10 @@ copyTradeRoutes.post('/positions-v2/:id/profit-card', async (c) => {
       profitFactor,
       exchangeProvider,
       strategyName,
+      Number(pos.entry_price_usd),
+      Number(pos.current_price_usd || pos.entry_price_usd),
+      pos.token_address,
+      pos.chain_id,
       payloadSnapshot,
       hmacSignature,
       issuedAt
@@ -1119,7 +1242,7 @@ copyTradeRoutes.post('/positions-v2/:id/profit-card', async (c) => {
   return c.json({
     ok: true,
     cardId,
-    imageUrl: `/api/public/cards/${cardId}/image`,
+    imageUrl: `/api/public/card-image/${cardId}`,
     verifyUrl: `${publicUrl}/?verify=${cardId}`,
   });
 });

@@ -42,7 +42,7 @@ export function OnboardingAcademyModal({
   const [twSolana, setTwSolana] = useState(user.trust_wallet_solana || '');
   const [execMode, setExecMode] = useState<'AUTO' | 'MANUAL_CONFIRM'>('AUTO');
   const [tradingMode, setTradingMode] = useState<'PAPER' | 'LIVE'>(
-    user.trust_wallet_address || user.trust_wallet_solana ? 'LIVE' : 'LIVE'
+    user.trust_wallet_verified && (user.trust_wallet_address || user.trust_wallet_solana) ? 'LIVE' : 'PAPER'
   );
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
@@ -112,9 +112,9 @@ export function OnboardingAcademyModal({
       titleFa: 'قدم ۵: کیف‌پول و پورتفوی یکپارچه (همه معاملات یکجا)',
       titleEn: 'Step 5: Unified Portfolio & 1-Click Batch Profit Take',
       subtitleFa:
-        'در بخش «کیف‌پول و معاملات باز»، همه موقعیت‌های CEX، DEX/اسنایپر، کپی‌ترید و Perp با برچسب منبع و سود ثانیه‌ای کنار هم نمایش داده می‌شوند — همراه با دکمه‌های «برداشت همه سودها» و «بستن همه ضررها» و مشاور هوشمند AI.',
+        'در بخش «کیف‌پول و معاملات باز»، همه موقعیت‌های فیوچرز Perp، DEX/اسنایپر، کپی‌ترید و شبیه‌ساز با برچسب منبع و سود ثانیه‌ای کنار هم نمایش داده می‌شوند — همراه با دکمه‌های «برداشت همه سودها» و «بستن همه ضررها» و مشاور هوشمند AI.',
       subtitleEn:
-        'View all open CEX, DEX/Sniper, Copy-Trade & Perp positions side-by-side with live 1.5s PnL ticks, AI Coach proposals, and 1-click Take All Profit / Close All Losing buttons.',
+        'View all open Perp Futures, DEX/Sniper, Copy-Trade & Simulator positions side-by-side with live 1.5s PnL ticks, AI Coach proposals, and 1-click Take All Profit / Close All Losing buttons.',
       img: '/images/transparent/piggy-wallet-3d.webp',
     },
     {
@@ -601,7 +601,7 @@ export function OnboardingAcademyModal({
                   </div>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-black text-center">
-                  <div className="rounded-xl p-2 bg-sky-500/10 text-brand">CEX / Dorina V1</div>
+                  <div className="rounded-xl p-2 bg-sky-500/10 text-brand">Futures / Dorina V1</div>
                   <div className="rounded-xl p-2 bg-amber-500/10 text-amber-500">DEX / Sniper</div>
                   <div className="rounded-xl p-2 bg-emerald-500/10 text-jade">Smart Copy V2</div>
                   <div className="rounded-xl p-2 bg-violet-500/10 text-violet-400">Perp DEX</div>

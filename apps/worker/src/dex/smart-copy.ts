@@ -26,7 +26,15 @@ import {
   fetchErc20BalanceAndAllowance,
   signAndBroadcastEvmTx,
 } from './evm-tx.js';
+import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
+import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
+import {
+  atomicCreditPaperBalance,
+  atomicDebitPaperBalance,
+  recordPaperWalletLedger,
+  runWithUserExecutionLock,
+} from '../services/paper-wallet.js';
 import { isPaperCopyPositionRow, round2 } from '../services/portfolio-accounting.js';
 import {
   buildMultiDappRoutes,
@@ -1694,12 +1702,42 @@ export async function ensureUserCopyVault(
   );
 
   const id = randomId('cvault');
-  await env.DB.prepare(
-    `INSERT INTO user_copy_vaults (id, user_id, evm_address, solana_address, tron_address, encrypted_keys_json, allowance_limit_usd, auto_withdraw_to_trust, is_active)
-     VALUES (?, ?, ?, ?, ?, ?, 500, 1, 1)`
-  )
-    .bind(id, userId, evmAddress, solanaAddress, tronAddress, encryptedKeys)
-    .run();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO user_copy_vaults (id, user_id, evm_address, solana_address, tron_address, encrypted_keys_json, allowance_limit_usd, auto_withdraw_to_trust, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, 500, 1, 1)`
+    )
+      .bind(id, userId, evmAddress, solanaAddress, tronAddress, encryptedKeys)
+      .run();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/UNIQUE/i.test(msg)) {
+      const winner = await env.DB.prepare(
+        `SELECT id, evm_address, solana_address, tron_address, allowance_limit_usd, auto_withdraw_to_trust
+         FROM user_copy_vaults WHERE user_id = ? LIMIT 1`
+      )
+        .bind(userId)
+        .first<{
+          id: string;
+          evm_address: string;
+          solana_address: string;
+          tron_address: string | null;
+          allowance_limit_usd: number;
+          auto_withdraw_to_trust: number;
+        }>();
+      if (winner) {
+        return {
+          id: winner.id,
+          evmAddress: winner.evm_address,
+          solanaAddress: winner.solana_address,
+          tronAddress: winner.tron_address || '',
+          allowanceLimitUsd: Number(winner.allowance_limit_usd || 500),
+          autoWithdrawToTrust: Boolean(winner.auto_withdraw_to_trust),
+        };
+      }
+    }
+    throw err;
+  }
 
   return {
     id,
@@ -2476,6 +2514,13 @@ async function evaluateAiGuardForToken(
   return { approved: true, note: `AI-Guard: تایید با امتیاز ایمنی ${safety.safetyScore}/100` };
 }
 
+function parseUtcMs(ts: string | null | undefined): number {
+  if (!ts) return NaN;
+  const clean = ts.trim();
+  if (clean.endsWith('Z') || /[+-]\d{2}:?\d{2}$/.test(clean)) return Date.parse(clean);
+  return Date.parse(`${clean.replace(' ', 'T')}Z`);
+}
+
 export async function executeSmartCopySignalForRule(
   env: Env,
   rule: CopyFollowRuleRow,
@@ -2494,9 +2539,38 @@ export async function executeSmartCopySignalForRule(
   message: string;
   routes?: MultiDappRoute[];
 }> {
+  return runWithUserExecutionLock(rule.user_id, () =>
+    executeSmartCopySignalForRuleLocked(env, rule, signal)
+  );
+}
+
+async function executeSmartCopySignalForRuleLocked(
+  env: Env,
+  ruleSnapshot: CopyFollowRuleRow,
+  signal: {
+    chainId: string;
+    tokenAddress: string;
+    tokenSymbol?: string;
+    tokenName?: string;
+    side?: 'BUY' | 'SELL';
+    traderSizeUsd?: number;
+  }
+): Promise<{
+  ok: boolean;
+  status: string;
+  positionId?: string;
+  message: string;
+  routes?: MultiDappRoute[];
+}> {
+  const rule =
+    (await env.DB.prepare(`SELECT * FROM copy_follow_rules WHERE id = ? AND user_id = ? LIMIT 1`)
+      .bind(ruleSnapshot.id, ruleSnapshot.user_id)
+      .first<CopyFollowRuleRow>()
+      .catch(() => null)) ?? ruleSnapshot;
+
   const side = signal.side || 'BUY';
 
-  // Handle Copy Sells: if trader sold and user enabled copy_sells, close matching open positions
+  // Handle Copy Sells: if trader sold and user enabled copy_sells, close matching open positions at live market price
   if (side === 'SELL' && rule.copy_sells) {
     const openMatch = await env.DB.prepare(
       `SELECT * FROM copy_positions_v2
@@ -2507,7 +2581,9 @@ export async function executeSmartCopySignalForRule(
 
     let closedCount = 0;
     for (const pos of openMatch.results) {
-      await closeCopyPositionV2(env, pos, pos.current_price_usd, 'Copy Sell (فروش همراه تریدر)');
+      const pools = await getDexTokenPools(pos.chain_id, pos.token_address).catch(() => []);
+      const livePx = Number(pools[0]?.priceUsd || pos.current_price_usd || pos.entry_price_usd);
+      await closeCopyPositionV2(env, pos, livePx, 'Copy Sell (فروش همراه تریدر)');
       closedCount++;
     }
     return {
@@ -2524,15 +2600,33 @@ export async function executeSmartCopySignalForRule(
   const userIsPaper = (botModeRow?.trading_mode || 'PAPER').toUpperCase() === 'PAPER';
   const effectiveExecutionMode: CopyFollowRuleRow['execution_mode'] = userIsPaper ? 'PAPER_SIMULATOR' : rule.execution_mode;
 
-  // 0. Check 3% server profit-fee standing before opening new LIVE copy-vault trades
-  if (!userIsPaper && effectiveExecutionMode !== 'TRUST_ONE_CLICK') {
-    const feeCheck = await checkLiveFeeEnforcement(env.DB, rule.user_id);
-    if (!feeCheck.allowed) {
+  // 0. Enforce onboarding + account verification + 3% server profit-fee standing before opening LIVE copy trades
+  if (!userIsPaper) {
+    const onboardingGate = await checkPreTradeOnboardingGate(env.DB, rule.user_id);
+    if (!onboardingGate.ok) {
       return {
         ok: false,
-        status: 'FEE_SETTLEMENT_REQUIRED',
-        message: feeCheck.reasonFa || 'کپی‌ترید لایو تا تسویه کارمزد ۳٪ معوق قفل شده است (پوزیشن‌های باز همچنان مدیریت می‌شوند).',
+        status: onboardingGate.code || 'ONBOARDING_GATE_REQUIRED',
+        message: onboardingGate.error || 'ابتدا حالت معاملاتی و قوانین ریسک را در پنل تایید کنید.',
       };
+    }
+    const liveVer = await enforceLiveVerificationOrFail(env, rule.user_id);
+    if (!liveVer.ok) {
+      return {
+        ok: false,
+        status: liveVer.code || 'LIVE_VERIFICATION_REQUIRED',
+        message: liveVer.errorFa || 'برای اجرای کپی‌ترید واقعی تایید هویت حساب الزامی است.',
+      };
+    }
+    if (effectiveExecutionMode !== 'TRUST_ONE_CLICK') {
+      const feeCheck = await checkLiveFeeEnforcement(env.DB, rule.user_id);
+      if (!feeCheck.allowed) {
+        return {
+          ok: false,
+          status: 'FEE_SETTLEMENT_REQUIRED',
+          message: feeCheck.reasonFa || 'کپی‌ترید لایو تا تسویه کارمزد ۳٪ معوق قفل شده است (پوزیشن‌های باز همچنان مدیریت می‌شوند).',
+        };
+      }
     }
   }
 
@@ -2687,31 +2781,21 @@ export async function executeSmartCopySignalForRule(
   let paperDebited = false;
 
   if (isPaperCopy) {
-    const balRow = await env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-      .bind(rule.user_id)
-      .first<{ paper_balance: string }>()
-      .catch(() => null);
-    const curBal = Number(balRow?.paper_balance ?? 0);
-    if (curBal < desiredMargin) {
+    const debit = await atomicDebitPaperBalance(env.DB, rule.user_id, desiredMargin);
+    if (!debit.ok) {
       return {
         ok: false,
         status: 'INSUFFICIENT_PAPER_BALANCE',
-        message: `موجودی آزاد دمو ($${curBal.toFixed(2)}) برای کپی $${desiredMargin.toFixed(2)} کافی نیست.`,
+        message: `موجودی آزاد دمو ($${debit.balanceAfter.toFixed(2)}) برای کپی $${desiredMargin.toFixed(2)} کافی نیست.`,
       };
     }
-    const nextBal = round2(curBal - desiredMargin);
-    await env.DB.prepare(
-      `UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
-    )
-      .bind(String(nextBal), rule.user_id)
-      .run();
-    await env.DB.prepare(
-      `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-       VALUES (?, ?, 'PAPER', 'COPY_OPEN', ?, ?, ?)`
-    )
-      .bind(randomId('wl'), rule.user_id, -desiredMargin, nextBal, `کپی‌ترید دمو ${tokenSym} از ${rule.trader_label}`)
-      .run()
-      .catch(() => {});
+    await recordPaperWalletLedger(env.DB, {
+      userId: rule.user_id,
+      eventType: 'COPY_OPEN',
+      amountUsd: -desiredMargin,
+      balanceAfter: debit.balanceAfter,
+      note: `کپی‌ترید دمو ${tokenSym} از ${rule.trader_label}`,
+    });
     txHash = `paper_copy_${posId}`;
     paperDebited = true;
     aiNote = `${aiNote} | شبیه‌ساز دمو با قیمت لحظه‌ای DexScreener (کسر از موجودی دمو)`;
@@ -2879,12 +2963,20 @@ export async function closeCopyPositionV2(
   exitPriceUsd: number,
   reason: string
 ): Promise<void> {
-  const isPaper = isPaperCopyPositionRow(pos);
+  const fresh = await env.DB.prepare(`SELECT * FROM copy_positions_v2 WHERE id = ? LIMIT 1`)
+    .bind(pos.id)
+    .first<CopyPositionV2Row>()
+    .catch(() => null);
+  if (!fresh || fresh.status !== 'OPEN') {
+    return;
+  }
+
+  const isPaper = isPaperCopyPositionRow(fresh);
   let liveSellNote = '';
-  if (!isPaper && pos.direction !== 'SHORT' && pos.tx_hash && !pos.tx_hash.startsWith('paper_')) {
-    const chLower = normalizeDexChainId(pos.chain_id);
+  if (!isPaper && fresh.direction !== 'SHORT' && fresh.tx_hash && !fresh.tx_hash.startsWith('paper_')) {
+    const chLower = normalizeDexChainId(fresh.chain_id);
     if (chLower === 'solana') {
-      const sellRes = await executeLiveSolanaVaultSellSwap(env, pos.user_id, pos.token_address, 100, 1500).catch(
+      const sellRes = await executeLiveSolanaVaultSellSwap(env, fresh.user_id, fresh.token_address, 100, 1500).catch(
         () => null
       );
       if (sellRes?.txHash) liveSellNote = ` | SELL TX: ${sellRes.txHash}`;
@@ -2892,9 +2984,9 @@ export async function closeCopyPositionV2(
     } else if (EVM_CHAIN_CONFIG[chLower]) {
       const sellRes = await executeLiveEvmVaultSellSwap(
         env,
-        pos.user_id,
+        fresh.user_id,
         chLower,
-        pos.token_address,
+        fresh.token_address,
         100,
         10
       ).catch(() => null);
@@ -2903,102 +2995,227 @@ export async function closeCopyPositionV2(
     }
   }
 
-  const entry = Math.max(1e-12, Number(pos.entry_price_usd));
+  const entry = Math.max(1e-12, Number(fresh.entry_price_usd));
   const rawPct = ((exitPriceUsd - entry) / entry) * 100;
-  const dirPct = pos.direction === 'SHORT' ? -rawPct : rawPct;
-  const remMargin = Number(pos.margin_usd) * (Math.max(0, Number(pos.remaining_pct)) / 100);
+  const dirPct = fresh.direction === 'SHORT' ? -rawPct : rawPct;
+  const remMargin = Number(fresh.margin_usd) * (Math.max(0, Number(fresh.remaining_pct)) / 100);
   const closingLegPnlUsd = (remMargin * dirPct) / 100;
-  const finalUsd = closingLegPnlUsd + Number(pos.pnl_usd || 0);
+  const finalUsd = closingLegPnlUsd + Number(fresh.pnl_usd || 0);
   const lossIncrement = finalUsd < 0 ? Math.abs(finalUsd) : 0;
 
-  await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE copy_positions_v2
-       SET current_price_usd = ?, pnl_pct = ?, pnl_usd = ?, remaining_pct = 0, status = 'CLOSED',
-           ai_guard_note = COALESCE(ai_guard_note, '') || ' | ' || ?, closed_at = datetime('now')
-       WHERE id = ?`
-    ).bind(exitPriceUsd, Number(dirPct.toFixed(2)), Number(finalUsd.toFixed(2)), `${reason}${liveSellNote}`, pos.id),
-    env.DB.prepare(
-      `UPDATE copy_follow_rules
-       SET used_margin_usd = MAX(0, used_margin_usd - ?),
-           daily_loss_used_usd = daily_loss_used_usd + ?,
-           updated_at = datetime('now')
-       WHERE id = ?`
-    ).bind(pos.margin_usd, Number(lossIncrement.toFixed(2)), pos.rule_id),
-  ]);
+  const closeUpd = await env.DB.prepare(
+    `UPDATE copy_positions_v2
+     SET current_price_usd = ?, pnl_pct = ?, pnl_usd = ?, remaining_pct = 0, status = 'CLOSED',
+         ai_guard_note = COALESCE(ai_guard_note, '') || ' | ' || ?, closed_at = datetime('now')
+     WHERE id = ? AND status = 'OPEN'`
+  )
+    .bind(exitPriceUsd, Number(dirPct.toFixed(2)), Number(finalUsd.toFixed(2)), `${reason}${liveSellNote}`, fresh.id)
+    .run();
+
+  if (!closeUpd.meta?.changes || closeUpd.meta.changes < 1) {
+    return;
+  }
+
+  await env.DB.prepare(
+    `UPDATE copy_follow_rules
+     SET used_margin_usd = MAX(0, used_margin_usd - ?),
+         daily_loss_used_usd = daily_loss_used_usd + ?,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(round2(remMargin), Number(lossIncrement.toFixed(2)), fresh.rule_id)
+    .run();
 
   if (isPaper) {
-    const balRow = await env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-      .bind(pos.user_id)
-      .first<{ paper_balance: string }>()
-      .catch(() => null);
-    const curBal = Number(balRow?.paper_balance ?? 0);
     // Only credit back remaining margin + this closing leg's PnL (partial TP legs were already credited when executed)
     const creditBack = Math.max(0, remMargin + closingLegPnlUsd);
-    const nextBal = round2(curBal + creditBack);
-    await env.DB.prepare(
-      `UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
-    )
-      .bind(String(nextBal), pos.user_id)
-      .run()
-      .catch(() => {});
-    await env.DB.prepare(
-      `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-       VALUES (?, ?, 'PAPER', 'COPY_CLOSE', ?, ?, ?)`
-    )
-      .bind(
-        randomId('wl'),
-        pos.user_id,
-        round2(closingLegPnlUsd),
-        nextBal,
-        `بستن کپی‌ترید ${pos.token_symbol} (${reason})`
-      )
-      .run()
-      .catch(() => {});
+    const nextBal = await atomicCreditPaperBalance(env.DB, fresh.user_id, creditBack);
+    await recordPaperWalletLedger(env.DB, {
+      userId: fresh.user_id,
+      eventType: 'COPY_CLOSE',
+      amountUsd: round2(closingLegPnlUsd),
+      balanceAfter: nextBal,
+      note: `بستن کپی‌ترید ${fresh.token_symbol} (${reason})`,
+    });
   } else {
     await recordProfitShareServerFee(env.DB, {
-      userId: pos.user_id,
-      tradeId: pos.id,
+      userId: fresh.user_id,
+      tradeId: fresh.id,
       source: 'COPY_V2_LIVE',
-      symbol: pos.token_symbol,
+      symbol: fresh.token_symbol,
       mode: 'LIVE',
       realizedPnlUsd: finalUsd,
-      tradeAmountUsd: Number(pos.margin_usd || 0),
+      tradeAmountUsd: Number(fresh.margin_usd || 0),
     }).catch(() => {});
   }
 }
 
+export async function partialCloseCopyPositionV2(
+  env: Env,
+  pos: CopyPositionV2Row,
+  sellShareOfRemainingPct: number,
+  exitPriceUsd: number,
+  reason: string
+): Promise<{
+  ok: boolean;
+  closedFully: boolean;
+  remainingPct: number;
+  realizedLegUsd: number;
+  status: string;
+}> {
+  const fresh = await env.DB.prepare(`SELECT * FROM copy_positions_v2 WHERE id = ? LIMIT 1`)
+    .bind(pos.id)
+    .first<CopyPositionV2Row>()
+    .catch(() => null);
+  if (!fresh || fresh.status !== 'OPEN') {
+    return {
+      ok: false,
+      closedFully: false,
+      remainingPct: Number(fresh?.remaining_pct ?? 0),
+      realizedLegUsd: 0,
+      status: fresh?.status || 'NOT_FOUND',
+    };
+  }
+
+  const curRemPct = Math.max(0, Number(fresh.remaining_pct));
+  const share = Math.max(1, Math.min(100, sellShareOfRemainingPct));
+  const soldInitialPct = Number(((curRemPct * share) / 100).toFixed(1));
+  const nextRemPct = Number((curRemPct - soldInitialPct).toFixed(1));
+
+  if (share >= 99 || nextRemPct <= 1) {
+    await closeCopyPositionV2(env, fresh, exitPriceUsd, reason);
+    return {
+      ok: true,
+      closedFully: true,
+      remainingPct: 0,
+      realizedLegUsd: 0,
+      status: 'CLOSED',
+    };
+  }
+
+  const isPaper = isPaperCopyPositionRow(fresh);
+  let liveSellNote = '';
+  if (!isPaper && fresh.direction !== 'SHORT' && fresh.tx_hash && !fresh.tx_hash.startsWith('paper_')) {
+    const chLower = normalizeDexChainId(fresh.chain_id);
+    if (chLower === 'solana') {
+      const sellRes = await executeLiveSolanaVaultSellSwap(env, fresh.user_id, fresh.token_address, share, 1500).catch(
+        () => null
+      );
+      if (sellRes?.txHash) liveSellNote = ` | PARTIAL TX: ${sellRes.txHash}`;
+      else if (sellRes?.note) liveSellNote = ` | ${sellRes.note}`;
+    } else if (EVM_CHAIN_CONFIG[chLower]) {
+      const sellRes = await executeLiveEvmVaultSellSwap(
+        env,
+        fresh.user_id,
+        chLower,
+        fresh.token_address,
+        share,
+        10
+      ).catch(() => null);
+      if (sellRes?.txHash) liveSellNote = ` | PARTIAL TX: ${sellRes.txHash}`;
+      else if (sellRes?.note) liveSellNote = ` | ${sellRes.note}`;
+    }
+  }
+
+  const entry = Math.max(1e-12, Number(fresh.entry_price_usd));
+  const rawPct = ((exitPriceUsd - entry) / entry) * 100;
+  const dirPct = fresh.direction === 'SHORT' ? -rawPct : rawPct;
+  const marginFreed = Number(fresh.margin_usd) * (soldInitialPct / 100);
+  const legPnlUsd = (marginFreed * dirPct) / 100;
+  const updatedPnlUsd = Number(fresh.pnl_usd || 0) + legPnlUsd;
+
+  const upd = await env.DB.prepare(
+    `UPDATE copy_positions_v2
+     SET current_price_usd = ?, pnl_pct = ?, peak_pnl_pct = MAX(peak_pnl_pct, ?),
+         pnl_usd = ?, remaining_pct = ?,
+         ai_guard_note = COALESCE(ai_guard_note, '') || ' | ' || ?
+     WHERE id = ? AND status = 'OPEN'`
+  )
+    .bind(
+      exitPriceUsd,
+      Number(dirPct.toFixed(2)),
+      Number(dirPct.toFixed(2)),
+      Number(updatedPnlUsd.toFixed(2)),
+      nextRemPct,
+      `${reason} (${soldInitialPct.toFixed(0)}%)${liveSellNote}`,
+      fresh.id
+    )
+    .run();
+
+  if (!upd.meta?.changes || upd.meta.changes < 1) {
+    return { ok: false, closedFully: false, remainingPct: curRemPct, realizedLegUsd: 0, status: 'CONFLICT' };
+  }
+
+  await env.DB.prepare(
+    `UPDATE copy_follow_rules
+     SET used_margin_usd = MAX(0, used_margin_usd - ?), updated_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(round2(marginFreed), fresh.rule_id)
+    .run()
+    .catch(() => {});
+
+  if (isPaper) {
+    const creditUsd = Math.max(0, marginFreed + legPnlUsd);
+    const nextBal = await atomicCreditPaperBalance(env.DB, fresh.user_id, creditUsd);
+    await recordPaperWalletLedger(env.DB, {
+      userId: fresh.user_id,
+      eventType: 'COPY_PARTIAL_TP',
+      amountUsd: round2(legPnlUsd),
+      balanceAfter: nextBal,
+      note: `فروش ${share.toFixed(0)}% کپی‌ترید ${fresh.token_symbol} (${reason})`,
+    });
+  }
+
+  return {
+    ok: true,
+    closedFully: false,
+    remainingPct: nextRemPct,
+    realizedLegUsd: round2(legPnlUsd),
+    status: 'OPEN',
+  };
+}
+
 export async function reconcileCopyPositionsV2(env: Env, userId?: string): Promise<number> {
+  const selectCols = `
+    SELECT p.*,
+           COALESCE(r.tp1_pct, 25) AS tp1_pct,
+           COALESCE(r.tp1_sell_pct, 40) AS tp1_sell_pct,
+           COALESCE(r.tp2_pct, 60) AS tp2_pct,
+           COALESCE(r.tp2_sell_pct, 40) AS tp2_sell_pct,
+           COALESCE(r.tp3_pct, 120) AS tp3_pct,
+           COALESCE(r.moonbag_pct, 0) AS moonbag_pct,
+           COALESCE(r.stop_loss_pct, 15) AS stop_loss_pct,
+           COALESCE(r.trailing_activate_pct, 25) AS trailing_activate_pct,
+           COALESCE(r.trailing_drop_pct, 10) AS trailing_drop_pct,
+           COALESCE(r.break_even_pct, 15) AS break_even_pct,
+           COALESCE(r.time_limit_hours, 72) AS time_limit_hours,
+           COALESCE(r.dev_sell_auto_exit, 1) AS dev_sell_auto_exit
+    FROM copy_positions_v2 p
+    LEFT JOIN copy_follow_rules r ON r.id = p.rule_id`;
+
   const query = userId
-    ? `SELECT p.*, r.tp1_pct, r.tp1_sell_pct, r.tp2_pct, r.tp2_sell_pct, r.tp3_pct, r.moonbag_pct,
-              r.stop_loss_pct, r.trailing_activate_pct, r.trailing_drop_pct, r.break_even_pct, r.time_limit_hours, r.dev_sell_auto_exit
-       FROM copy_positions_v2 p
-       JOIN copy_follow_rules r ON r.id = p.rule_id
-       WHERE p.user_id = ? AND p.status = 'OPEN' LIMIT 40`
-    : `SELECT p.*, r.tp1_pct, r.tp1_sell_pct, r.tp2_pct, r.tp2_sell_pct, r.tp3_pct, r.moonbag_pct,
-              r.stop_loss_pct, r.trailing_activate_pct, r.trailing_drop_pct, r.break_even_pct, r.time_limit_hours, r.dev_sell_auto_exit
-       FROM copy_positions_v2 p
-       JOIN copy_follow_rules r ON r.id = p.rule_id
-       WHERE p.status = 'OPEN' LIMIT 40`;
+    ? `${selectCols} WHERE p.user_id = ? AND p.status = 'OPEN' LIMIT 40`
+    : `${selectCols} WHERE p.status = 'OPEN' LIMIT 40`;
+
+  type ReconcileCopyRow = CopyPositionV2Row & {
+    tp1_pct: number;
+    tp1_sell_pct: number;
+    tp2_pct: number;
+    tp2_sell_pct: number;
+    tp3_pct: number;
+    moonbag_pct: number;
+    stop_loss_pct: number;
+    trailing_activate_pct: number;
+    trailing_drop_pct: number;
+    break_even_pct: number;
+    time_limit_hours: number;
+    dev_sell_auto_exit: number;
+  };
 
   const res = await (userId ? env.DB.prepare(query).bind(userId) : env.DB.prepare(query))
-    .all<
-      CopyPositionV2Row & {
-        tp1_pct: number;
-        tp1_sell_pct: number;
-        tp2_pct: number;
-        tp2_sell_pct: number;
-        tp3_pct: number;
-        moonbag_pct: number;
-        stop_loss_pct: number;
-        trailing_activate_pct: number;
-        trailing_drop_pct: number;
-        break_even_pct: number;
-        time_limit_hours: number;
-        dev_sell_auto_exit: number;
-      }
-    >()
-    .catch(() => ({ results: [] }));
+    .all<ReconcileCopyRow>()
+    .catch(() => ({ results: [] as ReconcileCopyRow[] }));
 
   if (!res.results.length) return 0;
 
@@ -3006,165 +3223,172 @@ export async function reconcileCopyPositionsV2(env: Env, userId?: string): Promi
   for (const pos of res.results) {
     const pools = await getDexTokenPools(pos.chain_id, pos.token_address).catch(() => []);
     const primaryPool = pools[0];
-    const livePrice = Number(primaryPool?.priceUsd || pos.current_price_usd);
-    if (!Number.isFinite(livePrice) || livePrice <= 0) continue;
+    const fetchedLivePrice = Number(primaryPool?.priceUsd || pos.current_price_usd);
+    if (!Number.isFinite(fetchedLivePrice) || fetchedLivePrice <= 0) continue;
 
-    const entry = Math.max(1e-12, Number(pos.entry_price_usd));
-    const rawPct = ((livePrice - entry) / entry) * 100;
-    const pnlPct = pos.direction === 'SHORT' ? -rawPct : rawPct;
-    const peakPct = Math.max(Number(pos.peak_pnl_pct || 0), pnlPct);
+    const didUpdate = await runWithUserExecutionLock(pos.user_id, async () => {
+      const fresh = await env.DB.prepare(`${selectCols} WHERE p.id = ? AND p.status = 'OPEN' LIMIT 1`)
+        .bind(pos.id)
+        .first<ReconcileCopyRow>()
+        .catch(() => null);
+      if (!fresh) return false;
 
-    // Check Dev-Sell / Liquidity Dump Emergency Auto-Exit
-    if (pos.dev_sell_auto_exit && primaryPool) {
-      const m5B = Number(primaryPool.txns?.m5?.buys || 0);
-      const m5S = Number(primaryPool.txns?.m5?.sells || 0);
-      const liqUsd = Number(primaryPool.liquidity?.usd || 0);
-      if ((liqUsd > 0 && liqUsd < 2000) || (m5S >= 18 && m5S > m5B * 4.5 && pnlPct < -8)) {
+      const livePrice = Number(primaryPool?.priceUsd || fresh.current_price_usd);
+      if (!Number.isFinite(livePrice) || livePrice <= 0) return false;
+
+      const entry = Math.max(1e-12, Number(fresh.entry_price_usd));
+      const rawPct = ((livePrice - entry) / entry) * 100;
+      const pnlPct = fresh.direction === 'SHORT' ? -rawPct : rawPct;
+      const peakPct = Math.max(Number(fresh.peak_pnl_pct || 0), pnlPct);
+
+      // Check Dev-Sell / Liquidity Dump Emergency Auto-Exit
+      if (fresh.dev_sell_auto_exit && primaryPool) {
+        const m5B = Number(primaryPool.txns?.m5?.buys || 0);
+        const m5S = Number(primaryPool.txns?.m5?.sells || 0);
+        const liqUsd = Number(primaryPool.liquidity?.usd || 0);
+        if ((liqUsd > 0 && liqUsd < 2000) || (m5S >= 18 && m5S > m5B * 4.5 && pnlPct < -8)) {
+          await closeCopyPositionV2(
+            env,
+            fresh,
+            livePrice,
+            'Dev-Sell / Dump Guard Emergency Exit'
+          );
+          return true;
+        }
+      }
+
+      // Check Stop Loss or Break-Even (guard break_even_pct > 0 so 0 never triggers immediate SL=0.5%)
+      const breakEvenTriggered =
+        Boolean(fresh.tp1_hit) || (Number(fresh.break_even_pct) > 0 && peakPct >= Number(fresh.break_even_pct));
+      const effectiveSl = breakEvenTriggered ? 0.5 : -Number(fresh.stop_loss_pct || 15);
+      if (pnlPct <= effectiveSl) {
         await closeCopyPositionV2(
           env,
-          pos,
+          fresh,
           livePrice,
-          'Dev-Sell / Dump Guard Emergency Exit'
+          effectiveSl > 0 ? 'Break-Even Risk-Free Exit' : `Stop Loss (-${fresh.stop_loss_pct}%)`
         );
-        updated++;
-        continue;
+        return true;
       }
-    }
 
-    // Check Stop Loss or Break-Even
-    const effectiveSl = pos.tp1_hit || peakPct >= pos.break_even_pct ? 0.5 : -pos.stop_loss_pct;
-    if (pnlPct <= effectiveSl) {
-      await closeCopyPositionV2(
-        env,
-        pos,
-        livePrice,
-        effectiveSl > 0 ? 'Break-Even Risk-Free Exit' : `Stop Loss (-${pos.stop_loss_pct}%)`
-      );
-      updated++;
-      continue;
-    }
-
-    // Check Trailing Stop
-    if (peakPct >= pos.trailing_activate_pct && pnlPct <= peakPct - pos.trailing_drop_pct) {
-      await closeCopyPositionV2(env, pos, livePrice, `Trailing Stop (+${pnlPct.toFixed(1)}%)`);
-      updated++;
-      continue;
-    }
-
-    // Check Time Limit
-    const ageHours = (Date.now() - Date.parse(pos.opened_at)) / 3600_000;
-    if (pos.time_limit_hours > 0 && ageHours >= pos.time_limit_hours && pnlPct < pos.tp1_pct) {
-      await closeCopyPositionV2(env, pos, livePrice, `Time Limit (${pos.time_limit_hours}h)`);
-      updated++;
-      continue;
-    }
-
-    // Tiered TP1 / TP2 / TP3 (preserving Moonbag %)
-    let rem = Number(pos.remaining_pct);
-    let realizedUsd = Number(pos.pnl_usd);
-    let tp1Hit = pos.tp1_hit;
-    let tp2Hit = pos.tp2_hit;
-    let tp3Hit = pos.tp3_hit;
-    let soldPctThisTick = 0;
-    let realizedThisTick = 0;
-
-    if (!tp1Hit && pnlPct >= pos.tp1_pct) {
-      const sellFrac = Math.min(rem - pos.moonbag_pct, pos.tp1_sell_pct);
-      if (sellFrac > 0) {
-        const legPnl = (pos.margin_usd * (sellFrac / 100) * pnlPct) / 100;
-        realizedUsd += legPnl;
-        realizedThisTick += legPnl;
-        soldPctThisTick += sellFrac;
-        rem -= sellFrac;
+      // Check Trailing Stop (guard trailing_activate_pct > 0)
+      if (
+        Number(fresh.trailing_activate_pct) > 0 &&
+        peakPct >= Number(fresh.trailing_activate_pct) &&
+        pnlPct <= peakPct - Number(fresh.trailing_drop_pct || 10)
+      ) {
+        await closeCopyPositionV2(env, fresh, livePrice, `Trailing Stop (+${pnlPct.toFixed(1)}%)`);
+        return true;
       }
-      tp1Hit = 1;
-    }
-    if (!tp2Hit && pnlPct >= pos.tp2_pct) {
-      const sellFrac = Math.min(rem - pos.moonbag_pct, pos.tp2_sell_pct);
-      if (sellFrac > 0) {
-        const legPnl = (pos.margin_usd * (sellFrac / 100) * pnlPct) / 100;
-        realizedUsd += legPnl;
-        realizedThisTick += legPnl;
-        soldPctThisTick += sellFrac;
-        rem -= sellFrac;
-      }
-      tp2Hit = 1;
-    }
-    if (!tp3Hit && pnlPct >= pos.tp3_pct) {
-      const sellFrac = Math.max(0, rem - pos.moonbag_pct);
-      if (sellFrac > 0) {
-        const legPnl = (pos.margin_usd * (sellFrac / 100) * pnlPct) / 100;
-        realizedUsd += legPnl;
-        realizedThisTick += legPnl;
-        soldPctThisTick += sellFrac;
-        rem -= sellFrac;
-      }
-      tp3Hit = 1;
-      if (rem <= 0.5) {
-        await closeCopyPositionV2(env, pos, livePrice, 'TP3 Full Target');
-        updated++;
-        continue;
-      }
-    }
 
-    if (soldPctThisTick > 0 && !isPaperCopyPositionRow(pos) && pos.direction !== 'SHORT' && pos.tx_hash && !pos.tx_hash.startsWith('paper_')) {
-      const sellSlicePct = Math.max(1, Math.min(100, Math.round((soldPctThisTick / Math.max(1, Number(pos.remaining_pct))) * 100)));
-      const chLower = normalizeDexChainId(pos.chain_id);
-      if (chLower === 'solana') {
-        await executeLiveSolanaVaultSellSwap(env, pos.user_id, pos.token_address, sellSlicePct, 1500).catch(() => null);
-      } else if (EVM_CHAIN_CONFIG[chLower]) {
-        await executeLiveEvmVaultSellSwap(env, pos.user_id, chLower, pos.token_address, sellSlicePct, 10).catch(() => null);
+      // Check Time Limit (UTC-safe parse)
+      const openedMs = parseUtcMs(fresh.opened_at);
+      const ageHours = Number.isFinite(openedMs) ? (Date.now() - openedMs) / 3600_000 : 0;
+      if (fresh.time_limit_hours > 0 && ageHours >= fresh.time_limit_hours && pnlPct < fresh.tp1_pct) {
+        await closeCopyPositionV2(env, fresh, livePrice, `Time Limit (${fresh.time_limit_hours}h)`);
+        return true;
       }
-    }
 
-    if (soldPctThisTick > 0 && isPaperCopyPositionRow(pos)) {
-      const marginFreed = Number(pos.margin_usd) * (soldPctThisTick / 100);
-      const balRow = await env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-        .bind(pos.user_id)
-        .first<{ paper_balance: string }>()
-        .catch(() => null);
-      const curBal = Number(balRow?.paper_balance ?? 0);
-      const nextBal = round2(curBal + Math.max(0, marginFreed + realizedThisTick));
-      await env.DB.batch([
-        env.DB.prepare(`UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`).bind(
-          String(nextBal),
-          pos.user_id
-        ),
-        env.DB.prepare(
+      // Tiered TP1 / TP2 / TP3 (preserving Moonbag %)
+      let rem = Number(fresh.remaining_pct);
+      let realizedUsd = Number(fresh.pnl_usd);
+      let tp1Hit = fresh.tp1_hit;
+      let tp2Hit = fresh.tp2_hit;
+      let tp3Hit = fresh.tp3_hit;
+      let soldPctThisTick = 0;
+      let realizedThisTick = 0;
+
+      if (!tp1Hit && pnlPct >= fresh.tp1_pct) {
+        const sellFrac = Math.min(rem - fresh.moonbag_pct, fresh.tp1_sell_pct);
+        if (sellFrac > 0) {
+          const legPnl = (fresh.margin_usd * (sellFrac / 100) * pnlPct) / 100;
+          realizedUsd += legPnl;
+          realizedThisTick += legPnl;
+          soldPctThisTick += sellFrac;
+          rem -= sellFrac;
+        }
+        tp1Hit = 1;
+      }
+      if (!tp2Hit && pnlPct >= fresh.tp2_pct) {
+        const sellFrac = Math.min(rem - fresh.moonbag_pct, fresh.tp2_sell_pct);
+        if (sellFrac > 0) {
+          const legPnl = (fresh.margin_usd * (sellFrac / 100) * pnlPct) / 100;
+          realizedUsd += legPnl;
+          realizedThisTick += legPnl;
+          soldPctThisTick += sellFrac;
+          rem -= sellFrac;
+        }
+        tp2Hit = 1;
+      }
+      if (!tp3Hit && pnlPct >= fresh.tp3_pct) {
+        const sellFrac = Math.max(0, rem - fresh.moonbag_pct);
+        if (sellFrac > 0) {
+          const legPnl = (fresh.margin_usd * (sellFrac / 100) * pnlPct) / 100;
+          realizedUsd += legPnl;
+          realizedThisTick += legPnl;
+          soldPctThisTick += sellFrac;
+          rem -= sellFrac;
+        }
+        tp3Hit = 1;
+        if (rem <= 0.5) {
+          await closeCopyPositionV2(env, fresh, livePrice, 'TP3 Full Target');
+          return true;
+        }
+      }
+
+      if (soldPctThisTick > 0) {
+        if (!isPaperCopyPositionRow(fresh) && fresh.direction !== 'SHORT' && fresh.tx_hash && !fresh.tx_hash.startsWith('paper_')) {
+          const sellSlicePct = Math.max(1, Math.min(100, Math.round((soldPctThisTick / Math.max(1, Number(fresh.remaining_pct))) * 100)));
+          const chLower = normalizeDexChainId(fresh.chain_id);
+          if (chLower === 'solana') {
+            await executeLiveSolanaVaultSellSwap(env, fresh.user_id, fresh.token_address, sellSlicePct, 1500).catch(() => null);
+          } else if (EVM_CHAIN_CONFIG[chLower]) {
+            await executeLiveEvmVaultSellSwap(env, fresh.user_id, chLower, fresh.token_address, sellSlicePct, 10).catch(() => null);
+          }
+        }
+
+        const marginFreed = Number(fresh.margin_usd) * (soldPctThisTick / 100);
+        await env.DB.prepare(
           `UPDATE copy_follow_rules SET used_margin_usd = MAX(0, used_margin_usd - ?), updated_at = datetime('now') WHERE id = ?`
-        ).bind(round2(marginFreed), pos.rule_id),
-        env.DB.prepare(
-          `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-           VALUES (?, ?, 'PAPER', 'COPY_PARTIAL_TP', ?, ?, ?)`
-        ).bind(
-          randomId('wl'),
-          pos.user_id,
-          round2(realizedThisTick),
-          nextBal,
-          `سیو سود پله‌ای کپی‌ترید ${pos.token_symbol} (${soldPctThisTick.toFixed(0)}%)`
-        ),
-      ]).catch(() => {});
-    }
+        )
+          .bind(round2(marginFreed), fresh.rule_id)
+          .run()
+          .catch(() => {});
 
-    await env.DB.prepare(
-      `UPDATE copy_positions_v2
-       SET current_price_usd = ?, pnl_pct = ?, peak_pnl_pct = ?, pnl_usd = ?,
-           remaining_pct = ?, tp1_hit = ?, tp2_hit = ?, tp3_hit = ?
-       WHERE id = ?`
-    )
-      .bind(
-        livePrice,
-        Number(pnlPct.toFixed(2)),
-        Number(peakPct.toFixed(2)),
-        Number(realizedUsd.toFixed(2)),
-        Number(rem.toFixed(1)),
-        tp1Hit,
-        tp2Hit,
-        tp3Hit,
-        pos.id
+        if (isPaperCopyPositionRow(fresh)) {
+          const nextBal = await atomicCreditPaperBalance(env.DB, fresh.user_id, Math.max(0, marginFreed + realizedThisTick));
+          await recordPaperWalletLedger(env.DB, {
+            userId: fresh.user_id,
+            eventType: 'COPY_PARTIAL_TP',
+            amountUsd: round2(realizedThisTick),
+            balanceAfter: nextBal,
+            note: `سیو سود پله‌ای کپی‌ترید ${fresh.token_symbol} (${soldPctThisTick.toFixed(0)}%)`,
+          });
+        }
+      }
+
+      await env.DB.prepare(
+        `UPDATE copy_positions_v2
+         SET current_price_usd = ?, pnl_pct = ?, peak_pnl_pct = ?, pnl_usd = ?,
+             remaining_pct = ?, tp1_hit = ?, tp2_hit = ?, tp3_hit = ?
+         WHERE id = ? AND status = 'OPEN'`
       )
-      .run();
-    updated++;
+        .bind(
+          livePrice,
+          Number(pnlPct.toFixed(2)),
+          Number(peakPct.toFixed(2)),
+          Number(realizedUsd.toFixed(2)),
+          Number(rem.toFixed(1)),
+          tp1Hit,
+          tp2Hit,
+          tp3Hit,
+          fresh.id
+        )
+        .run();
+      return true;
+    });
+
+    if (didUpdate) updated++;
   }
 
   return updated;

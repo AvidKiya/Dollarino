@@ -22,7 +22,7 @@ import {
   resolveTelegramWebhookSecret,
   saveAndConfigureTelegramBot,
 } from '../telegram/token.js';
-import { getCachedSystemSetting } from '../services/settings-cache.js';
+import { getCachedSystemSetting, setCachedSystemSetting } from '../services/settings-cache.js';
 
 export { DEFAULT_TG_COMMANDS };
 
@@ -237,15 +237,23 @@ export async function syncTelegramBotAutoOnVersion(env: Env, targetVersion = '10
   const webhookUrl = `${webAppUrl}/api/webhook/telegram`;
   const webhookSecret = await resolveTelegramWebhookSecret(env);
 
+  const cachedBotUser = await getCachedSystemSetting(env.DB, 'bot_username', '').catch(() => '');
+  if (!cachedBotUser) {
+    const me = await client.getMe().catch(() => null);
+    if (me?.username) {
+      await setCachedSystemSetting(env.DB, 'bot_username', me.username);
+    }
+  }
+
   await client.setMyCommands(DEFAULT_TG_COMMANDS).catch(() => {});
   if (webAppUrl.startsWith('https://')) {
     await client.setChatMenuButton(webAppUrl, 'پنل دلارینو').catch(() => {});
-    await client.setWebhook(webhookUrl, webhookSecret).catch(() => {});
+    const existingInfo = await client.getWebhookInfo().catch(() => null);
+    if (!existingInfo?.url || !existingInfo.url.startsWith('https://')) {
+      await client.setWebhook(webhookUrl, webhookSecret).catch(() => {});
+    }
   }
-  await env.DB.prepare(
-    `INSERT INTO system_settings (key, value, updated_at) VALUES ('tg_bot_synced_version', ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).bind(targetVersion).run().catch(() => {});
+  await setCachedSystemSetting(env.DB, 'tg_bot_synced_version', targetVersion);
   memSyncedVersion = targetVersion;
 }
 

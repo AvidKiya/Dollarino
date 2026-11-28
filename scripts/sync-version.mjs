@@ -11,6 +11,9 @@
 //   - apps/web/src/main.tsx                  (SW cache name)
 //   - apps/web/public/sw.js                  (SW cache name)
 //   - apps/extension/manifest.json           ("version")
+//   - apps/extension/manifests/manifest.edge.json
+//   - apps/extension/manifests/manifest.firefox.json
+//   - apps/android/app/build.gradle.kts      (DOLLARINO_VERSION / VERSION_CODE)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +71,16 @@ patch('apps/web/src/main.tsx', (s) =>
 patch('apps/web/public/sw.js', (s) => s.replace(/dollarino-pwa-v[\d.]+/g, pwaCache));
 
 patch('apps/extension/manifest.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
+patch('apps/extension/manifests/manifest.edge.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
+patch('apps/extension/manifests/manifest.firefox.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
+
+const [maj, min, pat] = version.split('.').map((n) => Number(n));
+const androidCode = maj * 10000 + min * 100 + pat;
+patch('apps/android/app/build.gradle.kts', (s) =>
+  s
+    .replace(/(DOLLARINO_VERSION"\)\.orElse\(")[^"]+("\))/, `$1${version}$2`)
+    .replace(/(DOLLARINO_VERSION_CODE"\)\.map\s*\{\s*it\.toInt\(\)\s*\}\.orElse\()\d+(\))/, `$1${androidCode}$2`)
+);
 
 if (changed.length === 0) {
   console.log(`✓ Everything already on ${version}`);

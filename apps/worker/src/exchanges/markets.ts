@@ -432,15 +432,18 @@ export async function getExchangeMarkets(
 
   list = dedupeMarketsBySymbol(list);
 
-  if (list.length === 0) {
+  const usedStaticFallback = list.length === 0;
+  if (usedStaticFallback) {
     list = FALLBACK_MARKETS.map((m) => ({
       ...m,
       marketType,
       maxLeverage: marketType === 'SPOT' ? 1 : m.maxLeverage,
+      priceSource: 'FALLBACK',
     }));
   }
 
   // Enrich & synchronize with Trust Wallet's complete asset catalog & canonical spot prices
+  let enrichedWithLiveTw = false;
   try {
     const twQuotes = await fetchTrustWalletAlignedMarkets(
       list.map((m) => ({
@@ -462,6 +465,7 @@ export async function getExchangeMarkets(
       const meta = TRUST_WALLET_ASSET_MAP.get(m.base);
       if (!tw && !meta) return m;
       const useTwPrice = tw && tw.priceSource === 'TRUST_COINGECKO' && tw.priceUsd > 0;
+      if (useTwPrice) enrichedWithLiveTw = true;
       const cleanPx = useTwPrice ? tw.priceUsd : Number(m.lastPrice || 0);
       return {
         ...m,
@@ -478,7 +482,7 @@ export async function getExchangeMarkets(
         contractAddress: tw?.contractAddress || meta?.contractAddress,
         logoUrl: tw?.logoUrl || meta?.trustLogoUrl,
         marketCapUsd: tw?.marketCapUsd || 0,
-        priceSource: tw?.priceSource || 'SPOT_AGGREGATE',
+        priceSource: useTwPrice ? tw!.priceSource : m.priceSource || 'SPOT_AGGREGATE',
       };
     });
 
@@ -516,7 +520,9 @@ export async function getExchangeMarkets(
     // Keep exchange list if Trust Wallet catalog sync fails transiently
   }
 
-  MARKET_CACHE.set(cacheKey, { ts: Date.now(), data: list });
+  if (!usedStaticFallback || enrichedWithLiveTw) {
+    MARKET_CACHE.set(cacheKey, { ts: Date.now(), data: list });
+  }
   return list;
 }
 

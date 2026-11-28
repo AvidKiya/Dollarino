@@ -244,6 +244,15 @@ export async function saveAndConfigureTelegramBot(
       .run()
       .catch(() => {});
   }
+  // Ensure public Telegram onboarding & bot access are active whenever Admin links/configures a valid bot token
+  await env.DB.prepare(
+    `INSERT INTO system_settings (key, value, updated_at) VALUES
+       ('auth_telegram_enabled', 'true', datetime('now')),
+       ('bot_private_admin_only', 'false', datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  )
+    .run()
+    .catch(() => {});
   invalidateSettingsCache(env.DB);
   invalidateTelegramTokenCache(env.DB);
 

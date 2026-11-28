@@ -16,17 +16,25 @@ export interface FloatingToastPayload {
 
 type Listener = (toast: FloatingToastPayload) => void;
 type DismissListener = (id: string) => void;
+type ClearListener = () => void;
 
 const listeners = new Set<Listener>();
 const dismissListeners = new Set<DismissListener>();
+const clearListeners = new Set<ClearListener>();
 let seq = 0;
 
-export function subscribeFloatingToasts(onPush: Listener, onDismiss: DismissListener): () => void {
+export function subscribeFloatingToasts(
+  onPush: Listener,
+  onDismiss: DismissListener,
+  onClear?: ClearListener
+): () => void {
   listeners.add(onPush);
   dismissListeners.add(onDismiss);
+  if (onClear) clearListeners.add(onClear);
   return () => {
     listeners.delete(onPush);
     dismissListeners.delete(onDismiss);
+    if (onClear) clearListeners.delete(onClear);
   };
 }
 
@@ -54,4 +62,8 @@ export function pushFloatingToast(
 
 export function dismissFloatingToast(id: string): void {
   for (const fn of dismissListeners) fn(id);
+}
+
+export function clearFloatingToasts(): void {
+  for (const fn of clearListeners) fn();
 }

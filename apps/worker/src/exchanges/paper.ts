@@ -3,18 +3,6 @@ import type { ExchangePosition, FuturesBalance, IExchangeAdapter, Market24hStats
 import { fetchBitunixKlinesFallback, findMarketSpec, normalizeCanonicalSymbol } from './markets.js';
 import { buildToobitRequest, normalizeProxyBaseUrl, type ToobitProxyConfig } from './proxy.js';
 
-const FALLBACK_PRICES: Record<string, number> = {
-  BTCUSDT: 72000,
-  ETHUSDT: 1750,
-  SOLUSDT: 115,
-  BNBUSDT: 580,
-  XRPUSDT: 1.45,
-  TONUSDT: 1.75,
-  DOGEUSDT: 0.14,
-  ADAUSDT: 0.35,
-  AVAXUSDT: 18,
-};
-
 export async function fetchPublicMarket24h(symbol: string, proxyConfig?: ToobitProxyConfig): Promise<Market24hStats> {
   const clean = normalizeCanonicalSymbol(symbol);
   const toobitSym = clean.endsWith('USDT') ? `${clean.slice(0, -4)}-SWAP-USDT` : clean;
@@ -150,9 +138,6 @@ export async function fetchPublicTickerPrice(symbol: string, proxyConfig?: Toobi
     }
   } catch { /* fall through */ }
 
-  const spec = await findMarketSpec('paper', clean, proxyConfig).catch(() => undefined);
-  if (spec && Number(spec.lastPrice) > 0) return spec.lastPrice;
-
   try {
     const res = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${clean}`, {
       signal: AbortSignal.timeout(4000),
@@ -228,8 +213,11 @@ export async function fetchPublicTickerPrice(symbol: string, proxyConfig?: Toobi
     }
   } catch { /* fall through */ }
 
-  // Never inject a hardcoded 100 price for arbitrary altcoins/memecoins
-  return FALLBACK_PRICES[clean] ? String(FALLBACK_PRICES[clean]) : '0';
+  const spec = await findMarketSpec('paper', clean, proxyConfig).catch(() => undefined);
+  if (spec && spec.priceSource !== 'FALLBACK' && Number(spec.lastPrice) > 0) return spec.lastPrice;
+
+  // Never inject stale hardcoded fallback prices into live ticker / SL-TP / Limit reconciliation
+  return '0';
 }
 
 export async function fetchPublicOrderBook(symbol: string, limit = 15, proxyConfig?: ToobitProxyConfig): Promise<{ bids: [string, string][]; asks: [string, string][] }> {
@@ -514,15 +502,45 @@ export class PaperExchangeAdapter implements IExchangeAdapter {
   }
 
   async getBalance(): Promise<FuturesBalance> {
-    const cfg = await this.db.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-      .bind(this.userId)
-      .first<{ paper_balance: string }>();
-    const openRows = await this.db.prepare(
-      `SELECT COALESCE(SUM(CAST(margin_used AS REAL)), 0) as used FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = 'PAPER'`
-    ).bind(this.userId).first<{ used: number }>();
+    const [cfg, openRows, openDexRows, openCopyRows] = await Promise.all([
+      this.db
+        .prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
+        .bind(this.userId)
+        .first<{ paper_balance: string }>(),
+      this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CAST(margin_used AS REAL) * (CAST(remaining_quantity AS REAL) / MAX(1e-9, CAST(initial_quantity AS REAL)))), 0) as used
+           FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = 'PAPER'`
+        )
+        .bind(this.userId)
+        .first<{ used: number }>(),
+      this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CAST(amount_usd AS REAL)), 0) as used
+           FROM dex_trades
+           WHERE user_id = ? AND status = 'OPEN'
+             AND (LOWER(COALESCE(tx_hash, '')) LIKE 'paper_%' OR LOWER(COALESCE(tx_hash, '')) LIKE 'sim_%' OR (COALESCE(tx_hash, '') = '' AND (COALESCE(note, '') LIKE '%دمو%' OR LOWER(COALESCE(note, '')) LIKE '%paper%' OR LOWER(COALESCE(note, '')) LIKE '%demo%')))`
+        )
+        .bind(this.userId)
+        .first<{ used: number }>()
+        .catch(() => ({ used: 0 })),
+      this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CAST(margin_usd AS REAL) * (CAST(remaining_pct AS REAL) / 100.0)), 0) as used
+           FROM copy_positions_v2
+           WHERE user_id = ? AND status = 'OPEN'
+             AND (UPPER(COALESCE(execution_mode, '')) = 'PAPER_SIMULATOR' OR LOWER(COALESCE(tx_hash, '')) LIKE 'paper_%' OR LOWER(COALESCE(tx_hash, '')) LIKE 'sim_%')`
+        )
+        .bind(this.userId)
+        .first<{ used: number }>()
+        .catch(() => ({ used: 0 })),
+    ]);
 
-    const free = Number(cfg?.paper_balance ?? '10000');
-    const used = Number(openRows?.used ?? 0);
+    const free = Math.max(0, Number(cfg?.paper_balance ?? '10000') || 0);
+    const used =
+      Math.max(0, Number(openRows?.used ?? 0)) +
+      Math.max(0, Number(openDexRows?.used ?? 0)) +
+      Math.max(0, Number(openCopyRows?.used ?? 0));
     return {
       free: free.toFixed(2),
       used: used.toFixed(2),

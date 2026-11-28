@@ -149,3 +149,75 @@ export async function serveWithEdgeAndDbCache<T, E extends { Bindings: Env; Vari
     'X-Dollarino-Cache': 'MISS',
   });
 }
+
+/**
+ * D1-persisted JSON snapshot helper so cold isolates after `wrangler deploy`
+ * load heavy aggregated readouts in 1 D1 row instead of triggering full-table scan stampedes.
+ */
+export async function getRuntimeSnapshot<T>(
+  db: D1Database,
+  key: string,
+  maxAgeMs: number
+): Promise<T | null> {
+  const mem = getDbScopedMap(PUBLIC_MEM_CACHE, db);
+  const now = Date.now();
+  const memKey = `snap:${key}`;
+  const memHit = mem.get(memKey);
+  if (memHit && now - memHit.ts < maxAgeMs) {
+    return memHit.data as T;
+  }
+
+  try {
+    const row = await db
+      .prepare(`SELECT payload_json, computed_at FROM runtime_snapshots WHERE key = ? LIMIT 1`)
+      .bind(key)
+      .first<{ payload_json: string; computed_at: string }>();
+    if (!row?.payload_json || !row.computed_at) return null;
+    const iso = row.computed_at.includes('T')
+      ? row.computed_at
+      : `${row.computed_at.replace(' ', 'T')}Z`;
+    const computedMs = Date.parse(iso);
+    if (!Number.isFinite(computedMs) || now - computedMs > maxAgeMs) {
+      return null;
+    }
+    const parsed = JSON.parse(row.payload_json) as T;
+    mem.set(memKey, { ts: computedMs, data: parsed });
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function setRuntimeSnapshot<T>(
+  db: D1Database,
+  key: string,
+  data: T
+): Promise<void> {
+  const mem = getDbScopedMap(PUBLIC_MEM_CACHE, db);
+  mem.set(`snap:${key}`, { ts: Date.now(), data });
+  try {
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO runtime_snapshots (key, payload_json, computed_at)
+         VALUES (?, ?, datetime('now'))`
+      )
+      .bind(key, JSON.stringify(data))
+      .run();
+  } catch {
+    // Graceful fallback if snapshot table isn't migrated yet in isolated mocks
+  }
+}
+
+export async function invalidateRuntimeSnapshot(db: D1Database, key?: string): Promise<void> {
+  invalidateDbPublicCache(db, key ? `snap:${key}` : 'snap:');
+  try {
+    if (key) {
+      await db.prepare(`DELETE FROM runtime_snapshots WHERE key = ?`).bind(key).run();
+    } else {
+      await db.prepare(`DELETE FROM runtime_snapshots`).run();
+    }
+  } catch {
+    // Ignore
+  }
+}
+

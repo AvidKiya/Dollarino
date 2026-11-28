@@ -74,6 +74,7 @@ import { CoinIcon } from '../CoinIcon';
 import { SymbolPicker, type ExchangeMarket } from '../SymbolPickerModal';
 import { IndicatorsModal } from './IndicatorsModal';
 import { TradingViewRealWidget } from './TradingViewRealWidget';
+import { priceDecimalsFor } from '../../lib/tpsl';
 
 const ALL_TIMEFRAMES: Timeframe[] = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w'];
 const QUICK_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
@@ -124,7 +125,8 @@ function fmtPx(n?: number): string {
   if (n === undefined || !Number.isFinite(n)) return '—';
   if (Math.abs(n) >= 1000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (Math.abs(n) >= 1) return n.toFixed(4);
-  return n.toFixed(6);
+  const dec = priceDecimalsFor(Math.abs(n));
+  return n.toFixed(dec);
 }
 
 function calcEmaVal(closes: number[], period: number): number {
@@ -493,7 +495,7 @@ export function TvSuperChart({
     };
 
     const chart = createChart(el, {
-      width: Math.max(300, el.clientWidth || 720),
+      width: Math.max(220, el.clientWidth || 320),
       height: effectiveHeight,
       layout: {
         background: { type: ColorType.Solid, color: isLight ? '#ffffff' : '#050b18' },
@@ -526,10 +528,16 @@ export function TvSuperChart({
 
     const lastClose = displayCandles[displayCandles.length - 1]?.close ?? 0;
     const firstClose = displayCandles[0]?.close ?? lastClose;
+    const pxDec = lastClose > 0 ? priceDecimalsFor(lastClose) : 2;
+    const priceFormat = {
+      type: 'price' as const,
+      precision: pxDec,
+      minMove: Number((10 ** -pxDec).toFixed(pxDec)),
+    };
 
     const mainSeries =
       chartType === 'line'
-        ? chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, title: symbol })
+        ? chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, title: symbol, priceFormat })
         : chartType === 'area'
           ? chart.addAreaSeries({
               lineColor: '#38bdf8',
@@ -537,6 +545,7 @@ export function TvSuperChart({
               bottomColor: 'rgba(56, 189, 248, 0.02)',
               lineWidth: 2,
               title: symbol,
+              priceFormat,
             })
           : chartType === 'baseline'
             ? chart.addBaselineSeries({
@@ -549,6 +558,7 @@ export function TvSuperChart({
                 bottomFillColor2: 'rgba(244,63,94,0.24)',
                 lineWidth: 2,
                 title: symbol,
+                priceFormat,
               })
             : chart.addCandlestickSeries({
                 upColor: chartType === 'hollow' ? 'transparent' : '#10D856',
@@ -557,6 +567,7 @@ export function TvSuperChart({
                 borderDownColor: '#f43f5e',
                 wickUpColor: '#10D856',
                 wickDownColor: '#f43f5e',
+                priceFormat,
               });
 
     candleSeriesRef.current = mainSeries;
@@ -1688,10 +1699,10 @@ export function TvSuperChart({
           isLight={isLight}
         />
       ) : (
-      <div className="flex gap-2 items-stretch">
+      <div className="flex gap-1.5 sm:gap-2 items-stretch min-w-0">
         {/* Left Drawing Toolbar (TradingView style) */}
         <div
-          className="w-10 shrink-0 rounded-2xl border hairline bg-[var(--soft)]/80 py-2 flex flex-col items-center gap-1 select-none"
+          className="w-9 sm:w-10 shrink-0 rounded-2xl border hairline bg-[var(--soft)]/80 py-2 flex flex-col items-center gap-1 select-none"
           title={isFa ? 'ابزارهای رسم تکنیکال' : 'Drawing Tools'}
         >
           {drawingToolsList.map((tool) => {

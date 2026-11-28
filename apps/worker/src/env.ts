@@ -12,6 +12,10 @@ export interface Env {
   ALLOW_LIVE_TRADING?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM_ADDRESS?: string;
+  EMAIL_WEBHOOK_URL?: string;
+  EMAIL_WEBHOOK_SECRET?: string;
   TOOBIT_PROXY_URL?: string;
   EXCHANGE_PROXY_SECRET?: string;
   HILINKUP_API_KEY?: string;

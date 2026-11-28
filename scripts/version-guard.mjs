@@ -30,6 +30,9 @@ const versionChecks = [
   grab('Web APP_VERSION', 'apps/web/src/lib/version.ts', /APP_VERSION\s*=\s*'([^']+)'/),
   grab('PWA cache name', 'apps/web/public/sw.js', /dollarino-pwa-v([\d.]+)/),
   grab('Chrome extension manifest', 'apps/extension/manifest.json', /"version"\s*:\s*"([^"]+)"/),
+  grab('Edge extension manifest', 'apps/extension/manifests/manifest.edge.json', /"version"\s*:\s*"([^"]+)"/),
+  grab('Firefox extension manifest', 'apps/extension/manifests/manifest.firefox.json', /"version"\s*:\s*"([^"]+)"/),
+  grab('Android app versionName', 'apps/android/app/build.gradle.kts', /DOLLARINO_VERSION"\)\.orElse\("([^"]+)"\)/),
 ];
 
 const assertionChecks = [

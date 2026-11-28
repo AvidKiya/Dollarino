@@ -24,7 +24,7 @@ import {
 import { ChainLogo } from './BrandLogos';
 import { CoinIcon } from './CoinIcon';
 import { ProDropdown, SlidingSwitch } from './ProDropdown';
-import { apiFetch } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import { pushFloatingToast } from '../lib/toast';
 import { executeLiveSwapInDapp, hasAnyInjectedWallet } from '../lib/trustwallet';
@@ -167,10 +167,12 @@ const BASE_CHAIN_FILTERS = [
 export function DexScreenerRadarPanel({
   lang,
   user,
+  tradingMode,
   onTradeRecorded,
 }: {
   lang: Lang;
   user?: AuthUserInfo | null;
+  tradingMode?: 'PAPER' | 'LIVE';
   onTradeRecorded?: () => Promise<void> | void;
 }) {
   const isFa = lang === 'fa';
@@ -546,7 +548,7 @@ export function DexScreenerRadarPanel({
         return;
       }
       if (res.needsWalletSign) {
-        if (hasAnyInjectedWallet()) {
+        if (tradingMode !== 'PAPER' && hasAnyInjectedWallet()) {
           const swapRes = await executeLiveSwapInDapp({
             chainId: t.chainId,
             tokenAddress: t.baseToken.address,
@@ -583,15 +585,29 @@ export function DexScreenerRadarPanel({
         }
       }
     } catch (e) {
-      pushFloatingToast(e instanceof Error ? e.message : isFa ? 'خرید مستقیم ناموفق بود.' : 'Direct buy failed', 'error');
+      if (e instanceof ApiError) {
+        if (e.code === 'LIVE_VERIFICATION_REQUIRED') {
+          window.dispatchEvent(new CustomEvent('dollarino:open-live-verify'));
+        } else if (
+          e.status === 403 &&
+          (e.code === 'ONBOARDING_GATE_REQUIRED' || e.code === 'TRADING_MODE_SELECTION_REQUIRED' || e.code === 'RISK_TERMS_REQUIRED')
+        ) {
+          window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+        }
+      }
+      pushFloatingToast(
+        e instanceof Error ? e.message : isFa ? 'خرید مستقیم ناموفق بود.' : 'Direct buy failed',
+        e instanceof ApiError && (e.status === 403 || e.status === 402) ? 'warn' : 'error'
+      );
     } finally {
       setDirectBuyingKey(null);
     }
   };
 
   const handleTrackDexTrade = async (t: DexTokenCardItem, openDapp: boolean) => {
+    const isPaperMode = tradingMode === 'PAPER';
     try {
-      if (openDapp && hasAnyInjectedWallet()) {
+      if (!isPaperMode && openDapp && hasAnyInjectedWallet()) {
         setWalletBusy(true);
         try {
           const swapRes = await executeLiveSwapInDapp({
@@ -630,7 +646,7 @@ export function DexScreenerRadarPanel({
         }
       }
 
-      const res = await apiFetch<{ tradeId: string; trustWallet: { trustWalletDappUrl: string } }>('/api/trustwallet/dex-trades', {
+      const res = await apiFetch<{ mode?: 'PAPER' | 'LIVE'; tradeId: string; trustWallet: { trustWalletDappUrl: string } }>('/api/trustwallet/dex-trades', {
         method: 'POST',
         body: JSON.stringify({
           chainId: t.chainId,
@@ -643,18 +659,36 @@ export function DexScreenerRadarPanel({
           entryPriceUsd: Number(t.priceUsd || 0),
         }),
       });
+      const recordedPaper = isPaperMode || res.mode === 'PAPER';
       pushFloatingToast(
-        isFa
-          ? `موقعیت ${t.baseToken.symbol} با حجم $${tradeAmtUsd} در کیف‌پول و لیست معاملات باز شما ثبت شد.`
-          : `Tracked ${t.baseToken.symbol} ($${tradeAmtUsd}) in Wallet & Open Positions.`,
+        recordedPaper
+          ? isFa
+            ? `سوآپ دمو ${t.baseToken.symbol} با حجم $${tradeAmtUsd} در شبیه‌ساز کیف‌پول ثبت شد.`
+            : `Demo swap ${t.baseToken.symbol} ($${tradeAmtUsd}) recorded in simulator.`
+          : isFa
+            ? `موقعیت ${t.baseToken.symbol} با حجم $${tradeAmtUsd} در کیف‌پول و لیست معاملات باز شما ثبت شد.`
+            : `Tracked ${t.baseToken.symbol} ($${tradeAmtUsd}) in Wallet & Open Positions.`,
         'success'
       );
       await onTradeRecorded?.();
-      if (openDapp) {
+      if (openDapp && !recordedPaper) {
         window.open(res.trustWallet?.trustWalletDappUrl || t.trustWallet.trustWalletDappUrl, '_blank', 'noopener,noreferrer');
       }
     } catch (e) {
-      pushFloatingToast(e instanceof Error ? e.message : 'Failed to record trade', 'error');
+      if (e instanceof ApiError) {
+        if (e.code === 'LIVE_VERIFICATION_REQUIRED') {
+          window.dispatchEvent(new CustomEvent('dollarino:open-live-verify'));
+        } else if (
+          e.status === 403 &&
+          (e.code === 'ONBOARDING_GATE_REQUIRED' || e.code === 'TRADING_MODE_SELECTION_REQUIRED' || e.code === 'RISK_TERMS_REQUIRED')
+        ) {
+          window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+        }
+      }
+      pushFloatingToast(
+        e instanceof Error ? e.message : 'Failed to record trade',
+        e instanceof ApiError && (e.status === 403 || e.status === 402) ? 'warn' : 'error'
+      );
     }
   };
 
@@ -1441,7 +1475,15 @@ export function DexScreenerRadarPanel({
                     className="btn-gold py-2 px-2.5 rounded-xl text-[11px] font-black inline-flex items-center justify-center gap-1"
                   >
                     <Wallet className="w-3.5 h-3.5" />
-                    <span>{isFa ? 'سوآپ در Trust Wallet' : 'Swap in TW'}</span>
+                    <span>
+                      {tradingMode === 'PAPER'
+                        ? isFa
+                          ? 'سوآپ دمو (کیف‌پول)'
+                          : 'Demo Swap'
+                        : isFa
+                          ? 'سوآپ در Trust Wallet'
+                          : 'Swap in TW'}
+                    </span>
                   </button>
                   <button
                     type="button"

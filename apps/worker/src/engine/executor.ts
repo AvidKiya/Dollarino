@@ -21,12 +21,19 @@ import { TelegramBotClient } from '../telegram/client.js';
 import { resolveTelegramBotToken } from '../telegram/token.js';
 import { formatTradeOpenedCard } from '../telegram/formatter.js';
 import { maybePromptCopyTraderOnNewTrade, publishSignalClosedCard, publishSystemLogEvent, publishTransactionEvent } from '../telegram/publisher.js';
+import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { EVM_CHAIN_CONFIG } from '../dex/evm-tx.js';
 import { reconcilePerpDexOrders } from '../dex/perp-dex.js';
 import { getDexTokenPools, normalizeDexChainId } from '../dex/screener.js';
 import { executeLiveEvmVaultSellSwap, executeLiveSolanaVaultSellSwap } from '../dex/smart-copy.js';
 import { dispatchMobileNotification, enqueueMobileInboxNotification, type MobileNotificationCategory } from '../services/mobile-push.js';
+import {
+  atomicCreditPaperBalance,
+  atomicDebitPaperBalance,
+  recordPaperWalletLedger,
+  runWithUserExecutionLock,
+} from '../services/paper-wallet.js';
 import { isPaperCopyPositionRow, isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
 import { checkPreTradeOnboardingGate } from './onboarding-gate.js';
 
@@ -259,6 +266,7 @@ export async function executeSignalForUser(
   options?: {
     signalId?: string;
     forceBypassState?: boolean;
+    manualConfirmed?: boolean;
     strategyKey?: string;
     aiConfidence?: number | null;
     aiReasoning?: string | null;
@@ -266,7 +274,28 @@ export async function executeSignalForUser(
     orderType?: 'MARKET' | 'LIMIT';
     marginPctOverride?: number;
   }
-): Promise<{ ok: boolean; tradeId?: string; error?: string }> {
+): Promise<{ ok: boolean; tradeId?: string; signalId?: string; pendingManualConfirm?: boolean; error?: string }> {
+  return runWithUserExecutionLock(userId, async () => {
+    return executeSignalForUserLocked(env, userId, signal, options);
+  });
+}
+
+async function executeSignalForUserLocked(
+  env: Env,
+  userId: string,
+  signal: DollarinoSignal,
+  options?: {
+    signalId?: string;
+    forceBypassState?: boolean;
+    manualConfirmed?: boolean;
+    strategyKey?: string;
+    aiConfidence?: number | null;
+    aiReasoning?: string | null;
+    marketType?: MarketType;
+    orderType?: 'MARKET' | 'LIMIT';
+    marginPctOverride?: number;
+  }
+): Promise<{ ok: boolean; tradeId?: string; signalId?: string; pendingManualConfirm?: boolean; error?: string }> {
   if (options?.signalId) {
     const dup = await env.DB.prepare(
       `SELECT id FROM trades WHERE user_id = ? AND signal_id = ? LIMIT 1`
@@ -301,6 +330,13 @@ export async function executeSignalForUser(
   }
 
   if (cfgRow.trading_mode === 'LIVE') {
+    const liveVer = await enforceLiveVerificationOrFail(env, userId);
+    if (!liveVer.ok) {
+      return {
+        ok: false,
+        error: `${liveVer.code}: ${liveVer.errorFa}`,
+      };
+    }
     const feeCheck = await checkLiveFeeEnforcement(env.DB, userId);
     if (!feeCheck.allowed) {
       await publishTransactionEvent(env, {
@@ -405,7 +441,7 @@ export async function executeSignalForUser(
   const botConfig = rowToBotConfig(cfgRow);
   botConfig.marketType = marketType;
   if (options?.marginPctOverride && Number.isFinite(options.marginPctOverride)) {
-    botConfig.marginPct = Math.max(0.5, Math.min(100, options.marginPctOverride));
+    botConfig.marginPct = Math.max(0.1, Math.min(100, options.marginPctOverride));
   }
   const decision = evaluateRiskGates({
     botState: options?.forceBypassState ? 'RUNNING_PAPER' : cfgRow.bot_state,
@@ -423,6 +459,103 @@ export async function executeSignalForUser(
   if (!decision.approved) {
     await logAudit(env.DB, userId, 'RISK', 'WARN', `Signal rejected: ${decision.reasonMessage}`, signal.symbol, decision);
     return { ok: false, error: decision.reasonMessage };
+  }
+
+  const isAutonomousBotEntry =
+    !options?.manualConfirmed &&
+    !options?.forceBypassState &&
+    options?.strategyKey !== 'manual_terminal' &&
+    options?.strategyKey !== 'manual_limit' &&
+    options?.strategyKey !== 'manual_signal' &&
+    options?.strategyKey !== 'copy_trade';
+
+  if (cfgRow.trade_execution_mode === 'MANUAL_CONFIRM' && isAutonomousBotEntry) {
+    const existingPending = await env.DB.prepare(
+      `SELECT id FROM signals
+       WHERE user_id = ? AND symbol = ? AND direction = ? AND status = 'PENDING_CONFIRM'
+         AND created_at >= datetime('now', '-15 minutes')
+       LIMIT 1`
+    )
+      .bind(userId, effectiveSignal.symbol, effectiveSignal.direction)
+      .first<{ id: string }>()
+      .catch(() => null);
+
+    if (existingPending) {
+      return {
+        ok: false,
+        pendingManualConfirm: true,
+        signalId: existingPending.id,
+        error: 'MANUAL_CONFIRM_PENDING: سیگنال در صف تایید دستی شما قرار دارد.',
+      };
+    }
+
+    const confirmSigId = randomId('sig');
+    const engineSrc = options?.strategyKey ?? cfgRow.strategy_key;
+    const rawConfirmText =
+      effectiveSignal.reason ||
+      `${effectiveSignal.direction} ${effectiveSignal.symbol} @ $${effectiveSignal.price} · SL $${effectiveSignal.stopLoss} · TP1 $${effectiveSignal.tp1}`;
+    await env.DB.prepare(
+      `INSERT INTO signals (
+        id, user_id, source, symbol, direction, timeframe, price, stop_loss, leverage,
+        tp1, tp2, tp3, raw_text, status, engine_source, engine_label
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_CONFIRM', ?, ?)`
+    )
+      .bind(
+        confirmSigId,
+        userId,
+        engineSrc,
+        effectiveSignal.symbol,
+        effectiveSignal.direction,
+        effectiveSignal.timeframe || cfgRow.entry_timeframe || '15m',
+        effectiveSignal.price,
+        effectiveSignal.stopLoss,
+        decision.effectiveLeverage,
+        effectiveSignal.tp1,
+        effectiveSignal.tp2 ?? null,
+        effectiveSignal.tp3 ?? null,
+        rawConfirmText,
+        engineSrc,
+        effectiveSignal.engineLabel ?? engineSrc
+      )
+      .run();
+
+    await pushNotification(
+      env.DB,
+      userId,
+      'TRADE',
+      `درخواست تایید معامله ${effectiveSignal.direction} ${effectiveSignal.symbol}`,
+      `حالت «قبلش بپرسه» فعال است · ورود $${effectiveSignal.price} · مارجین $${decision.marginUsed} (${decision.effectiveLeverage}×) · SL $${effectiveSignal.stopLoss}`
+    );
+    await notifyUserTelegram(
+      env,
+      userId,
+      `✋ **تایید معامله جدید (حالت قبلش بپرسه)**\n\n` +
+        `📌 نماد: **${effectiveSignal.symbol}** (${effectiveSignal.direction} ${decision.effectiveLeverage}×)\n` +
+        `💵 ورود: \`$${effectiveSignal.price}\` · مارجین: \`$${decision.marginUsed}\`\n` +
+        `🛑 SL: \`$${effectiveSignal.stopLoss}\` · 🎯 TP1: \`$${effectiveSignal.tp1}\`\n` +
+        `برای باز کردن معامله تایید کنید:`,
+      [
+        [
+          { text: 'تایید و باز کردن معامله ✅', callback_data: `confirm_trade:${confirmSigId}`, style: 'success' },
+          { text: 'رد کردن ❌', callback_data: `cancel_trade:${confirmSigId}`, style: 'danger' },
+        ],
+      ]
+    );
+    await logAudit(
+      env.DB,
+      userId,
+      'SIGNAL',
+      'INFO',
+      `MANUAL_CONFIRM_PENDING: سیگنال ${effectiveSignal.direction} ${effectiveSignal.symbol} برای تایید دستی ذخیره شد`,
+      effectiveSignal.symbol,
+      { signalId: confirmSigId, marginUsed: decision.marginUsed, leverage: decision.effectiveLeverage }
+    );
+    return {
+      ok: false,
+      pendingManualConfirm: true,
+      signalId: confirmSigId,
+      error: 'MANUAL_CONFIRM_REQUIRED: حالت «قبلش بپرسه» فعال است؛ سیگنال برای تایید شما ارسال شد.',
+    };
   }
 
   let aiConfidence: number | null = options?.aiConfidence ?? null;
@@ -469,47 +602,79 @@ export async function executeSignalForUser(
   });
 
   const tradeId = randomId('trd');
-  await env.DB.prepare(
-    `INSERT INTO trades (
-      id, user_id, signal_id, mode, market_type, exchange_provider, symbol, strategy_key, direction, status,
-      entry_price, initial_quantity, remaining_quantity, leverage, margin_used,
-      current_stop_loss, initial_stop_loss, tp1, tp2, tp3,
-      highest_price, lowest_price, trailing_active,
-      fees_paid, exchange_order_id, client_id, ai_confidence, ai_reasoning
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
-  ).bind(
-    tradeId,
-    userId,
-    options?.signalId ?? null,
-    effectiveMode,
-    marketType,
-    provider,
-    effectiveSignal.symbol,
-    options?.strategyKey ?? cfgRow.strategy_key,
-    effectiveSignal.direction,
-    order.filledPrice,
-    decision.quantity,
-    decision.quantity,
-    decision.effectiveLeverage,
-    decision.marginUsed,
-    effectiveSignal.stopLoss,
-    effectiveSignal.stopLoss,
-    effectiveSignal.tp1,
-    effectiveSignal.tp2 ?? null,
-    effectiveSignal.tp3 ?? null,
-    order.filledPrice,
-    order.filledPrice,
-    order.fee,
-    order.orderId,
-    clientId,
-    aiConfidence,
-    aiReasoning
-  ).run();
+  const entryRealizedFee = (-Math.abs(Number(order.fee || 0))).toFixed(4);
+  const totalPaperDebit = Number(decision.marginUsed) + Math.abs(Number(order.fee || 0));
 
+  let paperBalanceAfter: number | null = null;
   if (effectiveMode === 'PAPER') {
-    const newFree = Math.max(0, Number(cfgRow.paper_balance) - Number(decision.marginUsed) - Number(order.fee));
-    await env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-      .bind(newFree.toFixed(2), userId).run();
+    const debitRes = await atomicDebitPaperBalance(env.DB, userId, totalPaperDebit);
+    if (!debitRes.ok) {
+      await logAudit(
+        env.DB,
+        userId,
+        'RISK',
+        'WARN',
+        `Trade blocked by atomic balance guard on ${effectiveSignal.symbol}: needed $${totalPaperDebit.toFixed(2)}, free=$${debitRes.balanceAfter.toFixed(2)}`,
+        effectiveSignal.symbol
+      );
+      return { ok: false, error: `Insufficient free paper balance ($${debitRes.balanceAfter.toFixed(2)} available)` };
+    }
+    paperBalanceAfter = debitRes.balanceAfter;
+  }
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO trades (
+        id, user_id, signal_id, mode, market_type, exchange_provider, symbol, strategy_key, direction, status,
+        entry_price, initial_quantity, remaining_quantity, leverage, margin_used,
+        current_stop_loss, initial_stop_loss, tp1, tp2, tp3,
+        highest_price, lowest_price, trailing_active,
+        realized_pnl, fees_paid, exchange_order_id, client_id, ai_confidence, ai_reasoning
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      tradeId,
+      userId,
+      options?.signalId ?? null,
+      effectiveMode,
+      marketType,
+      provider,
+      effectiveSignal.symbol,
+      options?.strategyKey ?? cfgRow.strategy_key,
+      effectiveSignal.direction,
+      order.filledPrice,
+      decision.quantity,
+      decision.quantity,
+      decision.effectiveLeverage,
+      decision.marginUsed,
+      effectiveSignal.stopLoss,
+      effectiveSignal.stopLoss,
+      effectiveSignal.tp1,
+      effectiveSignal.tp2 ?? null,
+      effectiveSignal.tp3 ?? null,
+      order.filledPrice,
+      order.filledPrice,
+      entryRealizedFee,
+      order.fee,
+      order.orderId,
+      clientId,
+      aiConfidence,
+      aiReasoning
+    ).run();
+  } catch (err) {
+    if (effectiveMode === 'PAPER') {
+      await atomicCreditPaperBalance(env.DB, userId, totalPaperDebit).catch(() => {});
+    }
+    throw err;
+  }
+
+  if (effectiveMode === 'PAPER' && paperBalanceAfter !== null) {
+    await recordPaperWalletLedger(env.DB, {
+      userId,
+      eventType: 'TRADE_OPEN',
+      amountUsd: -totalPaperDebit,
+      balanceAfter: paperBalanceAfter,
+      note: `${effectiveSignal.direction} ${effectiveSignal.symbol} (${decision.effectiveLeverage}x · margin $${decision.marginUsed})`,
+    });
   }
 
   await logAudit(
@@ -642,16 +807,20 @@ export async function reconcileOpenPositionsForUser(
       tp2: string | null;
       tp3: string | null;
       strategy_key: string;
+      market_type?: MarketType | null;
+      margin_pct?: number | null;
     }>();
 
     for (const po of pendingRows.results) {
       const { adapter } = await resolveUserExchangeAdapter(env, userId, cfg.trading_mode === 'PAPER' ? 'paper' : undefined);
       const livePx = Number(await adapter.getTickerPrice(po.symbol));
       const target = Number(po.price);
+      if (!Number.isFinite(livePx) || livePx <= 0 || !Number.isFinite(target) || target <= 0) continue;
       const filled = po.direction === 'LONG' ? livePx <= target : livePx >= target;
       if (filled) {
-        await env.DB.prepare(`UPDATE pending_orders SET status = 'FILLED' WHERE id = ?`).bind(po.id).run();
-        await executeSignalForUser(
+        const fillUpd = await env.DB.prepare(`UPDATE pending_orders SET status = 'FILLED' WHERE id = ? AND status = 'PENDING'`).bind(po.id).run();
+        if (!fillUpd.meta?.changes || fillUpd.meta.changes < 1) continue;
+        const fillRes = await executeSignalForUser(
           env,
           userId,
           {
@@ -665,123 +834,154 @@ export async function reconcileOpenPositionsForUser(
             tp2: po.tp2 ?? undefined,
             tp3: po.tp3 ?? undefined,
           },
-          { forceBypassState: true, strategyKey: po.strategy_key, marketType: cfg.market_type ?? 'FUTURES' }
+          {
+            forceBypassState: true,
+            manualConfirmed: true,
+            strategyKey: po.strategy_key || 'manual_limit',
+            marketType: (po.market_type === 'SPOT' || po.market_type === 'FUTURES' ? po.market_type : null) ?? cfg.market_type ?? 'FUTURES',
+            marginPctOverride: po.margin_pct && Number(po.margin_pct) > 0 ? Number(po.margin_pct) : undefined,
+          }
         );
+        if (!fillRes.ok) {
+          await env.DB.prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ?`).bind(po.id).run().catch(() => {});
+          await logAudit(env.DB, userId, 'ORDER', 'WARN', `Limit order ${po.symbol} triggered at $${livePx} but rejected: ${fillRes.error || 'risk guard'}`, po.symbol);
+        }
         processed++;
       }
     }
   }
 
-  const openTrades = await env.DB.prepare(
-    `SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN'`
-  ).bind(userId).all<OpenTradeRow>();
+  processed += await runWithUserExecutionLock(userId, async () => {
+    let lockProcessed = 0;
+    const openTrades = await env.DB.prepare(
+      `SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN'`
+    ).bind(userId).all<OpenTradeRow>();
 
-  for (const t of openTrades.results) {
-    const tradeMarketType: MarketType = t.market_type ?? 'FUTURES';
-    const forceProvider = t.mode === 'PAPER' ? 'paper' : undefined;
-    const { adapter } = await resolveUserExchangeAdapter(env, userId, forceProvider);
-    const markStr = await adapter.getTickerPrice(t.symbol);
-    const mark = Number(markStr);
-    if (!Number.isFinite(mark) || mark <= 0) continue;
+    for (const t of openTrades.results) {
+      const tradeMarketType: MarketType = t.market_type ?? 'FUTURES';
+      const forceProvider = t.mode === 'PAPER' ? 'paper' : undefined;
+      const { adapter } = await resolveUserExchangeAdapter(env, userId, forceProvider);
+      const markStr = await adapter.getTickerPrice(t.symbol);
+      const mark = Number(markStr);
+      if (!Number.isFinite(mark) || mark <= 0) continue;
 
-    const isLong = t.direction === 'LONG';
-    const sl = Number(t.current_stop_loss);
-    const tp1 = Number(t.tp1);
-    const tp2 = t.tp2 ? Number(t.tp2) : null;
-    const tp3 = t.tp3 ? Number(t.tp3) : null;
-    const entry = Number(t.entry_price);
+      const isLong = t.direction === 'LONG';
+      const sl = Number(t.current_stop_loss);
+      const tp1 = Number(t.tp1);
+      const tp2 = t.tp2 ? Number(t.tp2) : null;
+      const tp3 = t.tp3 ? Number(t.tp3) : null;
+      const entry = Number(t.entry_price);
 
-    const spec = await adapter.getInstrumentSpec(t.symbol, tradeMarketType);
+      const spec = await adapter.getInstrumentSpec(t.symbol, tradeMarketType);
 
-    const closeChunk = async (qtyToClose: string, reason: string, finalClose: boolean) => {
-      const q = Math.min(Number(qtyToClose), Number(t.remaining_quantity));
-      if (q <= 0) return;
-      const qStr = quantizeDown(q.toFixed(spec.basePrecision + 2), spec.basePrecision);
-      const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, qStr, `dlr_cls_${Date.now()}`, tradeMarketType);
-      const fill = Number(cls.filledPrice);
-      const grossPnl = isLong ? (fill - entry) * q : (entry - fill) * q;
-      const fee = Number(cls.fee);
-      const newRealized = Number(t.realized_pnl) + grossPnl - fee;
-      const newFees = Number(t.fees_paid) + fee;
-      const newRem = Math.max(0, Number(t.remaining_quantity) - q);
-      const marginShare = Number(t.margin_used) * (q / Math.max(1e-9, Number(t.initial_quantity)));
+      const closeChunk = async (qtyToClose: string, reason: string, finalClose: boolean) => {
+        const q = Math.min(Number(qtyToClose), Number(t.remaining_quantity));
+        if (q <= 0) return;
+        const qStr = quantizeDown(q.toFixed(spec.basePrecision + 2), spec.basePrecision);
+        const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, qStr, `dlr_cls_${Date.now()}`, tradeMarketType);
+        const fill = Number(cls.filledPrice);
+        const grossPnl = isLong ? (fill - entry) * q : (entry - fill) * q;
+        const fee = Number(cls.fee);
+        const newRealized = Number(t.realized_pnl) + grossPnl - fee;
+        const newFees = Number(t.fees_paid) + fee;
+        const newRem = Math.max(0, Number(t.remaining_quantity) - q);
+        const marginShare = Number(t.margin_used) * (q / Math.max(1e-9, Number(t.initial_quantity)));
 
-      if (t.mode === 'PAPER') {
-        const latestCfg = await env.DB.prepare('SELECT paper_balance FROM bot_configs WHERE user_id = ?')
-          .bind(userId).first<{ paper_balance: string }>();
-        const updatedBal = Number(latestCfg?.paper_balance ?? 0) + marginShare + grossPnl - fee;
-        await env.DB.prepare('UPDATE bot_configs SET paper_balance = ? WHERE user_id = ?')
-          .bind(updatedBal.toFixed(2), userId).run();
-      }
+        if (finalClose || newRem <= Number(spec.minTradeVolume) * 0.5) {
+          const closeRes = await env.DB.prepare(
+            `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = ?, closed_at = datetime('now')
+             WHERE id = ? AND status = 'OPEN'`
+          ).bind(cls.filledPrice, newRealized.toFixed(4), newFees.toFixed(4), reason, t.id).run();
+          if (!closeRes.meta?.changes || closeRes.meta.changes < 1) {
+            return;
+          }
 
-      if (finalClose || newRem <= Number(spec.minTradeVolume) * 0.5) {
-        await env.DB.prepare(
-          `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = ?, closed_at = datetime('now')
-           WHERE id = ?`
-        ).bind(cls.filledPrice, newRealized.toFixed(4), newFees.toFixed(4), reason, t.id).run();
+          if (t.mode === 'PAPER') {
+            const creditDelta = marginShare + grossPnl - fee;
+            const updatedBal = await atomicCreditPaperBalance(env.DB, userId, creditDelta);
+            await recordPaperWalletLedger(env.DB, {
+              userId,
+              eventType: 'TRADE_CLOSE',
+              amountUsd: grossPnl - fee,
+              balanceAfter: updatedBal,
+              note: `${reason} ${t.symbol} (${newRealized >= 0 ? '+' : ''}$${newRealized.toFixed(2)})`,
+            });
+          }
 
-        const pnlPct = Number(t.margin_used) > 0 ? (newRealized / Number(t.margin_used)) * 100 : 0;
-        await pushNotification(
-          env.DB,
-          userId,
-          reason.includes('SL') ? 'TP_SL' : 'TRADE',
-          `${newRealized >= 0 ? 'WIN' : 'LOSS'} · ${t.symbol} Closed (${reason})`,
-          `PnL: ${newRealized >= 0 ? '+' : ''}$${newRealized.toFixed(2)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`
-        );
-        await publishSignalClosedCard(env, {
-          tradeId: t.id,
-          userId,
-          signalId: t.signal_id,
-          symbol: t.symbol,
-          direction: t.direction,
-          leverage: t.leverage,
-          mode: t.mode,
-          strategyKey: t.strategy_key,
-          entryPrice: t.entry_price,
-          exitPrice: cls.filledPrice,
-          stopLoss: t.initial_stop_loss ?? t.current_stop_loss,
-          tp1: t.tp1,
-          tp1Hit: Boolean(t.tp1_hit || reason.includes('TP1') || reason.includes('TP2') || reason.includes('TP3')),
-          tp2Hit: Boolean(t.tp2_hit || reason.includes('TP2') || reason.includes('TP3')),
-          tp3Hit: Boolean(t.tp3_hit || reason === 'TP3'),
-          trailingActive: Boolean(t.trailing_active || t.risk_free_active),
-          trailingSl: t.current_stop_loss,
-          pnlUsd: newRealized,
-          pnlPct,
-          reason,
-          openedAt: t.opened_at,
-          closedAt: new Date().toISOString(),
-        }).catch(() => {});
-
-        const feeRes = await recordProfitShareServerFee(env.DB, {
-          userId,
-          tradeId: t.id,
-          source: 'PERP_LIVE',
-          symbol: t.symbol,
-          mode: t.mode,
-          realizedPnlUsd: newRealized,
-          tradeAmountUsd: Number(t.initial_quantity || 0) * Number(t.entry_price || mark || 0),
-        }).catch(() => null);
-        if (feeRes && feeRes.feeUsd > 0) {
-          await publishTransactionEvent(env, {
-            eventType: 'SERVER_FEE',
-            status: 'DUE',
-            title: `ثبت کارمزد ۳٪ معامله سودده ${t.symbol}`,
-            amountUsd: feeRes.feeUsd,
+          const pnlPct = Number(t.margin_used) > 0 ? (newRealized / Number(t.margin_used)) * 100 : 0;
+          await pushNotification(
+            env.DB,
             userId,
-            invoiceNo: t.id,
-            details: `سود محقق‌شده: $${Number(newRealized || 0).toFixed(2)} · سهم ۳٪ سرور: $${feeRes.feeUsd.toFixed(4)}`,
+            reason.includes('SL') ? 'TP_SL' : 'TRADE',
+            `${newRealized >= 0 ? 'WIN' : 'LOSS'} · ${t.symbol} Closed (${reason})`,
+            `PnL: ${newRealized >= 0 ? '+' : ''}$${newRealized.toFixed(2)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`
+          );
+          await publishSignalClosedCard(env, {
+            tradeId: t.id,
+            userId,
+            signalId: t.signal_id,
+            symbol: t.symbol,
+            direction: t.direction,
+            leverage: t.leverage,
+            mode: t.mode,
+            strategyKey: t.strategy_key,
+            entryPrice: t.entry_price,
+            exitPrice: cls.filledPrice,
+            stopLoss: t.initial_stop_loss ?? t.current_stop_loss,
+            tp1: t.tp1,
+            tp1Hit: Boolean(t.tp1_hit || reason.includes('TP1') || reason.includes('TP2') || reason.includes('TP3')),
+            tp2Hit: Boolean(t.tp2_hit || reason.includes('TP2') || reason.includes('TP3')),
+            tp3Hit: Boolean(t.tp3_hit || reason === 'TP3'),
+            trailingActive: Boolean(t.trailing_active || t.risk_free_active),
+            trailingSl: t.current_stop_loss,
+            pnlUsd: newRealized,
+            pnlPct,
+            reason,
+            openedAt: t.opened_at,
+            closedAt: new Date().toISOString(),
           }).catch(() => {});
+
+          const feeRes = await recordProfitShareServerFee(env.DB, {
+            userId,
+            tradeId: t.id,
+            source: 'PERP_LIVE',
+            symbol: t.symbol,
+            mode: t.mode,
+            realizedPnlUsd: newRealized,
+            tradeAmountUsd: Number(t.initial_quantity || 0) * Number(t.entry_price || mark || 0),
+          }).catch(() => null);
+          if (feeRes && feeRes.feeUsd > 0) {
+            await publishTransactionEvent(env, {
+              eventType: 'SERVER_FEE',
+              status: 'DUE',
+              title: `ثبت کارمزد ۳٪ معامله سودده ${t.symbol}`,
+              amountUsd: feeRes.feeUsd,
+              userId,
+              invoiceNo: t.id,
+              details: `سود محقق‌شده: $${Number(newRealized || 0).toFixed(2)} · سهم ۳٪ سرور: $${feeRes.feeUsd.toFixed(4)}`,
+            }).catch(() => {});
+          }
+        } else {
+          const partRes = await env.DB.prepare(
+            `UPDATE trades SET remaining_quantity = ?, realized_pnl = ?, fees_paid = ? WHERE id = ? AND status = 'OPEN'`
+          ).bind(quantizeDown(newRem.toFixed(8), spec.basePrecision), newRealized.toFixed(4), newFees.toFixed(4), t.id).run();
+          if (partRes.meta?.changes && partRes.meta.changes > 0 && t.mode === 'PAPER') {
+            const creditDelta = marginShare + grossPnl - fee;
+            const updatedBal = await atomicCreditPaperBalance(env.DB, userId, creditDelta);
+            await recordPaperWalletLedger(env.DB, {
+              userId,
+              eventType: 'TRADE_PARTIAL_TP',
+              amountUsd: grossPnl - fee,
+              balanceAfter: updatedBal,
+              note: `${reason} partial ${t.symbol} (+$${(grossPnl - fee).toFixed(2)})`,
+            });
+          }
         }
-      } else {
-        await env.DB.prepare(
-          `UPDATE trades SET remaining_quantity = ?, realized_pnl = ?, fees_paid = ? WHERE id = ?`
-        ).bind(quantizeDown(newRem.toFixed(8), spec.basePrecision), newRealized.toFixed(4), newFees.toFixed(4), t.id).run();
-      }
-      t.remaining_quantity = String(newRem);
-      t.realized_pnl = String(newRealized);
-      processed++;
-    };
+        t.remaining_quantity = String(newRem);
+        t.realized_pnl = String(newRealized);
+        t.fees_paid = String(newFees);
+        lockProcessed++;
+      };
 
     // 1. Stop Loss Check
     const slHit = isLong ? mark <= sl : mark >= sl;
@@ -925,13 +1125,14 @@ export async function reconcileOpenPositionsForUser(
     token_symbol: string;
     amount_usd: number;
     entry_price_usd: number;
+    peak_price_usd?: number | null;
     stop_loss_usd: number | null;
     tp1_usd: number | null;
     tx_hash: string | null;
     note: string | null;
   }
   const openDex = await env.DB.prepare(
-    `SELECT id, chain_id, dex_id, token_address, token_symbol, amount_usd, entry_price_usd, stop_loss_usd, tp1_usd, tx_hash, note
+    `SELECT id, chain_id, dex_id, token_address, token_symbol, amount_usd, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, tx_hash, note
      FROM dex_trades WHERE user_id = ? AND status = 'OPEN' LIMIT 25`
   )
     .bind(userId)
@@ -965,15 +1166,29 @@ export async function reconcileOpenPositionsForUser(
       if (livePx <= 0 || !(d.entry_price_usd > 0)) continue;
 
       let activeSl = d.stop_loss_usd ? Number(d.stop_loss_usd) : null;
-      if (sniperTrailingEnabled && livePx > d.entry_price_usd * (1 + sniperTrailPct / 100)) {
-        const ratchetedSl = Number((livePx * (1 - sniperTrailPct / 100)).toPrecision(7));
+      const prevPeak = Number(d.peak_price_usd || d.entry_price_usd || 0);
+      const nextPeak = Math.max(prevPeak, livePx);
+      if (sniperTrailingEnabled && nextPeak > d.entry_price_usd * (1 + sniperTrailPct / 100)) {
+        const ratchetedSl = Number((nextPeak * (1 - sniperTrailPct / 100)).toPrecision(7));
         if (!activeSl || ratchetedSl > activeSl) {
           activeSl = ratchetedSl;
-          await env.DB.prepare(`UPDATE dex_trades SET stop_loss_usd = ? WHERE id = ? AND status = 'OPEN'`)
-            .bind(ratchetedSl, d.id)
+          await env.DB.prepare(
+            `UPDATE dex_trades SET stop_loss_usd = ?, peak_price_usd = ? WHERE id = ? AND status = 'OPEN'`
+          )
+            .bind(ratchetedSl, nextPeak, d.id)
+            .run()
+            .catch(() => {});
+        } else if (nextPeak > prevPeak) {
+          await env.DB.prepare(`UPDATE dex_trades SET peak_price_usd = ? WHERE id = ? AND status = 'OPEN'`)
+            .bind(nextPeak, d.id)
             .run()
             .catch(() => {});
         }
+      } else if (nextPeak > prevPeak) {
+        await env.DB.prepare(`UPDATE dex_trades SET peak_price_usd = ? WHERE id = ? AND status = 'OPEN'`)
+          .bind(nextPeak, d.id)
+          .run()
+          .catch(() => {});
       }
 
       const hitTp1 = Boolean(d.tp1_usd && d.tp1_usd > 0 && livePx >= d.tp1_usd);
@@ -1007,7 +1222,7 @@ export async function reconcileOpenPositionsForUser(
           ? 'حد سود متحرک (Trailing SL)'
           : 'حد ضرر خودکار SL';
 
-      await env.DB.prepare(
+      const dexUpd = await env.DB.prepare(
         `UPDATE dex_trades
          SET status = 'CLOSED', exit_price_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?,
              note = COALESCE(note, '') || ' | ' || ?, closed_at = datetime('now')
@@ -1015,25 +1230,19 @@ export async function reconcileOpenPositionsForUser(
       )
         .bind(livePx, pnlUsd, round2(pnlPct), `${reasonLabel}${liveSellNote}`, d.id, userId)
         .run();
+      if (!dexUpd.meta?.changes || dexUpd.meta.changes < 1) {
+        continue;
+      }
       if (isPaper) {
-        const balRow = await env.DB.prepare(`SELECT paper_balance FROM bot_configs WHERE user_id = ?`)
-          .bind(userId)
-          .first<{ paper_balance: string }>()
-          .catch(() => null);
-        const curBal = Number(balRow?.paper_balance ?? 0);
         const returnUsd = Math.max(0, Number(d.amount_usd || 0) + pnlUsd);
-        const nextBal = round2(curBal + returnUsd);
-        await env.DB.prepare(`UPDATE bot_configs SET paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`)
-          .bind(String(nextBal), userId)
-          .run()
-          .catch(() => {});
-        await env.DB.prepare(
-          `INSERT INTO wallet_ledger (id, user_id, mode, event_type, amount_usd, balance_after, note)
-           VALUES (?, ?, 'PAPER', 'DEX_CLOSE', ?, ?, ?)`
-        )
-          .bind(randomId('wl'), userId, pnlUsd, nextBal, `${reason} ${d.token_symbol} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`)
-          .run()
-          .catch(() => {});
+        const nextBal = await atomicCreditPaperBalance(env.DB, userId, returnUsd);
+        await recordPaperWalletLedger(env.DB, {
+          userId,
+          eventType: 'DEX_CLOSE',
+          amountUsd: pnlUsd,
+          balanceAfter: nextBal,
+          note: `${reason} ${d.token_symbol} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`,
+        });
       } else {
         await recordProfitShareServerFee(env.DB, {
           userId,
@@ -1055,9 +1264,12 @@ export async function reconcileOpenPositionsForUser(
         `PnL: ${pnlUsd >= 0 ? '+' : ''}$${pnlUsd.toFixed(2)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`
       );
       await logAudit(env.DB, userId, 'ORDER', 'INFO', `${reason} triggered for ${d.token_symbol} @ $${livePx} (PnL $${pnlUsd.toFixed(2)})`, d.token_symbol);
-      processed++;
+      lockProcessed++;
     }
   }
+
+    return lockProcessed;
+  });
 
   processed += await reconcilePerpDexOrders(env, userId).catch(() => 0);
 

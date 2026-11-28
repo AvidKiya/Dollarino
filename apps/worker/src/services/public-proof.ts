@@ -1,8 +1,9 @@
 import { runBacktest, type StrategyKey } from '@dollarino/core';
 import type { Env } from '../env.js';
 import { fetchPublicKlines } from '../exchanges/paper.js';
-import { hmacSha256Hex } from '../crypto.js';
+import { hmacSha256Hex, resolveCardHmacSecret } from '../crypto.js';
 import { buildVerifiedCardCanonicalPayload } from '../routes/trading.js';
+import { getRuntimeSnapshot, setRuntimeSnapshot } from './d1-cache.js';
 import { fetchTrustWalletLivePortfolio } from './trustwallet-universe.js';
 
 export interface PublicStrategyBacktestItem {
@@ -236,6 +237,9 @@ async function computeLiveStrategyBacktests(env: Env): Promise<PublicStrategyBac
 }
 
 export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<PublicLiveProofPayload> {
+  const persisted = await getRuntimeSnapshot<PublicLiveProofPayload>(db, 'public_live_proof_v1', 5 * 60_000);
+  if (persisted) return persisted;
+
   const [
     liveStrategyBacktests,
     sigStatsRow,
@@ -249,12 +253,10 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
     computeLiveStrategyBacktests(env),
     db
       .prepare(
-        `SELECT COUNT(*) AS total_signals,
-                SUM(CASE WHEN tp1_hit = 1 OR tp2_hit = 1 OR tp3_hit = 1 THEN 1 ELSE 0 END) AS tp_hits,
-                SUM(CASE WHEN tp1_hit = 1 OR tp2_hit = 1 OR tp3_hit = 1 OR status IN ('EXECUTED', 'CLOSED', 'SL_HIT') THEN 1 ELSE 0 END) AS resolved_cnt
+        `SELECT COALESCE(MAX(rowid), 0) AS total_signals
          FROM signals`
       )
-      .first<{ total_signals: number; tp_hits: number | null; resolved_cnt: number | null }>()
+      .first<{ total_signals: number }>()
       .catch(() => null),
     db
       .prepare(
@@ -263,25 +265,26 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
                 SUM(CASE WHEN CAST(realized_pnl AS REAL) > 0 THEN 1 ELSE 0 END) AS wins
          FROM trades
          WHERE status = 'CLOSED'
-           AND COALESCE(closed_at, opened_at) >= datetime('now', '-30 days')
+           AND closed_at >= datetime('now', '-30 days')
          GROUP BY mode`
       )
       .all<{ mode: string; cnt: number; wins: number | null }>()
       .catch(() => ({ results: [] })),
     db
-      .prepare(`SELECT COUNT(*) AS cnt FROM verified_profit_cards WHERE COALESCE(revoked, 0) = 0`)
+      .prepare(`SELECT COUNT(*) AS cnt FROM verified_profit_cards WHERE revoked = 0`)
       .first<{ cnt: number }>()
       .catch(() => ({ cnt: 0 })),
     db
       .prepare(
         `SELECT COUNT(*) AS cnt
          FROM users
-         WHERE COALESCE(is_blocked, 0) = 0
+         WHERE is_blocked = 0
+           AND last_active_at >= datetime('now', '-90 days')
            AND (
-             LENGTH(COALESCE(trust_wallet_address, '')) > 10
-             OR LENGTH(COALESCE(trust_wallet_solana, '')) > 10
-             OR LENGTH(COALESCE(trust_wallet_ton, '')) > 10
-             OR LENGTH(COALESCE(trust_wallet_tron, '')) > 10
+             trust_wallet_address IS NOT NULL
+             OR trust_wallet_solana IS NOT NULL
+             OR trust_wallet_ton IS NOT NULL
+             OR trust_wallet_tron IS NOT NULL
            )`
       )
       .first<{ cnt: number }>()
@@ -320,7 +323,7 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
       .prepare(
         `SELECT id, mode, period, trades_count, win_rate, net_pnl_usd, roi_pct, profit_factor, strategy_name, payload_json, issued_at
          FROM verified_profit_cards
-         WHERE COALESCE(revoked, 0) = 0
+         WHERE revoked = 0
          ORDER BY issued_at DESC
          LIMIT 6`
       )
@@ -340,14 +343,14 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
       .catch(() => ({ results: [] })),
     db
       .prepare(
-        `SELECT t.user_id, t.mode, t.symbol, t.realized_pnl, t.margin_used, COALESCE(t.closed_at, t.opened_at) AS ts,
+        `SELECT t.user_id, t.mode, t.symbol, t.realized_pnl, t.margin_used, t.closed_at AS ts,
                 u.trust_wallet_address, u.trust_wallet_solana, u.trust_wallet_ton, u.trust_wallet_tron
          FROM trades t
          JOIN users u ON u.id = t.user_id
          WHERE t.status = 'CLOSED'
-           AND COALESCE(u.is_blocked, 0) = 0
-           AND COALESCE(t.closed_at, t.opened_at) >= datetime('now', '-30 days')
-         ORDER BY ts ASC
+           AND u.is_blocked = 0
+           AND t.closed_at >= datetime('now', '-30 days')
+         ORDER BY t.closed_at ASC
          LIMIT 600`
       )
       .all<{
@@ -382,8 +385,16 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
   }
 
   const totalSignals = Number(sigStatsRow?.total_signals || 0);
-  const tpHitSignals = Number(sigStatsRow?.tp_hits || 0);
-  const resolvedSignals = Number(sigStatsRow?.resolved_cnt || 0);
+  const tpHitSignals = (recentSignalsRows.results || []).filter(
+    (s) => Number(s.tp1_hit || 0) === 1 || Number(s.tp2_hit || 0) === 1 || Number(s.tp3_hit || 0) === 1
+  ).length;
+  const resolvedSignals = (recentSignalsRows.results || []).filter(
+    (s) =>
+      Number(s.tp1_hit || 0) === 1 ||
+      Number(s.tp2_hit || 0) === 1 ||
+      Number(s.tp3_hit || 0) === 1 ||
+      ['EXECUTED', 'CLOSED', 'SL_HIT'].includes(String(s.status || ''))
+  ).length;
 
   const channelSignals: PublicChannelSignalPreview[] = (recentSignalsRows.results || []).map((s) => ({
     id: s.id,
@@ -529,7 +540,7 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
     })
     .slice(0, 12);
 
-  return {
+  const payload: PublicLiveProofPayload = {
     ok: true,
     generatedAt: new Date().toISOString(),
     platformStats: {
@@ -549,6 +560,8 @@ export async function buildPublicLiveProof(db: D1Database, env: Env): Promise<Pu
     verifiedCards,
     wallet30dLedger,
   };
+  await setRuntimeSnapshot(db, 'public_live_proof_v1', payload);
+  return payload;
 }
 
 export async function lookupPublicWalletOrCardAudit(
@@ -596,7 +609,7 @@ export async function lookupPublicWalletOrCardAudit(
       return { found: false, kind: 'CARD', error: 'کارت سود با این شناسه در سرور دلارینو ثبت نشده است.' };
     }
 
-    const secret = env.SESSION_JWT_SECRET || env.MASTER_ENCRYPTION_KEY || 'dollarino-card-hmac-secret';
+    const secret = resolveCardHmacSecret(env);
     let parsed: Record<string, unknown> = {};
     try {
       parsed = JSON.parse(card.payload_json || '{}') as Record<string, unknown>;

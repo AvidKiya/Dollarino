@@ -3,6 +3,7 @@ import {
   ArrowDownRight,
   ArrowUpDown,
   ArrowUpRight,
+  Calculator,
   Flame,
   Gauge,
   Globe,
@@ -18,6 +19,7 @@ import {
 import { apiFetch } from '../lib/api';
 import { coinDisplayName, formatTomanEq, getLiveIranSource, getLiveUsdtIrt, setLiveUsdtIrt } from '../lib/format';
 import type { Lang } from '../lib/i18n';
+import { priceDecimalsFor } from '../lib/tpsl';
 import type { ExchangeMarket } from '../components/SymbolPickerModal';
 import { CoinIcon } from '../components/CoinIcon';
 import { Sparkline } from '../components/DollarinoViz';
@@ -28,7 +30,7 @@ function fmtPx(px: number): string {
   if (!Number.isFinite(px) || px <= 0) return '—';
   if (px >= 1000) return px.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (px >= 1) return px.toFixed(3);
-  return px.toFixed(5);
+  return px.toFixed(priceDecimalsFor(px));
 }
 
 const MAJOR_BASES = new Set(['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'AVAX', 'DOT', 'LINK', 'TON', 'SUI']);
@@ -71,6 +73,10 @@ export function MarketsPage({
   const [liveIrt, setLiveIrt] = useState<number>(() => iranRate || getLiveUsdtIrt());
   const [liveIrtSource, setLiveIrtSource] = useState<string>(() => getLiveIranSource());
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(focusSymbol ?? null);
+  const [convAsset, setConvAsset] = useState<string>('USDT');
+  const [convUsdStr, setConvUsdStr] = useState<string>('100');
+  const [convEditing, setConvEditing] = useState<'USD' | 'IRT' | 'COIN'>('USD');
+  const [convRawDraft, setConvRawDraft] = useState<string>('100');
 
   useEffect(() => {
     if (!focusSymbol) {
@@ -147,7 +153,8 @@ export function MarketsPage({
           m.base.includes(query) ||
           m.exchangeSymbol.toUpperCase().includes(query) ||
           (m.nameEn && m.nameEn.toUpperCase().includes(query)) ||
-          (m.nameFa && m.nameFa.includes(query))
+          (m.nameFa && m.nameFa.includes(query)) ||
+          coinDisplayName(m.base, true).includes(query)
       );
     }
     if (sortBy === 'gainers') arr.sort((a, b) => Number(b.changePct24h) - Number(a.changePct24h));
@@ -269,6 +276,185 @@ export function MarketsPage({
     </div>
   );
 
+  const converterOptions = useMemo(() => {
+    const baseOpts: Array<{ code: string; symbol: string; labelFa: string; priceUsd: number }> = [
+      { code: 'USDT', symbol: 'BTCUSDT', labelFa: isFa ? 'تتر (USDT)' : 'Tether (USDT)', priceUsd: 1 },
+    ];
+    const seen = new Set<string>(['USDT']);
+    const pushMarket = (m: ExchangeMarket) => {
+      if (seen.has(m.base)) return;
+      const px = Number(m.lastPrice || 0);
+      if (!(px > 0)) return;
+      seen.add(m.base);
+      baseOpts.push({
+        code: m.base,
+        symbol: m.symbol,
+        labelFa: `${m.base} (${coinDisplayName(m.base, isFa)})`,
+        priceUsd: px,
+      });
+    };
+    if (focusedMarket) pushMarket(focusedMarket);
+    for (const m of markets.slice(0, 18)) pushMarket(m);
+    return baseOpts;
+  }, [markets, focusedMarket, isFa]);
+
+  const activeConvOpt = converterOptions.find((o) => o.code === convAsset) ?? converterOptions[0]!;
+  const convUsdNum = Math.max(0, Number(convUsdStr) || 0);
+  const convIrtNum = Math.round(convUsdNum * liveIrt);
+  const convCoinNum = activeConvOpt.priceUsd > 0 ? convUsdNum / activeConvOpt.priceUsd : 0;
+  const formatConvCoin = (val: number) => {
+    if (!Number.isFinite(val) || val <= 0) return '0';
+    if (val >= 100) return val.toFixed(2);
+    if (val >= 1) return val.toFixed(4);
+    return val.toFixed(6);
+  };
+
+  const tomanConverterCard = (
+    <div data-testid="toman-converter" className="panel rounded-[22px] p-4 space-y-3 border hairline">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="h-8 w-8 rounded-xl bg-emerald-500/15 text-jade grid place-items-center shrink-0">
+            <Calculator className="w-4 h-4" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="font-display font-bold text-sm text-main truncate">
+              {isFa ? 'مبدل لحظه‌ای تومانی (تومان ⇄ تتر ⇄ رمز‌ارز)' : 'Live Toman / USDT / Crypto Converter'}
+            </h3>
+            <p className="text-[10.5px] text-dim truncate">
+              {isFa
+                ? `نرخ مرجع تتر: ${Math.round(liveIrt).toLocaleString('fa-IR')} تومان`
+                : `Live USDT/IRT rate: ${Math.round(liveIrt).toLocaleString('en-US')} IRT`}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[50, 100, 500].map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              onClick={() => {
+                setConvEditing('USD');
+                setConvUsdStr(String(preset));
+                setConvRawDraft(String(preset));
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[10.5px] font-num font-bold transition ${
+                Math.round(convUsdNum) === preset ? 'btn-gold' : 'surface-soft text-dim hover:text-main'
+              }`}
+            >
+              ${preset}
+            </button>
+          ))}
+          {convAsset !== 'USDT' && (
+            <button
+              type="button"
+              onClick={() => onTradeSymbol(activeConvOpt.symbol)}
+              className="px-3 py-1 rounded-lg text-[10.5px] font-black btn-emerald inline-flex items-center gap-1"
+            >
+              <Zap className="w-3 h-3" />
+              <span>{isFa ? `معامله ${activeConvOpt.code}` : `Trade ${activeConvOpt.code}`}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+        <div className="surface-soft rounded-xl px-3 py-2 border hairline min-w-0">
+          <label className="text-[10px] font-bold text-dim block mb-1">{isFa ? 'مبلغ دلاری / تتر (USDT)' : 'Amount (USDT)'}</label>
+          <input
+            type="number"
+            min={0}
+            step="any"
+            dir="ltr"
+            data-testid="conv-usd-input"
+            value={convEditing === 'USD' ? convRawDraft : convUsdStr}
+            onFocus={() => {
+              setConvEditing('USD');
+              setConvRawDraft(convUsdStr);
+            }}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setConvEditing('USD');
+              setConvRawDraft(raw);
+              const n = Number(raw);
+              setConvUsdStr(Number.isFinite(n) && n >= 0 ? String(n) : '0');
+            }}
+            className="w-full bg-transparent font-num font-black text-sm text-main outline-none"
+          />
+        </div>
+
+        <div className="surface-soft rounded-xl px-3 py-2 border hairline min-w-0">
+          <label className="text-[10px] font-bold text-dim block mb-1">{isFa ? 'معادل تومانی (تومان)' : 'Equivalent (Toman)'}</label>
+          <input
+            type="number"
+            min={0}
+            step="any"
+            dir="ltr"
+            data-testid="conv-irt-input"
+            value={convEditing === 'IRT' ? convRawDraft : String(convIrtNum)}
+            onFocus={() => {
+              setConvEditing('IRT');
+              setConvRawDraft(String(convIrtNum));
+            }}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setConvEditing('IRT');
+              setConvRawDraft(raw);
+              const irt = Number(raw);
+              if (Number.isFinite(irt) && irt >= 0 && liveIrt > 0) {
+                setConvUsdStr((irt / liveIrt).toFixed(2));
+              }
+            }}
+            className="w-full bg-transparent font-num font-black text-sm text-jade outline-none"
+          />
+        </div>
+
+        <div className="surface-soft rounded-xl px-3 py-2 border hairline min-w-0">
+          <div className="flex items-center justify-between gap-1 mb-1">
+            <label className="text-[10px] font-bold text-dim">{isFa ? 'مقدار ارز دیجیتال' : 'Crypto Amount'}</label>
+            <select
+              value={activeConvOpt.code}
+              onChange={(e) => {
+                setConvAsset(e.target.value);
+                if (convEditing === 'COIN') setConvEditing('USD');
+              }}
+              data-testid="conv-asset-select"
+              className="bg-transparent text-[10.5px] font-black text-[var(--gold)] outline-none cursor-pointer"
+            >
+              {converterOptions.map((o) => (
+                <option key={o.code} value={o.code} className="bg-[var(--panel)] text-main">
+                  {o.labelFa}
+                </option>
+              ))}
+            </select>
+          </div>
+          <input
+            type="number"
+            min={0}
+            step="any"
+            dir="ltr"
+            data-testid="conv-coin-input"
+            value={convEditing === 'COIN' ? convRawDraft : formatConvCoin(convCoinNum)}
+            onFocus={() => {
+              setConvEditing('COIN');
+              setConvRawDraft(formatConvCoin(convCoinNum));
+            }}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setConvEditing('COIN');
+              setConvRawDraft(raw);
+              const qty = Number(raw);
+              if (Number.isFinite(qty) && qty >= 0) {
+                setConvUsdStr((qty * activeConvOpt.priceUsd).toFixed(2));
+              }
+            }}
+            className="w-full bg-transparent font-num font-black text-sm text-main outline-none"
+          />
+        </div>
+      </div>
+    </div>
+  );
+
   if (section === 'perp') {
     return (
       <div className="space-y-4">
@@ -347,6 +533,8 @@ export function MarketsPage({
             </div>
           </div>
         </div>
+
+        {tomanConverterCard}
 
         {/* Clean Rounded Search Pill */}
         <div className="panel rounded-2xl px-3.5 py-2.5 flex items-center gap-2.5">
@@ -684,6 +872,8 @@ export function MarketsPage({
           </p>
         </div>
       </div>
+
+      {tomanConverterCard}
 
       {/* Trust Wallet Unified Category Filter Pills */}
       <div className="flex flex-wrap gap-2">

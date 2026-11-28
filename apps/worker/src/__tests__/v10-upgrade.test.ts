@@ -80,12 +80,13 @@ async function issueUserToken(env: Env, userId: string, tgId: string, role: 'own
       .bind(role, magic, userId)
       .run();
   } else {
+    const uniquePhone = `+98912${tgId.replace(/\D/g, '').padStart(7, '0').slice(-7)}`;
     await db
       .prepare(
         `INSERT INTO users (id, email, username, password_hash, role, telegram_id, phone_number, phone_verified, web_magic_token, web_magic_expires_at, has_custom_password)
-         VALUES (?, ?, ?, 'x', ?, ?, '+989120001199', 1, ?, datetime('now', '+15 minutes'), 0)`
+         VALUES (?, ?, ?, 'x', ?, ?, ?, 1, ?, datetime('now', '+15 minutes'), 0)`
       )
-      .bind(userId, `${userId}@dollarino.local`, `v10_${userId}`, role, tgId, magic)
+      .bind(userId, `${userId}@dollarino.local`, `v10_${userId}`, role, tgId, uniquePhone, magic)
       .run();
   }
 

@@ -1,5 +1,7 @@
 import { decryptVaultJson, encryptVaultJson, randomId } from '../crypto.js';
 import type { Env } from '../env.js';
+import { runWithUserExecutionLock } from '../services/paper-wallet.js';
+import { recordProfitShareServerFee } from '../services/server-fee.js';
 import { signHyperliquidL1Action } from './evm-tx.js';
 
 export type PerpVenueId = 'hyperliquid' | 'jupiter_perps' | 'gmx' | 'dydx';
@@ -647,34 +649,67 @@ export async function reconcilePerpDexOrders(env: Env, userId?: string): Promise
       const hitSl = Boolean(o.sl_price && o.sl_price > 0 && (isLong ? mark <= o.sl_price : mark >= o.sl_price));
       if (!hitTp && !hitSl) continue;
 
-      const reason = hitTp ? 'PERP_TP' : 'PERP_SL';
-      let closeNote = `${reason} @ $${mark}`;
-      if (o.venue === 'hyperliquid' && o.execution_kind === 'HYPERLIQUID_AGENT_LIVE') {
-        const hlClose = await executeHyperliquidReduceOnlyClose(env, o.user_id, {
-          symbol: o.symbol,
-          side: o.side,
-          marginUsd: o.margin_usd,
-          leverage: o.leverage,
-          entryPrice: o.entry_price,
-        });
-        closeNote = `${reason} | ${hlClose.note}`;
-      }
+      const closedThis = await runWithUserExecutionLock(o.user_id, async () => {
+        const fresh = await env.DB.prepare(
+          `SELECT status FROM perp_dex_orders WHERE id = ? AND user_id = ? LIMIT 1`
+        )
+          .bind(o.id, o.user_id)
+          .first<{ status: string }>()
+          .catch(() => null);
+        if (!fresh || (fresh.status !== 'FILLED' && fresh.status !== 'OPEN')) return false;
 
-      const entry = Math.max(1e-9, Number(o.entry_price || mark));
-      const rawPct = ((mark - entry) / entry) * 100;
-      const pnlPct = (isLong ? rawPct : -rawPct) * Math.max(1, Number(o.leverage || 1));
-      const pnlUsd = Number(((Number(o.margin_usd || 0) * pnlPct) / 100).toFixed(2));
+        const reason = hitTp ? 'PERP_TP' : 'PERP_SL';
+        let closeNote = `${reason} @ $${mark}`;
+        let closePx = mark;
+        if (o.venue === 'hyperliquid' && o.execution_kind === 'HYPERLIQUID_AGENT_LIVE') {
+          const hlClose = await executeHyperliquidReduceOnlyClose(env, o.user_id, {
+            symbol: o.symbol,
+            side: o.side,
+            marginUsd: o.margin_usd,
+            leverage: o.leverage,
+            entryPrice: o.entry_price,
+          });
+          if (hlClose.markPrice && hlClose.markPrice > 0) closePx = hlClose.markPrice;
+          closeNote = `${reason} | ${hlClose.note}`;
+        }
 
-      await env.DB.prepare(
-        `UPDATE perp_dex_orders
-         SET status = 'CLOSED', note = COALESCE(note, '') || ' | ' || ?
-         WHERE id = ? AND user_id = ?`
-      )
-        .bind(`${closeNote} (PnL ${pnlUsd >= 0 ? '+' : ''}$${pnlUsd})`, o.id, o.user_id)
-        .run()
-        .catch(() => {});
+        const entry = Math.max(1e-9, Number(o.entry_price || closePx));
+        const rawPct = ((closePx - entry) / entry) * 100;
+        const pnlPct = (isLong ? rawPct : -rawPct) * Math.max(1, Number(o.leverage || 1));
+        const pnlUsd = Number(((Number(o.margin_usd || 0) * pnlPct) / 100).toFixed(2));
 
-      closedCount++;
+        const upd = await env.DB.prepare(
+          `UPDATE perp_dex_orders
+           SET status = 'CLOSED',
+               exit_price = ?,
+               pnl_usd = ?,
+               closed_at = datetime('now'),
+               note = COALESCE(note, '') || ' | ' || ?
+           WHERE id = ? AND user_id = ? AND status IN ('FILLED', 'OPEN')`
+        )
+          .bind(closePx, pnlUsd, `${closeNote} (PnL ${pnlUsd >= 0 ? '+' : ''}$${pnlUsd})`, o.id, o.user_id)
+          .run()
+          .catch(() => ({ meta: { changes: 0 } }));
+
+        if (!upd.meta?.changes || upd.meta.changes < 1) return false;
+
+        const isPaperPerp = o.execution_kind === 'PAPER' || o.execution_kind === 'PAPER_SIMULATOR';
+        if (!isPaperPerp && pnlUsd > 0) {
+          await recordProfitShareServerFee(env.DB, {
+            userId: o.user_id,
+            tradeId: o.id,
+            source: 'PERP_LIVE',
+            symbol: o.symbol,
+            mode: 'LIVE',
+            realizedPnlUsd: pnlUsd,
+            tradeAmountUsd: Number(o.margin_usd || 0) * Math.max(1, Number(o.leverage || 1)),
+            note: `بستن خودکار Perp DEX (${o.venue} · ${reason})`,
+          }).catch(() => {});
+        }
+        return true;
+      }).catch(() => false);
+
+      if (closedThis) closedCount++;
     }
   } catch {
     // non-fatal

@@ -97,6 +97,68 @@ function emptyBucket(mode: PortfolioEngineMode, labelFa: string, labelEn: string
   };
 }
 
+export interface TradeLiteAcct {
+  id: string;
+  mode: string;
+  symbol: string;
+  direction: string;
+  status: string;
+  market_type: string | null;
+  strategy_key: string | null;
+  engine_label: string | null;
+  entry_price: string;
+  initial_quantity: string;
+  remaining_quantity: string;
+  margin_used: string;
+  realized_pnl: string;
+  closed_at: string | null;
+}
+
+export interface DexTradeLiteAcct {
+  id: string;
+  chain_id: string;
+  dex_id: string | null;
+  token_address: string;
+  amount_usd: number;
+  entry_price_usd: number;
+  exit_price_usd: number | null;
+  tx_hash: string | null;
+  status: string;
+  realized_pnl_usd: number;
+  note: string | null;
+  closed_at: string | null;
+}
+
+export interface CopyPosV2LiteAcct {
+  id: string;
+  execution_mode: string;
+  chain_id: string;
+  token_address: string;
+  margin_usd: number;
+  entry_price_usd: number;
+  current_price_usd: number;
+  remaining_pct: number;
+  direction: string;
+  pnl_usd: number;
+  status: string;
+  tx_hash: string | null;
+  closed_at: string | null;
+}
+
+export interface PerpOrderLiteAcct {
+  id: string;
+  symbol: string;
+  side: string;
+  margin_usd: number;
+  leverage: number;
+  entry_price: number;
+  exit_price?: number | null;
+  pnl_usd?: number | null;
+  status: string;
+  execution_kind: string;
+  closed_at?: string | null;
+}
+
 export async function computeUnifiedPortfolioAccounting(
   env: Env,
   userId: string,
@@ -109,6 +171,13 @@ export async function computeUnifiedPortfolioAccounting(
     botBudgetUsd?: number;
     botBudgetPct?: number;
     walletStartingUsd?: number;
+    reportedUsedBalanceUsd?: number;
+    prefetched?: {
+      trades?: TradeLiteAcct[];
+      dexTrades?: DexTradeLiteAcct[];
+      copyPositions?: CopyPosV2LiteAcct[];
+      perpOrders?: PerpOrderLiteAcct[];
+    };
   }
 ): Promise<UnifiedPortfolioAccounting> {
   const tradingMode: TradingAccountMode = options.tradingMode === 'LIVE' ? 'LIVE' : 'PAPER';
@@ -124,99 +193,47 @@ export async function computeUnifiedPortfolioAccounting(
     copy: emptyBucket('copy', 'کپی‌ترید هوشمند', 'Smart Copy Trade'),
   };
 
-  interface TradeLite {
-    id: string;
-    mode: string;
-    symbol: string;
-    direction: string;
-    status: string;
-    market_type: string | null;
-    strategy_key: string | null;
-    engine_label: string | null;
-    entry_price: string;
-    initial_quantity: string;
-    remaining_quantity: string;
-    margin_used: string;
-    realized_pnl: string;
-    closed_at: string | null;
-  }
-
-  interface DexTradeLite {
-    id: string;
-    chain_id: string;
-    dex_id: string | null;
-    token_address: string;
-    amount_usd: number;
-    entry_price_usd: number;
-    exit_price_usd: number | null;
-    tx_hash: string | null;
-    status: string;
-    realized_pnl_usd: number;
-    note: string | null;
-    closed_at: string | null;
-  }
-
-  interface CopyPosV2Lite {
-    id: string;
-    execution_mode: string;
-    chain_id: string;
-    token_address: string;
-    margin_usd: number;
-    entry_price_usd: number;
-    current_price_usd: number;
-    remaining_pct: number;
-    direction: string;
-    pnl_usd: number;
-    status: string;
-    tx_hash: string | null;
-    closed_at: string | null;
-  }
-
-  interface PerpOrderLite {
-    id: string;
-    symbol: string;
-    side: string;
-    margin_usd: number;
-    leverage: number;
-    entry_price: number;
-    status: string;
-    execution_kind: string;
-  }
-
+  const pre = options.prefetched;
   const [cexRes, dexRes, copyRes, perpRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT id, mode, symbol, direction, status, market_type, strategy_key, engine_label,
-              entry_price, initial_quantity, remaining_quantity, margin_used, realized_pnl, closed_at
-       FROM trades WHERE user_id = ? AND mode = ?`
-    )
-      .bind(userId, tradingMode)
-      .all<TradeLite>()
-      .catch(() => ({ results: [] as TradeLite[] })),
-    env.DB.prepare(
-      `SELECT id, chain_id, dex_id, token_address, amount_usd, entry_price_usd, exit_price_usd,
-              tx_hash, status, realized_pnl_usd, note, closed_at
-       FROM dex_trades WHERE user_id = ?`
-    )
-      .bind(userId)
-      .all<DexTradeLite>()
-      .catch(() => ({ results: [] as DexTradeLite[] })),
-    env.DB.prepare(
-      `SELECT id, execution_mode, chain_id, token_address, margin_usd, entry_price_usd, current_price_usd,
-              remaining_pct, direction, pnl_usd, status, tx_hash, closed_at
-       FROM copy_positions_v2 WHERE user_id = ?`
-    )
-      .bind(userId)
-      .all<CopyPosV2Lite>()
-      .catch(() => ({ results: [] as CopyPosV2Lite[] })),
-    tradingMode === 'LIVE'
-      ? env.DB.prepare(
-          `SELECT id, symbol, side, margin_usd, leverage, entry_price, status, execution_kind
-           FROM perp_dex_orders WHERE user_id = ? AND status IN ('OPEN', 'FILLED')`
+    pre?.trades
+      ? Promise.resolve({ results: pre.trades })
+      : env.DB.prepare(
+          `SELECT id, mode, symbol, direction, status, market_type, strategy_key, engine_label,
+                  entry_price, initial_quantity, remaining_quantity, margin_used, realized_pnl, closed_at
+           FROM trades WHERE user_id = ? AND mode = ?`
+        )
+          .bind(userId, tradingMode)
+          .all<TradeLiteAcct>()
+          .catch(() => ({ results: [] as TradeLiteAcct[] })),
+    pre?.dexTrades
+      ? Promise.resolve({ results: pre.dexTrades })
+      : env.DB.prepare(
+          `SELECT id, chain_id, dex_id, token_address, amount_usd, entry_price_usd, exit_price_usd,
+                  tx_hash, status, realized_pnl_usd, note, closed_at
+           FROM dex_trades WHERE user_id = ?`
         )
           .bind(userId)
-          .all<PerpOrderLite>()
-          .catch(() => ({ results: [] as PerpOrderLite[] }))
-      : Promise.resolve({ results: [] as PerpOrderLite[] }),
+          .all<DexTradeLiteAcct>()
+          .catch(() => ({ results: [] as DexTradeLiteAcct[] })),
+    pre?.copyPositions
+      ? Promise.resolve({ results: pre.copyPositions })
+      : env.DB.prepare(
+          `SELECT id, execution_mode, chain_id, token_address, margin_usd, entry_price_usd, current_price_usd,
+                  remaining_pct, direction, pnl_usd, status, tx_hash, closed_at
+           FROM copy_positions_v2 WHERE user_id = ?`
+        )
+          .bind(userId)
+          .all<CopyPosV2LiteAcct>()
+          .catch(() => ({ results: [] as CopyPosV2LiteAcct[] })),
+    pre?.perpOrders
+      ? Promise.resolve({ results: pre.perpOrders })
+      : env.DB.prepare(
+          `SELECT id, symbol, side, margin_usd, leverage, entry_price, exit_price, pnl_usd, status, execution_kind, closed_at
+           FROM perp_dex_orders WHERE user_id = ?`
+        )
+          .bind(userId)
+          .all<PerpOrderLiteAcct>()
+          .catch(() => ({ results: [] as PerpOrderLiteAcct[] })),
   ]);
 
   // 1) CEX / Simulator Trades -> classified into copy | spot | futures (strictly disjoint)
@@ -313,6 +330,9 @@ export async function computeUnifiedPortfolioAccounting(
       const remMargin = margin * (remPct / 100);
       b.lockedMarginUsd += remMargin;
       b.totalVolumeUsd += margin;
+      if (remPct < 100 && Number(cp.pnl_usd || 0) !== 0) {
+        b.realizedPnlUsd += Number(cp.pnl_usd || 0);
+      }
       const key = `${String(cp.chain_id || '').toLowerCase()}:${String(cp.token_address || '').toLowerCase()}`;
       const rawKey = `${String(cp.chain_id || '')}:${String(cp.token_address || '')}`;
       const curPx = Number(dexPrices[key] ?? dexPrices[rawKey] ?? cp.current_price_usd ?? cp.entry_price_usd ?? 0);
@@ -320,7 +340,7 @@ export async function computeUnifiedPortfolioAccounting(
         const rawPct = (curPx - cp.entry_price_usd) / cp.entry_price_usd;
         const signedPct = cp.direction === 'SHORT' ? -rawPct : rawPct;
         b.unrealizedPnlUsd += remMargin * signedPct;
-      } else {
+      } else if (remPct >= 100) {
         b.unrealizedPnlUsd += Number(cp.pnl_usd || 0);
       }
     } else if (cp.status === 'CLOSED') {
@@ -336,19 +356,38 @@ export async function computeUnifiedPortfolioAccounting(
     }
   }
 
-  // 4) Non-custodial Perp DEX Orders (Hyperliquid/GMX/dYdX LIVE) -> rolled into futures if on-chain open/filled
+  // 4) Non-custodial & Demo Perp DEX Orders (Hyperliquid/GMX/dYdX) -> rolled into futures bucket
+  let openPerpMarginUsd = 0;
   for (const po of perpRes.results || []) {
-    if (po.execution_kind === 'HYPERLIQUID_AGENT_LIVE' || po.status === 'OPEN') {
-      const b = buckets.futures;
-      const m = Math.max(0, Number(po.margin_usd || 0));
+    const isPaperPerp =
+      po.execution_kind === 'PAPER' || po.execution_kind === 'PAPER_SIMULATOR';
+    if ((tradingMode === 'PAPER' && !isPaperPerp) || (tradingMode === 'LIVE' && isPaperPerp)) {
+      continue;
+    }
+    const b = buckets.futures;
+    const m = Math.max(0, Number(po.margin_usd || 0));
+    const lev = Math.max(1, Number(po.leverage || 1));
+    if (po.status === 'OPEN' || po.status === 'FILLED') {
       b.openCount += 1;
       b.lockedMarginUsd += m;
-      b.totalVolumeUsd += m * Math.max(1, Number(po.leverage || 1));
-      const mark = Number(livePrices[`${po.symbol}USDT`] || livePrices[po.symbol] || po.entry_price || 0);
+      openPerpMarginUsd += m;
+      b.totalVolumeUsd += m * lev;
+      const baseSym = String(po.symbol || '').replace(/-PERP$/i, '').toUpperCase();
+      const mark = Number(livePrices[po.symbol] || livePrices[`${baseSym}USDT`] || livePrices[baseSym] || po.entry_price || 0);
       if (po.entry_price > 0 && mark > 0) {
         const dir = po.side === 'SHORT' ? -1 : 1;
-        const pct = ((mark - po.entry_price) / po.entry_price) * dir * Math.max(1, Number(po.leverage || 1));
+        const pct = ((mark - po.entry_price) / po.entry_price) * dir * lev;
         b.unrealizedPnlUsd += m * pct;
+      }
+    } else if (po.status === 'CLOSED') {
+      b.closedCount += 1;
+      const rPnl = Number(po.pnl_usd || 0);
+      b.realizedPnlUsd += rPnl;
+      b.totalVolumeUsd += m * lev;
+      if (rPnl > 0) b.winsCount += 1;
+      else if (rPnl < 0) b.lossesCount += 1;
+      if (po.closed_at && po.closed_at.slice(0, 10) === todayIso) {
+        b.todayRealizedPnlUsd += rPnl;
       }
     }
   }
@@ -399,7 +438,10 @@ export async function computeUnifiedPortfolioAccounting(
 
   // Exact reconciled equity equation: Total Equity = Free Balance + Locked Margin + Unrealized PnL
   const totalEquityUsd = round2(freeBalanceUsd + lockedMarginUsd + unrealizedPnlUsd);
-  const reconciliationDiffUsd = round2(totalEquityUsd - (freeBalanceUsd + lockedMarginUsd + unrealizedPnlUsd));
+  const reconciliationDiffUsd =
+    options.reportedUsedBalanceUsd !== undefined
+      ? round2((lockedMarginUsd - round2(openPerpMarginUsd)) - round2(options.reportedUsedBalanceUsd))
+      : round2(totalEquityUsd - (freeBalanceUsd + lockedMarginUsd + unrealizedPnlUsd));
 
   // Bot Capital Budget aligned to the EXACT reconciled free/total equity
   const budgetMode = String(options.botBudgetMode || 'FULL_BALANCE').toUpperCase();

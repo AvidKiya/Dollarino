@@ -25,7 +25,7 @@ import { TrustWalletTradePlaybook } from '../components/TrustWalletTradePlaybook
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import { pushFloatingToast } from '../lib/toast';
-import type { DashboardPayload, EntitlementSummary, NavTab } from '../lib/types';
+import type { AuthUserInfo, DashboardPayload, EntitlementSummary, NavTab } from '../lib/types';
 
 interface PlatformAISummary {
   configured: boolean;
@@ -78,6 +78,7 @@ export function CopyConnectPage({
   lang,
   uiMode = 'pro',
   isAdmin = false,
+  user,
   data,
   entitlement,
   onNavigate,
@@ -86,6 +87,7 @@ export function CopyConnectPage({
   lang: Lang;
   uiMode?: 'simple' | 'pro';
   isAdmin?: boolean;
+  user?: AuthUserInfo | null;
   data: DashboardPayload;
   entitlement?: EntitlementSummary | null;
   onNavigate: (tab: NavTab) => void;
@@ -160,6 +162,15 @@ export function CopyConnectPage({
       apiFetch<{ platformAI: PlatformAISummary }>('/api/connections/platform-ai').catch(() => ({ platformAI: null })),
       apiFetch<{
         traders: VerifiedCopyTrader[];
+        pendingConfirmations?: Array<{
+          id: string;
+          trader_id: string;
+          trader_name?: string;
+          symbol: string;
+          direction: string;
+          entry_price: string;
+          leverage: number;
+        }>;
         pendingConfirmTrades?: Array<{
           id: string;
           trader_id: string;
@@ -169,11 +180,11 @@ export function CopyConnectPage({
           entry_price: string;
           leverage: number;
         }>;
-      }>('/api/copy-trade/traders').catch(() => ({ traders: [], pendingConfirmTrades: [] })),
+      }>('/api/copy-trade/traders').catch(() => ({ traders: [], pendingConfirmations: [], pendingConfirmTrades: [] })),
     ]);
     setPlatformAI(ai.platformAI);
     setTraders(ct.traders || []);
-    setPendingConfirmTrades(ct.pendingConfirmTrades || []);
+    setPendingConfirmTrades(ct.pendingConfirmations || ct.pendingConfirmTrades || []);
     setAllocMap((prev) => {
       const next = { ...prev };
       for (const tr of ct.traders || []) {
@@ -187,6 +198,27 @@ export function CopyConnectPage({
   useEffect(() => {
     void loadConnections();
   }, []);
+
+  useEffect(() => {
+    setRiskForm({
+      margin_pct: Number(data.config.margin_pct ?? 10),
+      max_leverage: Number(data.config.max_leverage ?? 10),
+      max_open_positions: Number(data.config.max_open_positions ?? 6),
+      daily_max_loss_pct: Number(data.config.daily_max_loss_pct ?? 5),
+      tp1_close_pct: Number(data.config.tp1_close_pct ?? 50),
+      tp2_close_pct: Number(data.config.tp2_close_pct ?? 25),
+      tp3_close_pct: Number(data.config.tp3_close_pct ?? 25),
+      trailing_stop_enabled: Boolean(data.config.trailing_stop_enabled ?? 1),
+      trailing_stop_pct: Number(data.config.trailing_stop_pct ?? 2),
+      trail_after_tp1: Boolean(data.config.trail_after_tp1 ?? 1),
+      auto_breakeven_on_tp1: Boolean(data.config.auto_breakeven_on_tp1 ?? 1),
+      move_sl_to_tp1_on_tp2: Boolean(data.config.move_sl_to_tp1_on_tp2 ?? 1),
+      use_signal_leverage: Boolean(data.config.use_signal_leverage ?? 0),
+      allow_auto_flip: Boolean(data.config.allow_auto_flip ?? 1),
+      block_weekends: Boolean(data.config.block_weekends ?? 0),
+      macro_blackout: Boolean(data.config.macro_blackout ?? 0),
+    });
+  }, [data.config]);
 
   const flash = (text: string, err = false) => {
     pushFloatingToast(text, err ? 'error' : 'success');
@@ -351,7 +383,12 @@ export function CopyConnectPage({
       {/* TAB 1: DexScreener Live Radar */}
       {tab === 'radar' && (
         <div className="tab-enter">
-          <DexScreenerRadarPanel lang={lang} onTradeRecorded={onRefresh} />
+          <DexScreenerRadarPanel
+            lang={lang}
+            user={user}
+            tradingMode={tradingMode}
+            onTradeRecorded={onRefresh}
+          />
         </div>
       )}
 
@@ -362,6 +399,12 @@ export function CopyConnectPage({
             lang={lang}
             uiMode={uiMode}
             tradingMode={tradingMode}
+            onRequireOnboardingGate={() => {
+              onNavigate('overview');
+              window.setTimeout(() => {
+                window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms', { detail: { routed: true } }));
+              }, 80);
+            }}
             onRefreshDashboard={onRefresh}
           />
         </div>
@@ -411,12 +454,16 @@ export function CopyConnectPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          const r = await apiFetch<{ ok?: boolean; mirroredCount?: number }>(`/api/copy-trade/confirm-publish/${pt.id}`, {
-                            method: 'POST',
-                            body: JSON.stringify({ publish: true }),
-                          });
-                          flash(isFa ? `منتشر و برای ${r.mirroredCount ?? 0} دنبال‌کننده کپی شد.` : `Published to ${r.mirroredCount ?? 0} followers.`);
-                          await loadConnections();
+                          try {
+                            const r = await apiFetch<{ ok?: boolean; mirroredCount?: number }>(`/api/copy-trade/trades/${pt.id}/confirm-publish`, {
+                              method: 'POST',
+                              body: JSON.stringify({ approve: true }),
+                            });
+                            flash(isFa ? `منتشر و برای ${r.mirroredCount ?? 0} دنبال‌کننده کپی شد.` : `Published to ${r.mirroredCount ?? 0} followers.`);
+                            await Promise.all([loadConnections(), onRefresh()]);
+                          } catch (e) {
+                            flash(e instanceof Error ? e.message : 'Error', true);
+                          }
                         }}
                         className="btn-emerald px-3.5 py-2 rounded-xl font-black text-[11px] inline-flex items-center gap-1"
                       >
@@ -426,12 +473,16 @@ export function CopyConnectPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/copy-trade/confirm-publish/${pt.id}`, {
-                            method: 'POST',
-                            body: JSON.stringify({ publish: false }),
-                          });
-                          flash(isFa ? 'این معامله فقط شخصی باقی ماند.' : 'Kept private.');
-                          await loadConnections();
+                          try {
+                            await apiFetch(`/api/copy-trade/trades/${pt.id}/confirm-publish`, {
+                              method: 'POST',
+                              body: JSON.stringify({ approve: false }),
+                            });
+                            flash(isFa ? 'این معامله فقط شخصی باقی ماند.' : 'Kept private.');
+                            await loadConnections();
+                          } catch (e) {
+                            flash(e instanceof Error ? e.message : 'Error', true);
+                          }
                         }}
                         className="btn-ghost px-3.5 py-2 rounded-xl font-bold text-[11px] text-loss"
                       >
@@ -595,7 +646,11 @@ export function CopyConnectPage({
                           align="end"
                           menuMinWidthClass="min-w-[110px]"
                           className="w-28"
-                          options={[50, 100, 250, 500, 1000].map((v) => ({ value: String(v), label: `$${v}` }))}
+                          options={Array.from(
+                            new Set([25, 50, 100, 250, 500, 1000, allocMap[tr.id] ?? 100].filter((n) => Number.isFinite(n) && n > 0))
+                          )
+                            .sort((a, b) => a - b)
+                            .map((v) => ({ value: String(v), label: `$${v}` }))}
                         />
                       </div>
                       <div className="grid grid-cols-2 gap-1.5">
@@ -647,7 +702,9 @@ export function CopyConnectPage({
           {/* Unified Smart Wallets Top-10, Custom Wallets, 24/7 Copy-Vault & Live Positions */}
           <SmartCopyProHub
             lang={lang}
+            tradingMode={tradingMode}
             onMsg={flash}
+            onRefreshDashboard={onRefresh}
             externalSiteTrader={proSiteTrader}
             onClearExternalTrader={() => setProSiteTrader(null)}
           />

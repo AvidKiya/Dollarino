@@ -1,5 +1,6 @@
 import { atr, bollingerBands, causalSwingLevels, ema, getCustomIndicator, rsi } from './indicators.js';
 import { computeKbosV11Detailed } from './kiya-bot.js';
+import { priceDecimalsFor } from './tpsl.js';
 import type {
   Candle,
   DollarinoSignal,
@@ -667,17 +668,27 @@ export function strategyOutputToDollarinoSignal(
   engineKey?: string
 ): DollarinoSignal | null {
   if (output.signal === 'NONE' || !output.stopLoss || !output.tp1) return null;
-  const decimals = output.price >= 1000 ? 2 : output.price >= 1 ? 4 : 6;
+  const decimals = priceDecimalsFor(output.price);
+  const priceStr = output.price.toFixed(decimals);
+  const slStr = output.stopLoss.toFixed(decimals);
+  const tp1Str = output.tp1.toFixed(decimals);
+  const tp2Str = output.tp2 ? output.tp2.toFixed(decimals) : undefined;
+  const tp3Str = output.tp3 ? output.tp3.toFixed(decimals) : undefined;
+  const validTp2 = tp2Str && Number(tp2Str) !== Number(tp1Str) ? tp2Str : undefined;
+  const validTp3 =
+    tp3Str && Number(tp3Str) !== Number(tp1Str) && (!validTp2 || Number(tp3Str) !== Number(validTp2))
+      ? tp3Str
+      : undefined;
   return {
     symbol,
     direction: output.signal,
     timeframe,
-    price: output.price.toFixed(decimals),
-    stopLoss: output.stopLoss.toFixed(decimals),
+    price: priceStr,
+    stopLoss: slStr,
     leverage,
-    tp1: output.tp1.toFixed(decimals),
-    tp2: output.tp2 ? output.tp2.toFixed(decimals) : undefined,
-    tp3: output.tp3 ? output.tp3.toFixed(decimals) : undefined,
+    tp1: tp1Str,
+    tp2: validTp2,
+    tp3: validTp3,
     channelHandle,
     engineKey,
     reason: output.reason,
