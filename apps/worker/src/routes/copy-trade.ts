@@ -28,6 +28,7 @@ import { activateExclusiveTradingEngine, getActiveEngineState } from '../engine/
 import { executeSignalForUser, logAudit, notifyUserTelegram } from '../engine/executor.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import type { Env } from '../env.js';
+import { resolveUserCapitalSummary } from '../services/capital-budget.js';
 import { runWithUserExecutionLock } from '../services/paper-wallet.js';
 import { isPaperCopyPositionRow } from '../services/portfolio-accounting.js';
 import { resolveUserEntitlement } from './subscriptions.js';
@@ -637,21 +638,69 @@ copyTradeRoutes.post('/rules', async (c) => {
     .bind(ruleId)
     .first<CopyFollowRuleRow>();
 
-  return c.json({ ok: true, rule: saved });
+  const botCfg = await c.env.DB.prepare(
+    `SELECT trading_mode, bot_budget_mode, bot_budget_usd, bot_budget_pct, paper_balance, risk_profile_json
+     FROM bot_configs WHERE user_id = ? LIMIT 1`
+  )
+    .bind(user.id)
+    .first<{
+      trading_mode?: string;
+      bot_budget_mode?: string;
+      bot_budget_usd?: number;
+      bot_budget_pct?: number;
+      paper_balance?: string;
+      risk_profile_json?: string | null;
+    }>()
+    .catch(() => null);
+  const capSummary = await resolveUserCapitalSummary(c.env.DB, user.id, botCfg).catch(() => null);
+  let capitalWarning: string | null = null;
+  if (capSummary && capSummary.isCapped && orderSizeUsd > capSummary.effectiveCapitalUsd) {
+    capitalWarning = `اندازه معامله ($${orderSizeUsd.toFixed(2)}) از سقف سرمایه سراسری ($${capSummary.effectiveCapitalUsd.toFixed(2)}) بیشتر است و هنگام اجرا به بودجه آزاد مجاز ($${capSummary.remainingBudgetUsd.toFixed(2)}) محدود خواهد شد.`;
+  } else if (capSummary && orderSizeUsd > capSummary.remainingBudgetUsd) {
+    capitalWarning = `بودجه آزاد فعلی ربات ($${capSummary.remainingBudgetUsd.toFixed(2)}) کمتر از اندازه معامله ($${orderSizeUsd.toFixed(2)}) است و هنگام اجرا محدود یا متوقف می‌شود.`;
+  }
+
+  return c.json({
+    ok: true,
+    rule: saved,
+    globalCapUsd: capSummary?.effectiveCapitalUsd ?? null,
+    remainingBudgetUsd: capSummary?.remainingBudgetUsd ?? null,
+    capitalWarning,
+  });
 });
 
 copyTradeRoutes.delete('/rules/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
-  await c.env.DB.prepare(
-    `UPDATE copy_positions_v2
-     SET status = 'CANCELLED', remaining_pct = 0, closed_at = datetime('now')
-     WHERE user_id = ? AND rule_id = ? AND status = 'PENDING_TRUST_SIGN'`
-  )
-    .bind(user.id, id)
-    .run()
-    .catch(() => {});
-  await c.env.DB.prepare(`DELETE FROM copy_follow_rules WHERE id = ? AND user_id = ?`).bind(id, user.id).run();
+  await runWithUserExecutionLock(user.id, async () => {
+    const pendingRows = await c.env.DB.prepare(
+      `SELECT id, margin_usd FROM copy_positions_v2
+       WHERE user_id = ? AND rule_id = ? AND status = 'PENDING_TRUST_SIGN'`
+    )
+      .bind(user.id, id)
+      .all<{ id: string; margin_usd: number }>()
+      .catch(() => ({ results: [] as Array<{ id: string; margin_usd: number }> }));
+
+    for (const p of pendingRows.results || []) {
+      const cancelRes = await c.env.DB.prepare(
+        `UPDATE copy_positions_v2
+         SET status = 'CANCELLED', remaining_pct = 0, closed_at = datetime('now')
+         WHERE id = ? AND user_id = ? AND status = 'PENDING_TRUST_SIGN'`
+      )
+        .bind(p.id, user.id)
+        .run()
+        .catch(() => ({ meta: { changes: 0 } }));
+      if (cancelRes.meta?.changes && cancelRes.meta.changes > 0) {
+        await c.env.DB.prepare(
+          `UPDATE copy_follow_rules SET used_margin_usd = MAX(0, used_margin_usd - ?), updated_at = datetime('now') WHERE id = ?`
+        )
+          .bind(Math.max(0, Number(p.margin_usd || 0)), id)
+          .run()
+          .catch(() => {});
+      }
+    }
+    await c.env.DB.prepare(`DELETE FROM copy_follow_rules WHERE id = ? AND user_id = ?`).bind(id, user.id).run();
+  });
   invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({ ok: true });
 });
@@ -676,7 +725,12 @@ copyTradeRoutes.post('/rules/:id/test-signal', async (c) => {
     tokenAddress?: string;
     tokenSymbol?: string;
     side?: 'BUY' | 'SELL';
+    idempotencyKey?: string;
   };
+  const idempotencyKey =
+    (typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()) ||
+    c.req.header('x-idempotency-key')?.trim() ||
+    undefined;
 
   let chainId = body.chainId?.trim() || (rule.chain_id === 'cex' ? 'solana' : rule.chain_id);
   let tokenAddress = body.tokenAddress?.trim() || '';
@@ -712,6 +766,7 @@ copyTradeRoutes.post('/rules/:id/test-signal', async (c) => {
     tokenSymbol,
     tokenName,
     side: body.side || 'BUY',
+    idempotencyKey,
   });
 
   if (result.ok) {

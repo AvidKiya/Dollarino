@@ -727,7 +727,7 @@ export function Layout({
             tgHaptic('light');
             onToggleUiMode('simple');
           }}
-          className={`relative z-10 ${compact ? 'px-2.5 py-1 text-[10px]' : 'px-3.5 py-1.5 text-xs'} rounded-full font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors duration-300 active:scale-95 ${
+          className={`relative z-10 ${compact ? 'px-2.5 py-1.5 min-h-[28px] text-[10px]' : 'px-3.5 py-1.5 text-xs'} rounded-full font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors duration-300 active:scale-95 ${
             uiMode === 'simple' ? 'text-white' : 'text-dim hover:text-main'
           }`}
         >
@@ -740,7 +740,7 @@ export function Layout({
             tgHaptic('light');
             onToggleUiMode('pro');
           }}
-          className={`relative z-10 ${compact ? 'px-2.5 py-1 text-[10px]' : 'px-3.5 py-1.5 text-xs'} rounded-full font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors duration-300 active:scale-95 ${
+          className={`relative z-10 ${compact ? 'px-2.5 py-1.5 min-h-[28px] text-[10px]' : 'px-3.5 py-1.5 text-xs'} rounded-full font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors duration-300 active:scale-95 ${
             uiMode === 'pro' ? 'text-white' : 'text-dim hover:text-main'
           }`}
         >
@@ -1302,9 +1302,9 @@ export function Layout({
                 <button
                   type="button"
                   onClick={() => selectTab('services')}
-                  className="flex items-center gap-2 text-start group shrink-0"
+                  className="hidden lg:flex items-center gap-2 text-start group shrink-0"
                 >
-                  <span className="hidden sm:grid h-8 w-8 rounded-full surface-soft place-items-center text-main font-display font-bold text-xs border border-[var(--glass-border)] shrink-0 overflow-hidden shadow-sm">
+                  <span className="grid h-8 w-8 rounded-full surface-soft place-items-center text-main font-display font-bold text-xs border border-[var(--glass-border)] shrink-0 overflow-hidden shadow-sm">
                     {user.avatar_url ? (
                       <img
                         src={user.avatar_url}
@@ -1318,7 +1318,7 @@ export function Layout({
                       user.username.slice(0, 1).toUpperCase()
                     )}
                   </span>
-                  <div className="hidden sm:block leading-tight shrink-0">
+                  <div className="leading-tight shrink-0">
                     <span className="flex items-center gap-1.5 text-[11px] font-bold text-main whitespace-nowrap">
                       <span className={`h-2 w-2 rounded-full shrink-0 ${isRunning ? 'bg-[#10B981] live-dot' : 'bg-slate-400'}`} />
                       <LiveUtcClock isFa={isFa} />
@@ -1348,11 +1348,12 @@ export function Layout({
                   <button
                     type="button"
                     onClick={() => onOpenAcademy()}
+                    aria-label={isFa ? 'آموزش گام‌به‌گام' : 'Guide'}
                     title={isFa ? 'آموزش گام‌به‌گام (خیلی ساده)' : 'Interactive Beginner Tutorial'}
-                    className="hidden sm:inline-flex h-8 px-2.5 items-center gap-1 rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition text-[11px] font-bold text-main shrink-0"
+                    className="hidden sm:inline-flex h-8 px-2 lg:px-2.5 items-center gap-1 rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition text-[11px] font-bold text-main shrink-0"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-                    <span>{isFa ? 'آموزش' : 'Guide'}</span>
+                    <span className="hidden lg:inline">{isFa ? 'آموزش' : 'Guide'}</span>
                   </button>
                 )}
 
@@ -1380,10 +1381,10 @@ export function Layout({
                   onClick={() => (onOpenSupport ? onOpenSupport() : selectTab('faq'))}
                   aria-label={isFa ? 'پشتیبانی آنلاین' : 'Online Support'}
                   title={isFa ? 'پشتیبانی آنلاین' : 'Online Support'}
-                  className="relative h-7 w-7 sm:h-8 sm:w-auto sm:px-2.5 inline-flex items-center justify-center gap-1 rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition text-[11px] font-bold text-main shrink-0"
+                  className="relative h-8 w-8 lg:w-auto lg:px-2.5 inline-flex items-center justify-center gap-1 rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition text-[11px] font-bold text-main shrink-0"
                 >
-                  <Headphones className="w-[14px] h-[14px] sm:w-[15px] sm:h-[15px] text-jade shrink-0" />
-                  <span className="hidden sm:inline">{isFa ? 'پشتیبانی' : 'Support'}</span>
+                  <Headphones className="w-[15px] h-[15px] text-jade shrink-0" />
+                  <span className="hidden lg:inline">{isFa ? 'پشتیبانی' : 'Support'}</span>
                   <span className="absolute -top-0.5 -end-0.5 w-2 h-2 rounded-full bg-[#10B981] ring-2 ring-[var(--bg)]" />
                 </button>
 
@@ -1402,9 +1403,9 @@ export function Layout({
                   }}
                   aria-label={isFa ? 'اعلان‌ها' : 'Notifications'}
                   title={isFa ? 'اعلان‌ها' : 'Notifications'}
-                  className="relative h-7 w-7 sm:h-8 sm:w-8 grid place-items-center rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition shrink-0"
+                  className="relative h-8 w-8 grid place-items-center rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition shrink-0"
                 >
-                  <Bell className="w-[14px] h-[14px] sm:w-[15px] sm:h-[15px] text-main" />
+                  <Bell className="w-[15px] h-[15px] text-main" />
                   {unreadNotifs > 0 && (
                     <span className="absolute -top-0.5 -end-0.5 w-2 h-2 rounded-full bg-[#F59E0B] ring-2 ring-[var(--bg)]" />
                   )}
@@ -1415,19 +1416,19 @@ export function Layout({
                   onClick={toggleDayNight}
                   aria-label="Toggle day or night"
                   title={isFa ? 'حالت روز / شب' : 'Day / Night'}
-                  className="h-7 w-7 sm:h-8 sm:w-8 grid place-items-center rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition shrink-0"
+                  className="h-8 w-8 grid place-items-center rounded-xl bg-[var(--soft)] border border-[var(--glass-border)] hover:brightness-95 transition shrink-0"
                 >
                   {currentLook === 'paper' ? (
-                    <Moon className="w-[14px] h-[14px] sm:w-[15px] sm:h-[15px] text-[var(--gold)]" />
+                    <Moon className="w-[15px] h-[15px] text-[var(--gold)]" />
                   ) : (
-                    <Sun className="w-[14px] h-[14px] sm:w-[15px] sm:h-[15px] text-[#F59E0B]" />
+                    <Sun className="w-[15px] h-[15px] text-[#F59E0B]" />
                   )}
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setLang(isFa ? 'en' : 'fa')}
-                  className="hidden md:inline-flex items-center gap-1 text-xs font-bold px-2 py-1.5 rounded-full hover:bg-[var(--soft)] transition"
+                  className="hidden lg:inline-flex items-center gap-1 text-xs font-bold px-2 py-1.5 rounded-full hover:bg-[var(--soft)] transition shrink-0"
                 >
                   <Globe className="w-3.5 h-3.5" style={{ color: 'var(--gold-soft)' }} />
                   <span>{isFa ? 'EN' : 'فارسی'}</span>
@@ -1436,7 +1437,7 @@ export function Layout({
                 <button
                   type="button"
                   onClick={() => selectTab('portfolio')}
-                  className="hidden md:inline-flex items-center gap-1.5 panel rounded-full px-3 py-1 text-xs font-bold"
+                  className="hidden md:inline-flex items-center gap-1.5 panel rounded-full px-3 py-1 text-xs font-bold shrink-0"
                 >
                   <Wallet className="w-3.5 h-3.5" style={{ color: 'var(--jade)' }} />
                   <span dir="ltr" className="tabular text-main font-num">
@@ -1450,7 +1451,7 @@ export function Layout({
                     tgHaptic('medium');
                     void onStartStop();
                   }}
-                  className={`hidden md:inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-full transition ${
+                  className={`hidden lg:inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-full transition shrink-0 ${
                     isRunning ? 'bg-[#0D9455] hover:bg-[#059669] text-white' : 'btn-emerald'
                   }`}
                 >
@@ -1488,7 +1489,7 @@ export function Layout({
                             ? 'اتصال مستقیم کیف‌پول Trust Wallet به همه شبکه‌ها'
                             : 'Open & Connect Trust Wallet Across All Chains'
                       }
-                      className={`relative h-7 sm:h-8 px-1.5 sm:px-3 inline-flex items-center gap-1 sm:gap-1.5 rounded-xl border text-[10px] sm:text-[11px] font-black transition shrink-0 whitespace-nowrap disabled:opacity-75 ${
+                      className={`relative h-8 px-2 sm:px-3 inline-flex items-center gap-1 sm:gap-1.5 rounded-xl border text-[10px] sm:text-[11px] font-black transition shrink-0 whitespace-nowrap disabled:opacity-75 ${
                         twAddr
                           ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-main border-emerald-500/45 shadow-xs'
                           : 'bg-[#0D47A1] hover:bg-[#1565C0] text-white border-[#0D47A1] shadow-sm'
@@ -1544,7 +1545,7 @@ export function Layout({
             )}
           </header>
 
-          <main key={activeTab} className="flex-1 mx-auto w-full max-w-7xl px-3 sm:px-6 py-5 pb-32 lg:pb-10 tab-enter">{children}</main>
+          <main key={activeTab} className="flex-1 mx-auto w-full max-w-7xl px-3 sm:px-6 py-5 pb-32 lg:pb-10 app-main-pad tab-enter">{children}</main>
         </div>
       </div>
 

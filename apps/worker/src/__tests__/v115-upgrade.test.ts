@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../env.js';
 import worker from '../index.js';
@@ -9,7 +9,7 @@ import { getCachedPublicCopyTraders, getCachedSystemSetting } from '../services/
 import { publishSignalBroadcast } from '../telegram/publisher.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -66,12 +66,15 @@ async function issueUserToken(
     env
   );
   const data = (await res.json()) as { token: string };
+  if (role !== 'user') {
+    await db.prepare(`UPDATE users SET totp_enabled = 1 WHERE id = ? OR telegram_id = ?`).bind(userId, tgId).run();
+  }
   return data.token;
 }
 
 describe('Dollarino V11.5 Upgrade Suite: Zero Subscriptions, Signal Controls, D1 Backup/Restore/Wipe & Optimization', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-test-v115' },

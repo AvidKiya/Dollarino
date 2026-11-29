@@ -1051,6 +1051,7 @@ export class TradingBotCoordinator implements DurableObject {
             : 'dollarino_v01';
 
       let outputs: StrategySignalOutput[] = [];
+      let myAiDirectionGuard: DirectionMode | null = null;
       if (modeKind === 'MY_AI') {
         const agentRow =
           prefetched?.agentRow !== undefined
@@ -1073,6 +1074,10 @@ export class TradingBotCoordinator implements DurableObject {
         } catch {
           rules = DEFAULT_TRAINED_RULES;
         }
+        if (rules.needsClarification) {
+          continue;
+        }
+        myAiDirectionGuard = rules.directionMode;
         const visualDef = compileTrainedRulesToVisualDef(rules, agentRow.name);
         const evalRes = evaluateCustomStrategy('visual', JSON.stringify(visualDef), ltfClosed, cfg.entry_timeframe);
         if (evalRes.valid) outputs = evalRes.signals;
@@ -1143,6 +1148,10 @@ export class TradingBotCoordinator implements DurableObject {
         continue;
       }
       if (!isDirectionAllowed(sigDir)) continue;
+      if (modeKind === 'MY_AI' && myAiDirectionGuard) {
+        if (myAiDirectionGuard === 'LONG_ONLY' && sigDir === 'SHORT') continue;
+        if (myAiDirectionGuard === 'SHORT_ONLY' && sigDir === 'LONG') continue;
+      }
       if (sameSideOpen && !(cfg.allow_pyramiding ?? 0)) continue;
       if (oppositeSideOpen && !openState.hedgeMode) {
         if (cfg.allow_auto_flip ?? 1) {

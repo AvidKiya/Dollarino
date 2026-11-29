@@ -13,6 +13,7 @@ import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import type { AuthUser, Env } from '../env.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
 import { enforceLiveVerificationOrFail, getLiveAccountVerificationStatus } from '../services/account-verification.js';
+import { resolveUserCapitalSummary } from '../services/capital-budget.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
 import { atomicCreditPaperBalance, atomicDebitPaperBalance, recordPaperWalletLedger, runWithUserExecutionLock } from '../services/paper-wallet.js';
@@ -622,9 +623,19 @@ trustWalletRoutes.post('/dex-trades', async (c) => {
   }
 
   const [cfgRow, u] = await Promise.all([
-    c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+    c.env.DB.prepare(
+      `SELECT trading_mode, bot_budget_mode, bot_budget_usd, bot_budget_pct, paper_balance, risk_profile_json
+       FROM bot_configs WHERE user_id = ? LIMIT 1`
+    )
       .bind(user.id)
-      .first<{ trading_mode: string }>()
+      .first<{
+        trading_mode: string;
+        bot_budget_mode: string;
+        bot_budget_usd: number;
+        bot_budget_pct: number;
+        paper_balance: string;
+        risk_profile_json: string | null;
+      }>()
       .catch(() => null),
     c.env.DB.prepare(
       `SELECT trust_wallet_address, trust_wallet_tron, trust_wallet_solana, trust_wallet_ton FROM users WHERE id = ?`
@@ -647,10 +658,19 @@ trustWalletRoutes.post('/dex-trades', async (c) => {
 
   if (tradingMode === 'PAPER' && !body.txHash?.trim()) {
     const paperRes = await runWithUserExecutionLock(user.id, async () => {
+      const capSummary = await resolveUserCapitalSummary(c.env.DB, user.id, cfgRow);
+      if (amountUsd > capSummary.remainingBudgetUsd + 0.01) {
+        return {
+          ok: false as const,
+          code: 'BOT_BUDGET_CAP_REACHED' as const,
+          error: `بودجه آزاد مجاز ($${capSummary.remainingBudgetUsd.toFixed(2)} از سقف $${capSummary.effectiveCapitalUsd.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.`,
+        };
+      }
       const debit = await atomicDebitPaperBalance(c.env.DB, user.id, amountUsd);
       if (!debit.ok) {
         return {
           ok: false as const,
+          code: 'INSUFFICIENT_PAPER_BALANCE' as const,
           error: `موجودی کیف‌پول دمو ($${debit.balanceAfter.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.`,
         };
       }
@@ -695,7 +715,7 @@ trustWalletRoutes.post('/dex-trades', async (c) => {
       }
     });
     if (!paperRes.ok) {
-      return c.json({ error: paperRes.error }, 400);
+      return c.json({ error: paperRes.error, code: paperRes.code }, 400);
     }
     return c.json({
       ok: true,
@@ -739,33 +759,47 @@ trustWalletRoutes.post('/dex-trades', async (c) => {
           : u?.trust_wallet_address;
   const status = body.txHash?.trim() ? 'OPEN' : 'PENDING_SIGN';
 
-  await c.env.DB.prepare(
-    `INSERT INTO dex_trades (
-      id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
-      direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      id,
-      user.id,
-      normalizedChain,
-      dexId,
-      pairAddr,
-      body.tokenAddress,
-      body.tokenSymbol.toUpperCase(),
-      body.quoteSymbol || 'USDT',
-      amountUsd,
-      tokenQty,
-      entryPx,
-      entryPx,
-      slUsd,
-      tp1Usd,
-      walletAddress ?? null,
-      body.txHash?.trim() || null,
-      status,
-      body.note || 'معامله توکن DEX با Trust Wallet'
+  const liveInsertRes = await runWithUserExecutionLock(user.id, async () => {
+    const capSummary = await resolveUserCapitalSummary(c.env.DB, user.id, cfgRow);
+    if (capSummary.isCapped && amountUsd > capSummary.remainingBudgetUsd + 0.01) {
+      return {
+        ok: false as const,
+        error: `سقف سرمایه سراسری ربات ($${capSummary.effectiveCapitalUsd.toFixed(2)}) اجازه ثبت سفارش $${amountUsd.toFixed(2)} را نمی‌دهد (بودجه آزاد مجاز: $${capSummary.remainingBudgetUsd.toFixed(2)}).`,
+      };
+    }
+    await c.env.DB.prepare(
+      `INSERT INTO dex_trades (
+        id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
+        direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run();
+      .bind(
+        id,
+        user.id,
+        normalizedChain,
+        dexId,
+        pairAddr,
+        body.tokenAddress,
+        body.tokenSymbol!.toUpperCase(),
+        body.quoteSymbol || 'USDT',
+        amountUsd,
+        tokenQty,
+        entryPx,
+        entryPx,
+        slUsd,
+        tp1Usd,
+        walletAddress ?? null,
+        body.txHash?.trim() || null,
+        status,
+        body.note || 'معامله توکن DEX با Trust Wallet'
+      )
+      .run();
+    return { ok: true as const };
+  });
+
+  if (!liveInsertRes.ok) {
+    return c.json({ error: liveInsertRes.error, code: 'BOT_BUDGET_CAP_REACHED' }, 400);
+  }
 
   invalidateLiveTicksCache(c.env.DB, user.id);
 

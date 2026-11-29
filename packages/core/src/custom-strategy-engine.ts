@@ -1,6 +1,7 @@
 import { atr, bollingerBands, ema, hma as coreHma, macd as coreMacd, rma as coreRma, rsi, sma, stochRsi as coreStochRsi, stochastic as coreStochastic, vwap as coreVwap } from './indicators.js';
 import type { Candle, StrategySignalOutput, Timeframe } from './types.js';
 import { timeframeToMs } from './strategies.js';
+import { calcPriceFromPct, priceDecimalsFor } from './tpsl.js';
 
 export type CustomStrategyLanguage = 'pine' | 'python' | 'visual';
 
@@ -184,13 +185,22 @@ export interface VisualRuleCondition {
   param2?: number;
 }
 
+export type VisualRiskMode = 'PERCENT' | 'ATR';
+
 export interface VisualStrategyDefinition {
   name: string;
   logic: 'ALL' | 'ANY';
+  riskMode?: VisualRiskMode;
   slAtrMult: number;
   tp1R: number;
   tp2R: number;
   tp3R: number;
+  stopLossPct?: number;
+  takeProfitPct?: number;
+  tp1Pct?: number;
+  tp2Pct?: number;
+  tp3Pct?: number;
+  tpClosePcts?: [number, number, number];
   longRules: VisualRuleCondition[];
   shortRules: VisualRuleCondition[];
 }
@@ -1109,6 +1119,9 @@ interface ExecEnv {
   closeFlags: number[];
   warnings: string[];
   warningSet: Set<string>;
+  undefinedIdents: string[];
+  undefinedIdentSet: Set<string>;
+  currentLineNo: number | null;
   barIdx: number | null;
   nextObjSeq: number;
 }
@@ -1230,7 +1243,7 @@ function stripNamedArg(raw: string): { key?: string; expr: string } {
 }
 
 function lookupVar(name: string, env: ExecEnv): Val | undefined {
-  if (env.barIdx !== null && env.barLocals.has(name)) {
+  if (env.barLocals.has(name)) {
     const v = env.barLocals.get(name);
     if (v !== undefined) return v;
   }
@@ -2923,7 +2936,126 @@ function evalExpr(exprRaw: string, env: ExecEnv): Val {
     );
     return bar !== null ? (trS[bar] ?? NaN) : trS;
   }
+
+  // Flag unknown bare or namespaced identifiers so scripts like plot(unknown_variable + close)
+  // do not silently pass validation with NaN series.
+  if (
+    /^[A-Za-z_][A-Za-z0-9_.]*$/.test(expr) &&
+    !expr.startsWith('__STR__') &&
+    !KNOWN_PINE_IDENTIFIERS.has(expr)
+  ) {
+    const ns = expr.includes('.') ? expr.split('.')[0]! : '';
+    const isKnownNs =
+      ns !== '' &&
+      (KNOWN_PINE_IDENT_PREFIXES.has(ns) ||
+        env.vars.has(ns) ||
+        env.barLocals.has(ns) ||
+        env.importedAliases.has(ns) ||
+        env.enumDefs.has(ns));
+    if (!isKnownNs) {
+      recordUndefinedIdent(env, expr);
+    }
+  }
   return NaN;
+}
+
+const KNOWN_PINE_IDENTIFIERS = new Set([
+  'na',
+  'true',
+  'false',
+  'True',
+  'False',
+  'None',
+  'null',
+  'open',
+  'high',
+  'low',
+  'close',
+  'volume',
+  'hl2',
+  'hlc3',
+  'ohlc4',
+  'hlcc4',
+  'time',
+  'time_close',
+  'timenow',
+  'bar_index',
+  'last_bar_index',
+  'year',
+  'month',
+  'weekofyear',
+  'dayofmonth',
+  'dayofweek',
+  'hour',
+  'minute',
+  'second',
+  'ask',
+  'bid',
+  'self',
+  'this',
+  'df',
+  'pd',
+  'np',
+]);
+
+const KNOWN_PINE_IDENT_PREFIXES = new Set([
+  'color',
+  'shape',
+  'location',
+  'size',
+  'position',
+  'extend',
+  'line',
+  'label',
+  'box',
+  'table',
+  'xloc',
+  'yloc',
+  'text',
+  'plot',
+  'hline',
+  'display',
+  'format',
+  'alert',
+  'barmerge',
+  'currency',
+  'order',
+  'font',
+  'scale',
+  'session',
+  'dayofweek',
+  'month',
+  'adjustment',
+  'backadjustment',
+  'splits',
+  'dividends',
+  'earnings',
+  'strategy',
+  'timeframe',
+  'syminfo',
+  'barstate',
+  'chart',
+  'math',
+  'ta',
+  'str',
+  'input',
+  'array',
+  'map',
+  'matrix',
+  'polyline',
+  'linefill',
+  'log',
+  'request',
+  'runtime',
+]);
+
+function recordUndefinedIdent(env: ExecEnv, ident: string) {
+  if (env.undefinedIdentSet.has(ident)) return;
+  env.undefinedIdentSet.add(ident);
+  const msg = env.currentLineNo
+    ? `Line ${env.currentLineNo}: Undefined identifier '${ident}'`
+    : `Undefined identifier '${ident}'`;
+  env.undefinedIdents.push(msg);
 }
 
 function pushWarning(env: ExecEnv, msg: string) {
@@ -3072,6 +3204,9 @@ function makeBaseEnv(candles: Candle[], timeframe = '15m'): ExecEnv {
     closeFlags: new Array<number>(candles.length).fill(0),
     warnings: [],
     warningSet: new Set(),
+    undefinedIdents: [],
+    undefinedIdentSet: new Set(),
+    currentLineNo: null,
     barIdx: null,
     nextObjSeq: 1,
   };
@@ -3199,13 +3334,26 @@ function buildFinalSignalsAndMarkers(
   tp1R = 1.3,
   tp2R = 2.4,
   tp3R = 3.6,
-  extraMarkers: CustomChartMarker[] = []
+  extraMarkers: CustomChartMarker[] = [],
+  riskContract?: {
+    riskMode?: VisualRiskMode;
+    stopLossPct?: number;
+    tp1Pct?: number;
+    tp2Pct?: number;
+    tp3Pct?: number;
+    tpClosePcts?: [number, number, number];
+  }
 ): CustomStrategyEvalResult {
   const tfMs = timeframeToMs(timeframe);
   const atrArr = atr(candles, 14);
   const rsiArr = rsi(candles.map((c) => c.close), 14);
   const signals: StrategySignalOutput[] = [];
   const markers: CustomChartMarker[] = [...extraMarkers];
+  const isPercentMode =
+    riskContract?.riskMode === 'PERCENT' &&
+    typeof riskContract.stopLossPct === 'number' &&
+    Number.isFinite(riskContract.stopLossPct) &&
+    riskContract.stopLossPct > 0;
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i]!;
@@ -3218,11 +3366,71 @@ function buildFinalSignalsAndMarkers(
     if (isLong && !isShort) signal = 'LONG';
     else if (isShort && !isLong) signal = 'SHORT';
 
-    const slDist = a * slAtrMult;
-    const stopLoss = signal === 'LONG' ? c.close - slDist : signal === 'SHORT' ? c.close + slDist : undefined;
-    const tp1 = signal === 'LONG' ? c.close + slDist * tp1R : signal === 'SHORT' ? c.close - slDist * tp1R : undefined;
-    const tp2 = signal === 'LONG' ? c.close + slDist * tp2R : signal === 'SHORT' ? c.close - slDist * tp2R : undefined;
-    const tp3 = signal === 'LONG' ? c.close + slDist * tp3R : signal === 'SHORT' ? c.close - slDist * tp3R : undefined;
+    let stopLoss: number | undefined;
+    let tp1: number | undefined;
+    let tp2: number | undefined;
+    let tp3: number | undefined;
+    let sigSlPct: number | undefined;
+    let sigTp1Pct: number | undefined;
+    let sigTp2Pct: number | undefined;
+    let sigTp3Pct: number | undefined;
+
+    if (signal !== 'NONE') {
+      if (isPercentMode) {
+        const decimals = priceDecimalsFor(c.close);
+        const tick = 10 ** -decimals;
+        const slPct = Math.max(0.05, Math.min(95, Number(riskContract!.stopLossPct)));
+        const p1 = Math.max(0.05, Math.min(200, Number(riskContract?.tp1Pct ?? slPct * tp1R)));
+        const isSingleTp =
+          Array.isArray(riskContract?.tpClosePcts) &&
+          riskContract!.tpClosePcts[1] === 0 &&
+          riskContract!.tpClosePcts[2] === 0;
+        const p2 = isSingleTp
+          ? p1
+          : Math.max(p1, Math.min(300, Number(riskContract?.tp2Pct ?? p1 * 1.5)));
+        const p3 = isSingleTp
+          ? p1
+          : Math.max(p2, Math.min(400, Number(riskContract?.tp3Pct ?? p1 * 2.0)));
+
+        let slPx = calcPriceFromPct({ entryPrice: c.close, side: signal, kind: 'SL', pct: slPct })!;
+        let tp1Px = calcPriceFromPct({ entryPrice: c.close, side: signal, kind: 'TP', pct: p1 })!;
+        let tp2Px = isSingleTp ? tp1Px : calcPriceFromPct({ entryPrice: c.close, side: signal, kind: 'TP', pct: p2 })!;
+        let tp3Px = isSingleTp ? tp1Px : calcPriceFromPct({ entryPrice: c.close, side: signal, kind: 'TP', pct: p3 })!;
+
+        if (signal === 'LONG') {
+          if (slPx >= c.close) slPx = Number(Math.max(tick, c.close - tick).toFixed(decimals));
+          if (tp1Px <= c.close) tp1Px = Number((c.close + tick).toFixed(decimals));
+          if (!isSingleTp) {
+            if (tp2Px <= tp1Px) tp2Px = Number((tp1Px + tick).toFixed(decimals));
+            if (tp3Px <= tp2Px) tp3Px = Number((tp2Px + tick).toFixed(decimals));
+          }
+        } else {
+          if (slPx <= c.close) slPx = Number((c.close + tick).toFixed(decimals));
+          if (tp1Px >= c.close) tp1Px = Number(Math.max(tick, c.close - tick).toFixed(decimals));
+          if (!isSingleTp) {
+            if (tp2Px >= tp1Px) tp2Px = Number(Math.max(tick, tp1Px - tick).toFixed(decimals));
+            if (tp3Px >= tp2Px) tp3Px = Number(Math.max(tick, tp2Px - tick).toFixed(decimals));
+          }
+        }
+
+        stopLoss = slPx;
+        tp1 = tp1Px;
+        tp2 = isSingleTp ? tp1Px : tp2Px;
+        tp3 = isSingleTp ? tp1Px : tp3Px;
+        sigSlPct = slPct;
+        sigTp1Pct = p1;
+        sigTp2Pct = p2;
+        sigTp3Pct = p3;
+      } else {
+        const decimals = priceDecimalsFor(c.close);
+        const slDist = a * slAtrMult;
+        const roundPx = (px: number) => Number(Math.max(10 ** -decimals, px).toFixed(decimals));
+        stopLoss = roundPx(signal === 'LONG' ? c.close - slDist : c.close + slDist);
+        tp1 = roundPx(signal === 'LONG' ? c.close + slDist * tp1R : c.close - slDist * tp1R);
+        tp2 = roundPx(signal === 'LONG' ? c.close + slDist * tp2R : c.close - slDist * tp2R);
+        tp3 = roundPx(signal === 'LONG' ? c.close + slDist * tp3R : c.close - slDist * tp3R);
+      }
+    }
 
     signals.push({
       timestamp: c.timestamp,
@@ -3237,6 +3445,16 @@ function buildFinalSignalsAndMarkers(
       tp1,
       tp2,
       tp3,
+      ...(signal !== 'NONE' && riskContract?.riskMode
+        ? {
+            riskMode: riskContract.riskMode,
+            stopLossPct: sigSlPct,
+            tp1Pct: sigTp1Pct,
+            tp2Pct: sigTp2Pct,
+            tp3Pct: sigTp3Pct,
+            tpClosePcts: riskContract.tpClosePcts,
+          }
+        : {}),
     });
 
     if (signal !== 'NONE') {
@@ -3639,6 +3857,7 @@ export function evaluatePineStrategy(
   const execBarStmt = (stmt: PineStatement, barIdx: number, guardOk: boolean) => {
     const t = stmt.text;
     env.barIdx = barIdx;
+    env.currentLineNo = stmt.lineNo;
 
     if (t.startsWith('if ')) {
       const condExpr = t.slice(3).trim();
@@ -3964,6 +4183,7 @@ export function evaluatePineStrategy(
   const mutatedBarVars = collectMutatedVars(stmts);
   const barStmts: PineStatement[] = [];
   const execTopStmt = (stmt: PineStatement) => {
+    env.currentLineNo = stmt.lineNo;
     const trimmed = stmt.text.replace(/^export\s+/, '');
 
     // import owner/lib/ver [as alias]
@@ -4381,7 +4601,8 @@ export function evaluatePineStrategy(
     env.barIdx = null;
   }
 
-  if (errors.length) {
+  const allPineErrors = [...errors, ...env.undefinedIdents];
+  if (allPineErrors.length) {
     return {
       valid: false,
       language: 'pine',
@@ -4389,7 +4610,7 @@ export function evaluatePineStrategy(
       scriptKind: env.scriptKind,
       title,
       overlay,
-      errors,
+      errors: allPineErrors,
       warnings: env.warnings,
       signals: [],
       plots: env.plots,
@@ -4471,6 +4692,7 @@ export function evaluatePythonStrategy(
   };
 
   for (let ln = 0; ln < lines.length; ln++) {
+    env.currentLineNo = ln + 1;
     const raw = lines[ln]!;
     const commentMatch = raw.match(/#\s*title:\s*(.+)$/i);
     if (commentMatch?.[1]) title = commentMatch[1].trim();
@@ -4609,13 +4831,14 @@ export function evaluatePythonStrategy(
     }
   }
 
-  if (errors.length) {
+  const allPyErrors = [...errors, ...env.undefinedIdents];
+  if (allPyErrors.length) {
     return {
       valid: false,
       language: 'python',
       title,
       overlay: true,
-      errors,
+      errors: allPyErrors,
       warnings: env.warnings,
       signals: [],
       plots: env.plots,
@@ -4750,7 +4973,18 @@ export function evaluateVisualStrategy(
     def.slAtrMult || 1.8,
     def.tp1R || 1.3,
     def.tp2R || 2.4,
-    def.tp3R || 3.6
+    def.tp3R || 3.6,
+    [],
+    def.riskMode || typeof def.stopLossPct === 'number'
+      ? {
+          riskMode: def.riskMode ?? (typeof def.stopLossPct === 'number' ? 'PERCENT' : 'ATR'),
+          stopLossPct: def.stopLossPct,
+          tp1Pct: def.tp1Pct ?? def.takeProfitPct,
+          tp2Pct: def.tp2Pct,
+          tp3Pct: def.tp3Pct,
+          tpClosePcts: def.tpClosePcts,
+        }
+      : undefined
   );
 }
 

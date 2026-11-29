@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import type { Env } from '../env.js';
@@ -10,7 +10,7 @@ import { notifyUserTelegram, pushNotification } from '../engine/executor.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 const JWT_SECRET = 'test-mobile-android-jwt-secret-2026';
@@ -39,7 +39,7 @@ describe('Dollarino Android Native App & Mobile Push API Suite', () => {
   const fcmCalls: Array<{ url: string; body: string }> = [];
 
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'mobile-android-db' },

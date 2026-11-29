@@ -938,6 +938,13 @@ export function ServicesPage({
           )}
 
           {totpEnabled ? (
+            user.role === 'owner' || user.role === 'admin' ? (
+              <div className="p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-bold text-jade">
+                {isFa
+                  ? '🛡️ تایید دوعاملی Google Authenticator برای حساب مدیر/مالک پلتفرم دائمی است و قابل غیرفعال‌سازی نیست.'
+                  : '🛡️ Google Authenticator 2FA is permanently enforced for Admin/Owner accounts and cannot be disabled.'}
+              </div>
+            ) : (
             <form onSubmit={handleDisable2fa} className="space-y-2.5 pt-1">
               <p className="text-[11px] text-sub">
                 {isFa
@@ -973,6 +980,7 @@ export function ServicesPage({
                 </button>
               </div>
             </form>
+            )
           ) : totpSetup ? (
             <form onSubmit={handleEnable2fa} className="space-y-3 pt-1">
               <div className="surface-soft rounded-2xl p-4 flex flex-col sm:flex-row items-center gap-4 border hairline">

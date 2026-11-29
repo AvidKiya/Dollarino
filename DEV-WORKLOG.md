@@ -10,7 +10,13 @@
 ## اطلاعات ثابت همگام‌سازی و بیلد
 - **مسیر ریشه پروژه در Workspace:** `/home/user/Dollarino`
 - **نسخه هماهنگ فعلی (`version-guard.mjs`):** `11.7.2`
-- **پوشه گوگل درایو مرجع:** [`Dollarino — Complete 10-Section Audited Production (V11.7.2)`](https://drive.google.com/drive/folders/1aXloDXwO4E8l0qLN5Bk4LqNIQSvQyRC6) (شناسه: `1aXloDXwO4E8l0qLN5Bk4LqNIQSvQyRC6`)
+- **پوشه مادر کل گوگل درایو (`Dollarino & Drive — Organized Hub`):** `1elWJs6HOX614hfoYPDSiilkJg-KHFEte`
+- **پوشه مشخص پروژه دلارینو (`01 — Dollarino Project`, دارای لینک عمومی):** [`01 — Dollarino Project (پروژه دلارینو)`](https://drive.google.com/drive/folders/1a3uNfjriYLCHgN4iXwuLgCk-5ALtxoPz) (`1a3uNfjriYLCHgN4iXwuLgCk-5ALtxoPz`)
+- **پوشه ثابت آخرین نسخه فعال (همواره آپدیت روی همین پوشه و شناسه‌ها):** [`01 — Latest Version (همیشگی و در حال آپدیت - V11.7.2)`](https://drive.google.com/drive/folders/1aXloDXwO4E8l0qLN5Bk4LqNIQSvQyRC6) (`1aXloDXwO4E8l0qLN5Bk4LqNIQSvQyRC6`)
+  - `01 — Source & Android Packages` (`1jjNtxA5vT4-IWULhjKT84dM9FAAdia2f`): سورس کامل `1gGys_TOyvhmZ13dEK1lbY8nQiRe50WSv`، اندروید `1t_uRiXtyAc00KWLA2a-oGYBF4VAJxSlq`
+  - `02 — Browser Extensions (Chrome, Edge, Firefox)` (`1fbhbgJ2eU-0ug7Y3cTYO0Nvx10HN2M1_`): Chrome `1_-tyj2UNAGD7sgN4XbPSmsBUxWUQ9JV0`، Edge `1J5AlQDAsirsi8NeBs26kXr1YDtkV0Y9D`، Firefox `18PPX5bp4WWX_WWOd-_R5z4m2qGqwDxIF`
+  - `03 — Docs, QA & DEV-WORKLOG` (`1Dgo3Wr_lPQC_ax1mpZHQnbjhD8cCT4hq`): `DEV-WORKLOG.md` (`1FNqs4I4tV50H6U0LtdMRX46hb75N18KL`)، `QA-003-RESPONSE.md` (`17xMZ7SlXzB_VBnhPbYhFnd4BUOF88Djj`)، `QA-002-RESPONSE.md` (`1kBe4pDWuB1q1TFZiERWTAP4zOp_BAU9O`)، `AUDIT-ROADMAP-AND-REPORT.md` (`13Rilf1fH_SBx4euJTpp4ghrGBrGKfVqm`)
+- **پوشه آرشیو نسخه‌های قبلی:** [`02 — Previous Versions Archive`](https://drive.google.com/drive/folders/1X15dmiVIGrDFfBwgUCK2LxmnEjlRc2zg) (`1X15dmiVIGrDFfBwgUCK2LxmnEjlRc2zg`)
 - **دستور استاندارد راستی‌آزمایی پیش از ثبت گزارش:**
   ```bash
   node scripts/version-guard.mjs && npm run typecheck && npm run build && npm test
@@ -41,6 +47,89 @@
 ---
 
 ## گزارش تغییرات (Chronological — جدیدترین در بالا)
+
+### [DEV-006] 2026-11-29 | تکمیل موارد باقی‌مانده QA-004 (`D19`، `D16`، `D13`، `D14`، `D12`) و پذیرش بومی محیط اجرا (بخش ۷) روی Node 22 + Wrangler 4.169.1 / Miniflare 5
+- **نوع تغییر:** Security / Bugfix / State-Sync / Toolchain / Responsive UI / Regression Tests / Docs
+- **فایل‌های تغییریافته و اضافه‌شده (سورس و تنظیمات):**
+  - `.nvmrc`، `package.json`، `.github/workflows/deploy.yml`، `.github/workflows/android-apk.yml`، `package-lock.json` — استانداردسازی محیط اجرا و CI روی Node `>=22.12.0` (`22`) و `npm >=10.0.0`، و ارتقای `wrangler@^4.169.1` (به همراه `miniflare@5.20261127.1-beta`, `undici@7.30.2`, `ws@8.21.0`, `sharp@0.35.5`, `esbuild@0.28.2`)؛ نتیجه `npm audit` کامل و `npm audit --omit=dev` هر دو به **۰ هشدار آسیب‌پذیری** رسید (`D13`).
+  - `apps/worker/package.json`، `apps/worker/src/__tests__/helpers/miniflare.ts` و ۴۳ فایل تست در `apps/worker/src/__tests__/*` — ساخت `createTestMiniflare` سازگار با Miniflare 5 (`5.20261127.1-beta`) و مهاجرت کل ۴۳ سوئیت کارگر برای اجرای کامل بدون fallback ابزار قدیمی (بخش ۷).
+  - `apps/worker/src/routes/trading.ts`، `apps/worker/src/engine/executor.ts` — پوشش کامل ۱۶ فیلد قراردادی در `computeLockedSetupHash` (شامل `TP2`، `TP3`، `mode`، `marginUsd`، `feeRate`، `slippage`، `setupTimestamp` و ...)؛ بازبینی `marginUsdMismatch` و `feesMismatch` در `/signals/execute`؛ بازگرداندن `previewVersion`/`marginUsd`/`feeBreakdown` در `/orders/preview`؛ تکمیل `SELECT *` روی `bot_configs` و fallbackهای امن `Number.isFinite` در `rowToBotConfig` (`D19`).
+  - `apps/web/src/components/ConfirmTradeSheet.tsx`، `apps/web/src/pages/RadarLabPage.tsx` — اتصال پاسخ async پیش‌نمایش به `reviewId` منحصربه‌فرد برای جلوگیری از بازنویسی setup جدید توسط پاسخ دیررس؛ قفل دکمه تایید در حالت `loadingPreview` یا خطای preview؛ و قراردادی‌کردن `staleConsentAccepted` برای سیگنال‌های قدیمیِ معتبر (`D19`).
+  - `apps/web/src/lib/multichart-state.ts`، `apps/web/src/components/tv/MultiChartGrid.tsx`، `apps/web/src/pages/TerminalPage.tsx`، `apps/web/src/App.tsx` — بازگردانی اتمیک `activePaneId` + نماد + تایم‌فریم اصلی هنگام mount/reload، افزودن `pendingInternalSyncRef` برای رفع race hydration و سخت‌گیری `sanitizeSymbol` (`/^[A-Z0-9]{3,24}$/`) (`D16`).
+  - `apps/web/src/index.css`، `apps/web/src/components/Layout.tsx` — رفع دو نقص واقعی مشاهده‌شده در بازبینی بصری ماتریس ریسپانسیو (`D12`): (۱) مخفی‌سازی داک پایین موبایل (`.liquid-shell`) در ارتفاع کم (`@media (max-height: 500px)`) هنگام نمای افقی (`844x390`) و بازبودن کیبورد نرم (`390x460`) برای جلوگیری از پوشاندن ابزارهای چارت و فرم‌ها؛ (۲) اصلاح چیدمان ریسپانسیو هدر در بازه `640px–1023px` جهت جلوگیری از بیرون‌زدگی دکمه‌های `Wallet`، موجودی و `Start Bot` در لبه راست صفحه، و افزایش حداقل ارتفاع دکمه‌های هدر/سوییچر به `28–32px`.
+  - `apps/worker/src/__tests__/qa004-d19-lock.test.ts`، `apps/web/src/__tests__/qa004-d16-d19-react.test.tsx`، `apps/web/package.json` — افزودن سوئیت تست `D19` (۳ تست worker روی Miniflare 5) و `D16`/`D19` React RTL (`jsdom` + `@testing-library/react`، ۴ تست).
+  - `RELEASE-MANIFEST-QA004.json` — ثبت مانیفست رسمی تفکیک تغییرات سورس از خروجی‌های تولیدی بسته‌بندی برای تحویل شفاف به مسئول انتشار مخزن (`D14`).
+- **تست‌ها و پذیرش بومی بخش ۷ (اجراشده پس از آخرین ویرایش سورس روی Node `v22.23.5`، npm `10.9.9`، Wrangler `4.169.1`، Miniflare `5.20261127.1-beta`):**
+  - `npm ci --no-audit --no-fund`: موفق (`added 295 packages`, `EXIT_CODE=0`).
+  - `npm audit --omit=dev` و `npm audit` (کامل): هر دو **`found 0 vulnerabilities`**.
+  - `npm run typecheck` (`core`, `worker`, `web`): موفق (`EXIT_CODE=0`, `0` خطا).
+  - `npm run build` (`version-guard.mjs` `14/14` روی `11.7.2` + `core` + `vite build` `1699` ماژول): موفق (`EXIT_CODE=0`).
+  - `npm test`: **`47/47` فایل تست و `234/234` تست PASSED (`0 failed`, `0 skipped`, `NPM_TEST_EXIT_CODE=0`)** شامل `@dollarino/core` (`1/1`, `20/20`), `@dollarino/web` (`2/2`, `7/7`), `@dollarino/worker` (`44/44`, `207/207`).
+  - **مهاجرت و Staging محلی Wrangler `4.169.1` (`--local`):** اعمال کامل همه `59` اسکریپت D1 (`0001`–`0059`, `MIGRATIONS_EXIT=0`)؛ اجرای زنده `wrangler dev --local` روی `0.0.0.0:8787` و پاس کردن ۱۰/۱۰ گام HTTP Smoke امنیتی/مالی PAPER (`health`, `401`/`403` admin guards, ثبت‌نام -> تکمیل پروفایل -> پذیرش ریسک, `dashboard` با `no-store`, preview، رد دست‌کاری `TP2` با `409 SETUP_CHANGED_CONFIRM_REQUIRED`، رد `allowStale` بدون رضایت با `409 STALE_SIGNAL_REVALIDATION_REQUIRED`، اجرای معتبر PAPER، بستن موقعیت با کارمزد سرویس `0%` `D22`).
+  - **E2E مرورگر واقعی Playwright (`Chromium 159.0.8154.6`):** تایید `D16` پس از `page.reload()` کامل (`2×2` روی کاشی `p2` `ETHUSDT 1h` فعال، همگام با هدر و تیکت، بدون تغییر `BTCUSDT 15m` در `p1`، `pageErrors=0`)؛ تایید ماتریس `D12` در ۳۵ سناریو across ۵ viewport (`360x800`, `390x844`, `844x390` landscape, `390x460` soft-kb, `1440x900` desktop) روی صفحات landing/auth/overview/terminal/markets/radar/confirm-sheet/copy/portfolio/services و منوی کشویی با `overflowPx=0`, `pageErrors=0`, `consoleErrors=0` و بازبینی بصری تصاویر (`QA-004-RESPONSE.md` شامل جزئیات ماتریس، SHA256 بسته‌ها و شناسه‌های Drive است).
+  - `npm run build:android` و `node scripts/build-extensions.mjs`: موفق (`86` فایل وب در `apps/android/app/src/main/assets/public`, ۳ بسته اکستنشن Chrome/Edge/Firefox `v11.7.2`).
+- **محدودیت‌های شفاف باقی‌مانده:**
+  - `D14`: محیط توسعه فاقد `.git` و دسترسی push مستقیم به GitHub است؛ بنابراین بسته‌بندی کامل سورس، مانیفست تفکیک سورس از artifacts بسته‌بندی (`RELEASE-MANIFEST-QA004.json`) و آرشیو درایو برای تحویل مستقیم به مسئول انتشار مخزن آماده شده‌اند (جهت commit/tag روی `main`).
+  - `D12`: آزمون دستگاه فیزیکی iOS Safari و Android WebView به دلیل نبود سخت‌افزار فیزیکی در محیط sandbox اجرا نشده است (تمامی ابعاد و وضعیت‌ها با Chromium 159 و viewportهای ۵گانه شبیه‌سازی و به‌صورت بصری بازبینی شدند).
+
+### [DEV-005] 2026-11-29 | تکمیل رفع تمامی یافته‌های QA-003 (D01, D12, D13, D14, D16, D17, D19, D21, D22, D23)، همگام‌سازی GitHub CI و تست جامع رگرسیون
+- **نوع تغییر:** Security / Bugfix / Toolchain / Accounting / UI-UX / Tests / Docs
+- **فایل‌های تغییریافته و اضافه‌شده در Core، Worker و تنظیمات:**
+  - `package.json`، `apps/web/package.json`، `apps/worker/package.json`، `package-lock.json` — ارتقای `vite@^8.4.0`، `@vitejs/plugin-react@^6.3.0` و `vitest@^4.1.12`، افزودن اسکریپت `test` به `@dollarino/web` و اتصال به `npm test` ریشه (`D13`)؛ حفظ `wrangler@4.86.0` در `devDependencies` به‌علت الزام Node `>=22.12` در `wrangler >=4.114` (پکیج‌های تولیدی `npm audit --omit=dev` = ۰ آسیب‌پذیری).
+  - `vitest.config.base.mts`، `apps/*/vitest.config.mts`، `scripts/{run-tests.mjs,cf-step.sh}`، `.github/workflows/{deploy,android-apk}.yml`، `.gitignore`، `proguard-rules.pro`، `DollarinoWebViewClient.java` — همگام‌سازی کامل با ساختار CI/Android/Vitest کامیت `f611ecab` گیت‌هاب (`D14`).
+  - `apps/worker/src/env.ts`، `apps/worker/src/auth.ts`، `apps/worker/src/routes/admin.ts` — افزودن `AuthUser.totpEnabled`، اعمال middleware اجباری `ADMIN_2FA_REQUIRED` روی تمام `/api/admin/*`، و مسدودکردن `POST /api/auth/2fa/disable` برای `owner`/`admin` با `403 ADMIN_2FA_MANDATORY` (`D01`).
+  - `apps/worker/src/routes/my-ai.ts` — بهبود Regex عبارات فارسی پیوسته و بدون فاصله (`فریم5دقیقه`، `تایمفریم1h`، `اهرم50`، پشتیبانی املای `اسکلپ`/`اسکالپ`)، تولید راهنمای شفاف برای پیام‌های مبهم و برگرداندن `riskWarnings` در `/api/my-ai/chat` (`D17`).
+  - `apps/worker/src/services/portfolio-accounting.ts`، `apps/worker/src/routes/trading.ts` — اصلاح خطای محاسبه بازده پس از ریست مکرر کیف‌پول دمو (`useCashflowAdjustedPaperBaseline`، ثبت دلتای `DEMO_RESET`/`DEMO_BALANCE_SET`، هم‌سویی کامل `stats.totalDeposited`/`allTimePct` با `portfolioBreakdown`) (`D23`)؛ تفکیک شفاف کارمزد سرویس `0%` در برابر کارمزد شبیه‌سازی‌شده اجرای صرافی `0.05%/side` در `POST /orders/preview` و `closedTrades[].feeBreakdown` (`D22`)؛ افزودن `setupTimestamp`/`signalAgeSec`/`setupHash`/`scannerVersion`/`setupPreview` به `/scanner` و محافظ‌های `409` (`SETUP_CHANGED_CONFIRM_REQUIRED`، `STALE_SIGNAL_INVALIDATED`، `STALE_SIGNAL_REVALIDATION_REQUIRED`) در `POST /signals/execute` (`D19`).
+  - `apps/worker/src/__tests__/qa003-fixes.test.ts` و ۱۸ فایل تست `/api/admin/*` قبلی — افزودن سوئیت تست کامل `D01`، `D17`، `D19`، `D22`، `D23` و تنظیم `totp_enabled = 1` در seed مدیر/مالک تست‌های قدیمی متناسب با سیاست امنیتی `D01`.
+- **فایل‌های تغییریافته و اضافه‌شده در Frontend (`apps/web`) و مستندات:**
+  - `apps/web/vite.config.ts` — تبدیل `manualChunks` به تابع سازگار با Vite 8 / Rolldown (`D13`).
+  - `apps/web/src/App.tsx`، `apps/web/src/pages/ServicesPage.tsx` — قفل دائمی 2FA مدیران در UI و هدایت تب `admin` بدون 2FA به گیت راه‌اندازی امنیت (`D01`).
+  - `apps/web/src/lib/types.ts`، `apps/web/src/components/ConfirmTradeSheet.tsx`، `apps/web/src/pages/{RadarLabPage,TerminalPage,PortfolioPage}.tsx` — اصلاح Regex `Stop:` در `RadarLabPage.tsx`، دریافت preview و تفکیک کارمزدها، نمایش برچسب دقیق سن کندل و تایید مجدد سیگنال قدیمی (`D19`، `D22`)، و نمایش دقیق کارمزد تفکیکی در تاریخچه بسته پورتفوی (`D22`).
+  - `apps/web/src/lib/time-ranges.ts`، `apps/web/src/components/tv/TvSuperChart.tsx`، `apps/web/src/pages/PortfolioPage.tsx` — محاسبه دقیق `YTD` از `00:00 UTC` اول ژانویه، هشدار کمبود تاریخچه چارت (`insufficientHistory`) و یکنواخت‌سازی صعودی تایم‌استمپ نمودار پورتفوی (`D21`).
+  - `apps/web/src/lib/multichart-state.ts`، `apps/web/src/components/tv/MultiChartGrid.tsx`، `apps/web/src/pages/TerminalPage.tsx` — نگهداری مستقل تایم‌فریم هر کاشی هنگام جابه‌جایی/انتخاب نماد همراه با ذخیره وضعیت در `localStorage` (`D16`).
+  - `apps/web/src/pages/MarketsPage.tsx` — ایمن‌سازی `.toUpperCase()` برای `liveIrtSource` و `exchangeSymbol` (کشف‌شده در تست Playwright).
+  - `apps/web/src/__tests__/qa003-web-logic.test.ts` — افزودن تست‌های واحد `D16` و `D21`.
+  - `QA-003-RESPONSE.md` — نگارش گزارش کامل پاسخ ۲۳گانه برای تیم QA و تیم انتشار.
+- **تست‌ها و خروجی بیلد اجراشده:**
+  - `node scripts/version-guard.mjs`: پاس (**۱۴/۱۴** چک روی `11.7.2`).
+  - `npm run typecheck`: پاس (`0` خطا در هر ۳ پکیج).
+  - `npm run build` / `npm run build:android` / `node scripts/build-extensions.mjs`: پاس (`1699` ماژول، `86` فایل اندروید، ۳ بسته اکستنشن `v11.7.2`).
+  - `npm test`: پاس کامل — **`45/45` فایل تست (`227/227` تست)** (`20/20` در `core` + `3/3` در `web` + `204/204` در `worker`).
+  - Playwright Chromium (`390x844`، `360x800`، `1440x900` across ۷ تب + گیت ادمین): `overflow = 0`، `pageErrors = 0`، تایید نمایش نسخه `11.7.2`.
+  - `npm audit --omit=dev`: **`found 0 vulnerabilities`**.
+- **چک‌لیست برای تب تست (QA):**
+  - دیپلوی Worker جدید روی Cloudflare و تایید `/api/health` (`11.7.2`).
+  - اجرای سناریوهای پذیرش روی Worker جدید برای `D01`، `D16`، `D17`، `D19`، `D21`، `D22`، `D23` و تایید نهایی روی دستگاه فیزیکی موبایل (`D12`).
+- **چک‌لیست برای تب امنیت و انتقال به گیت‌هاب (Security / Drive->GitHub):**
+  - همگام‌سازی فایل‌های پروژه از روی بسته نهایی v11.7.2 (دارای workflowهای `f611ecab` و بدون وابستگی dev پرریسک در production).
+- **وضعیت همگام‌سازی گوگل درایو:** همگام‌سازی و آپلودشده روی پوشه `1aXloDXwO4E8l0qLN5Bk4LqNIQSvQyRC6`.
+
+### [DEV-004] 2026-11-19 | رفع کامل یافته‌های QA-002 v1.3 (D01/D02 edge-cases, D08, D14, D15–D21) و بهبودهای تجربه کاربر تازه‌کار (FTU-01..FTU-09)
+- **نوع تغییر:** Security / Bugfix / Engine / UX-Onboarding / Docs
+- **فایل‌های تغییریافته در Backend (`apps/worker`) و `packages/core`:**
+  - `packages/core/src/custom-strategy-engine.ts` — افزودن چک دقیق شناسه‌های تعریف‌نشده (`undefinedIdents`, `KNOWN_PINE_IDENTIFIERS`, `KNOWN_PINE_IDENT_PREFIXES`, پشتیبانی صحیح متغیرهای محلی توابع سطح بالا در `lookupVar`, و ردیابی شماره خط برای پیام خطای دقیق) (`D08`).
+  - `packages/core/src/__tests__/core.test.ts` — افزودن تست رگرسیون رد شناسه‌های تعریف‌نشده و پذیرش پارامترهای توابع کاربر (`20/20` پاس).
+  - `apps/worker/src/index.ts` — افزودن Middleware سراسری `/api/*` برای اعتبارسنجی JSON در درخواست‌های `POST`/`PUT`/`PATCH` و رد بدنه خراب/خالی/`null`/اسکالر/آرایه با پاسخ ساختاریافته `400 INVALID_JSON_BODY` (`D20`).
+  - `apps/worker/src/auth.ts` — حذف `SESSION_JWT_SECRET` و `MASTER_ENCRYPTION_KEY` از بررسی `bootstrapSecret` در `/bootstrap-token/issue` و `/bootstrap-owner` (الزام استفاده از `ADMIN_BOOTSTRAP_SECRET` اختصاصی یا یک‌بارمصرف)، الزام رمز عبور ≥۱۰ کاراکتر در `/bootstrap-owner` و `/complete-admin-setup`، ست‌کردن `must_change_credentials = 1` پس از بوت‌استرپ تا فعال‌سازی اجباری 2FA قبل از دسترسی به مسیرهای `/api/admin/*`، و افزودن مسیرهای `/api/auth/2fa/status` و `/api/auth/2fa/enable` به `SETUP_BYPASS_PATHS` (`D01`/`D14`).
+  - `apps/worker/src/exchanges/markets.ts` و `apps/worker/src/exchanges/paper.ts` — افزودن و اعمال سراسری `sanitizeCandlesOHLC` (حذف کندل‌های نامعتبر/غیرمثبت، مرتب‌سازی صعودی و یکتاسازی زمان، و اصلاح سقف و کف OHLC حول open/close) (`D15`).
+  - `apps/worker/src/routes/trading.ts` — سخت‌گیرانه‌کردن `validateAndPrepareManualOrder` (regex نماد + تطبیق وجود در بازار، کران `0.1..100` برای `marginPct`، پذیرش انحصاری `ISOLATED`/`CROSS`، بازه منطقی `0.1x..10x` قیمت بازار در سفارش `LIMIT`، کنترل رقم اعشار/tick، ترتیب اکید `TP1 < TP2 < TP3` و `LIMIT` از طریق `evaluateRiskGates`) (`D02`)؛ اعتبارسنجی `ALLOWED_KLINE_TIMEFRAMES` و نام نماد با `400`/`404` در `/market/klines` و `/market/overview` (`D15`)؛ افزودن فیلدهای `signalDirection`، `signalLeverage`، `signalConfidence` و `isStaleSetup` به `/scanner` (`D19`)؛ و ادغام غیروحشی `risk_profile_json` در `PATCH /config` برای حفظ `seenEngineGuides` (`FTU-03`).
+  - `apps/worker/src/routes/my-ai.ts` — گسترش Regex استخراج جهت معاملات به عبارات چندکلمه‌ای فارسی و انگلیسی (`فقط معاملات لانگ باز کن`, `شورت نگیر`) (`D17`).
+  - `apps/worker/src/ai/assistant.ts` — افزودن پاسخ زمینه‌محور بر اساس تب فعال و موجودی واقعی کاربر برای سؤالات راهنمای تازه‌واردان/صفحه اول (`FTU-04`).
+  - `apps/worker/src/__tests__/{clean-admin-bootstrap,v10-upgrade,qa002-fixes-verification}.test.ts` — همگام‌سازی تست‌های بوت‌استرپ با جریان سخت‌گیرانه `ADMIN_BOOTSTRAP_SECRET` + 2FA و افزودن تست‌های جامع برای `D01`، `D02` (edge-caseها)، `D15`، `D17`، `D20` و `FTU-03`.
+- **فایل‌های تغییریافته در Frontend (`apps/web`) و مستندات:**
+  - `apps/web/src/components/tv/MultiChartGrid.tsx` — رفع هم‌پوشانی کاشی‌های چندنموداری با پیگیری `activePaneId`؛ انتخاب کاشی دوم (`ETHUSDT`) دیگر کاشی اول (`BTCUSDT`) را بازنویسی نمی‌کند (`D16`).
+  - `apps/web/src/lib/types.ts`, `apps/web/src/components/FloatingAiChat.tsx`, `apps/web/src/pages/TerminalPage.tsx` — انتقال کامل `leverage`، `autoOpenChart` و تغییر خودکار به حالت `PRICE` همراه با حفظ سطوح هنگام سوئیچ نماد و نمایش بنر/خطوط چارت در حالت ساده (`D18`) + دکمه «پیشنهاد هوشمند AI» و شفاف‌سازی کارمزد ۳٪ سود واقعی و دمو (`FTU-07`).
+  - `apps/web/src/pages/RadarLabPage.tsx` — نمایش `signalDirection`/`signalConfidence` واقعی اسکنر و هدایت کلیک «اجرای سیگنال / Execute Setup» به پنجره بازبینی `ConfirmTradeSheet` پیش از ثبت (`D19`).
+  - `apps/web/src/components/tv/TvSuperChart.tsx` — سوئیچ هوشمند بازه‌های زمانی (`1D`/`5D`/`1M`/`3M`/`6M`/`YTD`/`1Y`/`5Y`/`All`) متناسب با تایم‌فریم و کندل‌های واقعی (`D21`)، ترکیب تصویر SVG رسم‌ها روی PNG اسکرین‌شات چارت، و رندر حالت Fullscreen درون `createPortal(..., document.body)`.
+  - `apps/web/src/components/{OnboardingAcademyModal,TrustWalletConnectInline}.tsx`, `apps/web/src/pages/{OverviewPage,PortfolioPage,LandingPage}.tsx`, `apps/web/src/index.css` — افزودن «شروع سریع با دمو ($10K)» در آکادمی و کارت راهنمای ۳۰ ثانیه‌ای + دکمه «تنظیم خودکار ایمن AI» در پیشخوان (`FTU-01`/`FTU-02`)، راهنمای اتصال QR/آدرس روی دسکتاپ بدون افزونه (`FTU-05`)، فیلتر زمانی واقعی و برچسب کارمزد در تاریخچه پورتفوی (`FTU-08`)، ایزوله‌سازی عددی `.font-num` (`FTU-09`) و اصلاح ادعای `820+` در `LandingPage.tsx`.
+  - `README.md` — به‌روزرسانی مستندات بوت‌استرپ مالک (الزام رمز ≥۱۰ کاراکتر و تکمیل 2FA پیش از دسترسی به پنل ادمین).
+- **تست‌ها و خروجی بیلد اجراشده (پس از آخرین ویرایش):**
+  - `node scripts/version-guard.mjs`: پاس (**۱۴/۱۴** چک روی `11.7.2`).
+  - `npm run typecheck`: پاس (`0` خطا در `@dollarino/core`، `@dollarino/worker`، `@dollarino/web`).
+  - `npm run build`, `npm run build:android`, `node scripts/build-extensions.mjs`: پاس کامل (`1760` ماژول، `81` فایل اندروید، ۳ بسته اکستنشن `v11.7.2`).
+  - `npm test`: پاس کامل — **`20/20`** در `@dollarino/core` + **`183/183`** در `@dollarino/worker` (**۳۸/۳۸ فایل تست پاس**).
+  - `npm audit --omit=dev`: **`found 0 vulnerabilities`**.
+- **وضعیت همگام‌سازی گوگل درایو:** همگام‌سازی کامل با پکیج‌های بازسازی‌شده در پوشه `1aXloDXwO4E8l0qLN5Bk4LqNIQSvQyRC6`.
 
 ### [DEV-003] 2026-11-29 | رفع کامل یافته‌های QA-001 (D01–D14)، مهاجرت 0059، تست‌های یکپارچه و ممیزی ریسپانسیو
 - **نوع تغییر:** Security / Bugfix / Integrity / UI-Responsive / Docs

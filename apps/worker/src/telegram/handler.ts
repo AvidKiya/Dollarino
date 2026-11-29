@@ -31,13 +31,17 @@ import {
   type TradingEngineChoice,
 } from '../engine/exclusive-engine.js';
 import { executeSignalForUser, resolveUserCapitalSummary, type UserBotConfigRow } from '../engine/executor.js';
-import { discoverListingAndBoomCandidates, executeSniperBuyForCandidate } from '../engine/listing-sniper.js';
+import {
+  discoverListingAndBoomCandidates,
+  executeSniperBuyForCandidate,
+  verifyAndResolveSniperCandidateForExecution,
+} from '../engine/listing-sniper.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import { DOLLARINO_VERSION } from '../version.js';
 import type { AuthUser, Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
-import { DEFAULT_TRAINED_RULES, extractRulesFromConversation, type TrainedAIRules } from '../routes/my-ai.js';
+import { buildMyAiStructuredSummary, DEFAULT_TRAINED_RULES, extractRulesFromConversation, type TrainedAIRules } from '../routes/my-ai.js';
 import { buildVerifiedCardCanonicalPayload, invalidateLiveTicksCache } from '../routes/trading.js';
 import {
   atomicCreditPaperBalance,
@@ -3046,40 +3050,30 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
           return { ok: true };
         }
         const chainId = (chainRaw || 'solana').toLowerCase();
-        const tokenAddress = tokenAddrRaw || sigRow.symbol;
-        const twLinks = buildTrustWalletSwapLinks(chainId, tokenAddress);
-        const sniperRes = await runWithUserExecutionLock(user.id, () =>
-          executeSniperBuyForCandidate({
-            env,
-            userId: user.id,
-            cfg,
-            bypassDedupe: true,
-            pick: {
-              symbol: sigRow.symbol,
-              name: sigRow.symbol,
-              chainId,
-              tokenAddress,
-              pairAddress: tokenAddress,
-              dexId: 'dex',
-              source: 'DEX_BOOM_MEME',
-              safetyScore: 75,
-              liquidityUsd: 0,
-              priceUsd: Number(sigRow.price),
-              change5mPct: 0,
-              change1hPct: 0,
-              change24hPct: 0,
-              volume24hUsd: 0,
-              buys1h: 0,
-              sells1h: 0,
-              ageHours: 1,
-              mcapUsd: null,
-              isOnCentralizedHint: false,
-              riskFlags: [],
-              trustWalletSwapUrl: twLinks.trustWalletDappUrl,
-              dexScreenerUrl: twLinks.dexScreenerUrl,
-            },
-          })
-        );
+        const tokenAddress = (tokenAddrRaw || '').trim();
+        const verified = await verifyAndResolveSniperCandidateForExecution({
+          env,
+          userId: user.id,
+          cfg,
+          clientCandidate: {
+            chainId,
+            tokenAddress,
+            symbol: sigRow.symbol,
+            priceUsd: Number(sigRow.price),
+          },
+          strictSafetySourceRequired: true,
+          strictPairAddress: false,
+        });
+        const sniperRes =
+          verified.ok && verified.candidate
+            ? await executeSniperBuyForCandidate({
+                env,
+                userId: user.id,
+                cfg,
+                bypassDedupe: true,
+                pick: verified.candidate,
+              })
+            : { ok: false, reason: verified.error || verified.code || 'SNIPER_CANDIDATE_REJECTED' };
         if (isUserOwnedSignal) {
           await env.DB.prepare(`UPDATE signals SET status = ? WHERE id = ?`)
             .bind(sniperRes.ok ? 'EXECUTED' : 'FAILED', sigId)
@@ -3628,11 +3622,15 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       await ensureUserDefaults(env.DB, user.id).catch(() => {});
 
       const botCfg = await env.DB.prepare(
-        `SELECT trading_mode, paper_balance, margin_pct, sniper_budget_usd, sniper_tp_pct, sniper_sl_pct FROM bot_configs WHERE user_id = ? LIMIT 1`
+        `SELECT trading_mode, bot_budget_mode, bot_budget_usd, bot_budget_pct, risk_profile_json, paper_balance, margin_pct, sniper_budget_usd, sniper_tp_pct, sniper_sl_pct FROM bot_configs WHERE user_id = ? LIMIT 1`
       )
         .bind(user.id)
         .first<{
           trading_mode: string;
+          bot_budget_mode: string;
+          bot_budget_usd: number;
+          bot_budget_pct: number;
+          risk_profile_json: string | null;
           paper_balance: number;
           margin_pct: number;
           sniper_budget_usd: number;
@@ -3668,14 +3666,12 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         await bot.answerCallbackQuery(cq.id, 'دریافت قیمت توکن ناموفق بود.', true);
         return { ok: true };
       }
-      const paperBal = Number(botCfg?.paper_balance ?? 10_000);
-      const amountUsd = Math.max(5, Number(botCfg?.sniper_budget_usd || 25));
+      const requestedAmountUsd = Math.max(5, Number(botCfg?.sniper_budget_usd || 25));
       const tpPct = Math.max(5, Number(botCfg?.sniper_tp_pct || 35));
       const slPct = Math.max(3, Math.min(80, Number(botCfg?.sniper_sl_pct || 15)));
       const entryPx = Number(pair.priceUsd);
       const slUsd = Number((entryPx * (1 - slPct / 100)).toPrecision(6));
       const tp1Usd = Number((entryPx * (1 + tpPct / 100)).toPrecision(6));
-      const qty = amountUsd / entryPx;
       const twLinks = buildTrustWalletSwapLinks(chainId, tokenAddr);
 
       if (mode === 'LIVE') {
@@ -3683,7 +3679,7 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         await bot.sendMessage(
           chatId,
           `🦊 **خرید مستقیم در حالت واقعی (LIVE) — ${pair.baseToken.symbol}**\n\n` +
-            `• بودجه از پیش تعیین‌شده: $${amountUsd}\n` +
+            `• بودجه از پیش تعیین‌شده: $${requestedAmountUsd}\n` +
             `• TP: +${tpPct}% ($${tp1Usd}) | SL: -${slPct}% ($${slUsd})\n\n` +
             `برای امضای امن و غیرحضانتی روی دکمه زیر بزنید تا مستقیماً داخل Trust Wallet باز شود (یا از سایت در حالت دمو تمرین کنید):`,
           {
@@ -3697,9 +3693,20 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
 
       const id = randomId('dext');
       const tgBuyRes = await runWithUserExecutionLock(user.id, async () => {
+        const capSummary = await resolveUserCapitalSummary(env.DB, user.id, botCfg);
+        const amountUsd = Number(Math.min(requestedAmountUsd, capSummary.remainingBudgetUsd).toFixed(2));
+        if (capSummary.remainingBudgetUsd < 5 || amountUsd < 5) {
+          return {
+            ok: false as const,
+            capReached: true as const,
+            balanceAfter: capSummary.remainingBudgetUsd,
+            amountUsd,
+          };
+        }
+        const qty = amountUsd / entryPx;
         const debit = await atomicDebitPaperBalance(env.DB, user.id, amountUsd);
         if (!debit.ok) {
-          return { ok: false as const, balanceAfter: debit.balanceAfter };
+          return { ok: false as const, capReached: false as const, balanceAfter: debit.balanceAfter, amountUsd };
         }
         try {
           await env.DB.prepare(
@@ -3732,17 +3739,21 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
             note: `خرید دمو DEX از تلگرام ${pair.baseToken.symbol.toUpperCase()}`,
           });
           invalidateLiveTicksCache(env.DB, user.id);
-          return { ok: true as const, balanceAfter: debit.balanceAfter };
+          return { ok: true as const, balanceAfter: debit.balanceAfter, amountUsd };
         } catch (err) {
           await atomicCreditPaperBalance(env.DB, user.id, amountUsd).catch(() => {});
           throw err;
         }
       });
       if (!tgBuyRes.ok) {
-        await bot.answerCallbackQuery(cq.id, `موجودی دمو ($${tgBuyRes.balanceAfter.toFixed(2)}) کافی نیست.`, true);
+        const msgErr = tgBuyRes.capReached
+          ? `سقف بودجه آزاد مجاز ($${tgBuyRes.balanceAfter.toFixed(2)}) برای خرید کافی نیست.`
+          : `موجودی دمو ($${tgBuyRes.balanceAfter.toFixed(2)}) کافی نیست.`;
+        await bot.answerCallbackQuery(cq.id, msgErr, true);
         return { ok: true };
       }
 
+      const amountUsd = tgBuyRes.amountUsd;
       await bot.answerCallbackQuery(cq.id, `خرید $${amountUsd} ${pair.baseToken.symbol} ثبت شد ✅`);
       await bot.sendMessage(
         chatId,
@@ -3812,16 +3823,29 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       }
       let rules: TrainedAIRules = DEFAULT_TRAINED_RULES;
       try { rules = { ...DEFAULT_TRAINED_RULES, ...JSON.parse(ag.system_rules_json || '{}') }; } catch { /* default */ }
+      const s = buildMyAiStructuredSummary(rules);
+      const clarifyNote = rules.needsClarification
+        ? `\n\n⚠️ نیازمند شفاف‌سازی قبل از فعال‌سازی:\n${rules.clarificationQuestion || 'لطفاً جهت و قواعد معامله را دقیق‌تر مشخص کنید.'}`
+        : '';
+      const tpSummaryLine = s.tpTargets
+        .map((t) => `${t.target} (${t.closePct}%): ${t.pct !== null ? `${t.pct}%` : `${t.rMult}R`}`)
+        .join(' | ');
       const summary =
         `🧠 ${ag.name} (${ag.is_active_for_trading ? '🟢 فعال روی ربات' : '⚪️ در حال آموزش'})\n\n` +
-        `• تایم‌فریم: ${rules.timeframe} | سبک: ${rules.style}\n` +
+        `• جهت معاملات: ${s.directionLabelFa}\n` +
+        `• حالت ریسک: ${s.riskModeLabelFa}\n` +
+        `• حد ضرر: ${s.stopLossSummaryFa}\n` +
+        `• تارگت‌ها و سهم خروج: ${tpSummaryLine}\n` +
+        `• تایم‌فریم: ${rules.timeframe} | سبک: ${rules.style} | اهرم: ${rules.maxLeverage}x\n` +
         `• ارزها: ${rules.symbols.join('، ')}\n` +
-        `• اندیکاتورها: ${rules.indicators.join(' + ')}\n` +
-        `• حد ضرر: ${rules.stopLossPct}% | حد سود: ${rules.takeProfitPct}% | اهرم: ${rules.maxLeverage}x\n\n` +
-        `روی دکمه زیر بزنید و استراتژی خودتان را با زبان ساده برایم بنویسید تا یاد بگیرم:`;
+        `• اندیکاتورها: ${rules.indicators.join(' + ')}` +
+        clarifyNote +
+        `\n\nروی دکمه زیر بزنید و استراتژی خودتان را با زبان ساده برایم بنویسید تا یاد بگیرم:`;
       const kb: InlineKeyboardButton[][] = [
         [{ text: '✍️ آموزش جدید به هوش مصنوعی من', callback_data: 'tg_myai_train', style: 'primary' }],
-        [{ text: '🚀 فعال‌سازی ترید خودکار با هوش مصنوعی من', callback_data: 'tg_myai_activate', style: 'success' }],
+        ...(rules.needsClarification
+          ? []
+          : [[{ text: '🚀 فعال‌سازی ترید خودکار با هوش مصنوعی من', callback_data: 'tg_myai_activate', style: 'success' as const }]]),
         [{ text: '🔙 بازگشت به پنل کنترل', callback_data: 'tg_acc:ai' }],
       ];
       if (msgId) await bot.editMessageText(chatId, msgId, summary, kb).catch(() => bot.sendMessage(chatId, summary, { inlineKeyboard: kb }));
@@ -3842,6 +3866,33 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         const gp = await buildTelegramOnboardingGatePayload(env, user.id);
         await bot.answerCallbackQuery(cq.id, 'ابتدا حالت حساب و قوانین ریسک را تایید کنید.', true);
         await bot.sendMessage(chatId, gp.text, { inlineKeyboard: gp.inlineKeyboard });
+        return { ok: true };
+      }
+      const ag = await env.DB.prepare(
+        `SELECT system_rules_json, training_notes, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+      )
+        .bind(user.id)
+        .first<{ system_rules_json: string; training_notes: string; last_trained_at: string | null }>()
+        .catch(() => null);
+      let rules: TrainedAIRules = DEFAULT_TRAINED_RULES;
+      try {
+        if (ag?.system_rules_json) rules = { ...DEFAULT_TRAINED_RULES, ...JSON.parse(ag.system_rules_json) };
+      } catch { /* default */ }
+      const isTrained = Boolean(ag && (ag.last_trained_at || String(ag.training_notes || '').trim().length > 0));
+      if (rules.needsClarification) {
+        await bot.answerCallbackQuery(cq.id, 'ابتدا دستور مبهم را شفاف‌سازی کنید.', true);
+        await bot.sendMessage(
+          chatId,
+          `⚠️ پیش از فعال‌سازی نیاز به شفاف‌سازی دارم:\n\n${rules.clarificationQuestion || 'لطفاً جهت معاملات (فقط لانگ، فقط شورت یا دوطرفه) را دقیق بنویسید.'}`,
+          { inlineKeyboard: [[{ text: '✍️ شفاف‌سازی و آموزش دوباره', callback_data: 'tg_myai_train', style: 'primary' }]] }
+        );
+        return { ok: true };
+      }
+      if (!isTrained) {
+        await bot.answerCallbackQuery(cq.id, 'ابتدا حداقل یک قانون به هوش مصنوعی آموزش دهید.', true);
+        await bot.sendMessage(chatId, '⚠️ هوش مصنوعی شخصی شما هنوز آموزش ندیده است. ابتدا یک دستور معاملاتی بفرستید.', {
+          inlineKeyboard: [[{ text: '✍️ آموزش به هوش مصنوعی من', callback_data: 'tg_myai_train', style: 'primary' }]],
+        });
         return { ok: true };
       }
       const cfg = await env.DB.prepare('SELECT trading_mode FROM bot_configs WHERE user_id = ?').bind(user.id).first<{ trading_mode: string }>();
@@ -3867,14 +3918,44 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       await toggleTradingEngine(env.DB, user.id, 'MY_AI', true, {
         auditSource: 'telegram_myai_activate',
       });
+      const s = buildMyAiStructuredSummary(rules);
       const nextState = cfg?.trading_mode === 'LIVE' ? 'RUNNING_LIVE' : 'RUNNING_PAPER';
-      await env.DB.prepare(`UPDATE bot_configs SET strategy_key = 'my_custom_ai', bot_state = ?, updated_at = datetime('now') WHERE user_id = ?`)
-        .bind(nextState, user.id).run();
+      await env.DB.prepare(
+        `UPDATE bot_configs
+         SET strategy_key = 'my_custom_ai',
+             entry_timeframe = ?,
+             max_leverage = ?,
+             direction_mode = ?,
+             tp1_close_pct = ?,
+             tp2_close_pct = ?,
+             tp3_close_pct = ?,
+             watchlist_json = ?,
+             symbol = ?,
+             bot_state = ?,
+             updated_at = datetime('now')
+         WHERE user_id = ?`
+      )
+        .bind(
+          rules.timeframe,
+          rules.maxLeverage,
+          rules.directionMode,
+          s.tpClosePcts[0],
+          s.tpClosePcts[1],
+          s.tpClosePcts[2],
+          JSON.stringify(rules.symbols),
+          rules.symbols[0] || 'BTCUSDT',
+          nextState,
+          user.id
+        )
+        .run();
       const doStub = env.TRADING_BOT_DO.get(env.TRADING_BOT_DO.idFromName('global-coordinator'));
       await doStub.fetch('https://do/start').catch(() => {});
       await doStub.fetch(`https://do/tick?userId=${encodeURIComponent(user.id)}`).catch(() => {});
       await bot.answerCallbackQuery(cq.id, 'هوش مصنوعی شخصی شما فعال شد ✅');
-      await bot.sendMessage(chatId, '🚀 هوش مصنوعی شخصی شما به لیست موتورهای فعال اضافه شد و همزمان با سایر موتورهای روشن ۲۴ ساعته معامله می‌کند!');
+      await bot.sendMessage(
+        chatId,
+        `🚀 هوش مصنوعی شخصی شما فعال شد!\n• جهت قفل‌شده: ${s.directionLabelFa}\n• حالت ریسک: ${s.riskModeLabelFa}\n• حد ضرر: ${s.stopLossSummaryFa}\n• تایم‌فریم: ${rules.timeframe} · اهرم: ${rules.maxLeverage}x\n• ارزها: ${rules.symbols.join('، ')}`
+      );
       return { ok: true };
     }
 
@@ -5392,15 +5473,34 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
       }
       let cur: TrainedAIRules = DEFAULT_TRAINED_RULES;
       try { cur = { ...DEFAULT_TRAINED_RULES, ...JSON.parse(ag.system_rules_json || '{}') }; } catch { /* default */ }
-      const { next, learnedHighlights } = extractRulesFromConversation(text, cur);
+      const { next, learnedHighlights, needsClarification, clarificationQuestion } = extractRulesFromConversation(text, cur);
+      const s = buildMyAiStructuredSummary(next);
+      if (needsClarification) {
+        await env.DB.prepare(
+          `UPDATE user_ai_agents SET system_rules_json = ?, is_active_for_trading = 0, updated_at = datetime('now') WHERE user_id = ?`
+        ).bind(JSON.stringify(next), user.id).run();
+        await toggleTradingEngine(env.DB, user.id, 'MY_AI', false, {
+          auditSource: 'telegram_myai_needs_clarification',
+        }).catch(() => {});
+        await env.DB.prepare(`INSERT INTO user_ai_messages (id, user_id, role, content) VALUES (?, ?, 'user', ?)`).bind(randomId('msg'), user.id, text).run();
+        const clarifyReply = `⚠️ پیش از ثبت یا فعال‌سازی استراتژی، نیاز به شفاف‌سازی دارم:\n\n${clarificationQuestion}\n\n• جهت فعلی: ${s.directionLabelFa} | تایم‌فریم: ${s.timeframe}`;
+        await env.DB.prepare(`INSERT INTO user_ai_messages (id, user_id, role, content, extracted_rules_json) VALUES (?, ?, 'assistant', ?, ?)`).bind(randomId('msg'), user.id, clarifyReply, JSON.stringify(next)).run();
+        await bot.sendMessage(chatId, clarifyReply, {
+          inlineKeyboard: [[{ text: '✍️ شفاف‌سازی و پاسخ مجدد', callback_data: 'tg_myai_train', style: 'primary' }]],
+        });
+        return { ok: true };
+      }
       const nextNotes = `${ag.training_notes ? `${ag.training_notes}\n` : ''}• ${text}`.slice(-4000);
       await env.DB.prepare(
         `UPDATE user_ai_agents SET training_notes = ?, system_rules_json = ?, last_trained_at = datetime('now'), updated_at = datetime('now') WHERE user_id = ?`
       ).bind(nextNotes, JSON.stringify(next), user.id).run();
       await env.DB.prepare(`INSERT INTO user_ai_messages (id, user_id, role, content) VALUES (?, ?, 'user', ?)`).bind(randomId('msg'), user.id, text).run();
+      const tpLine = s.tpTargets
+        .map((t) => `${t.target} (${t.closePct}%): ${t.pct !== null ? `${t.pct}%` : `${t.rMult}R`}`)
+        .join(' / ');
       const reply = learnedHighlights.length
-        ? `✅ این موارد را یاد گرفتم و ثبت کردم:\n• ${learnedHighlights.join('\n• ')}\n\nتایم‌فریم: ${next.timeframe} | ارزها: ${next.symbols.join('، ')} | SL ${next.stopLossPct}% / TP ${next.takeProfitPct}%`
-        : `🧠 دستورالعمل شما ثبت شد! تایم‌فریم فعلی: ${next.timeframe} | ارزها: ${next.symbols.join('، ')}`;
+        ? `✅ این موارد را یاد گرفتم و ثبت کردم:\n• ${learnedHighlights.join('\n• ')}\n\n📌 خلاصه ساختاریافته برای تایید:\nجهت: ${s.directionLabelFa} | حالت ریسک: ${s.riskModeLabelFa} | حد ضرر: ${s.stopLossSummaryFa} | تارگت‌ها: ${tpLine} | تایم‌فریم: ${next.timeframe} | ارزها: ${next.symbols.join('، ')} | اهرم ${next.maxLeverage}x`
+        : `🧠 دستورالعمل شما ثبت شد!\nجهت: ${s.directionLabelFa} | حالت ریسک: ${s.riskModeLabelFa} | حد ضرر: ${s.stopLossSummaryFa} | تایم‌فریم: ${next.timeframe}`;
       await env.DB.prepare(`INSERT INTO user_ai_messages (id, user_id, role, content, extracted_rules_json) VALUES (?, ?, 'assistant', ?, ?)`).bind(randomId('msg'), user.id, reply, JSON.stringify(next)).run();
       await bot.sendMessage(chatId, reply, {
         inlineKeyboard: [
@@ -5684,16 +5784,29 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     try {
       rules = { ...DEFAULT_TRAINED_RULES, ...JSON.parse(ag.system_rules_json || '{}') };
     } catch { /* default */ }
+    const s = buildMyAiStructuredSummary(rules);
+    const clarifyLine = rules.needsClarification
+      ? `\n\n⚠️ نیازمند شفاف‌سازی: ${rules.clarificationQuestion || 'لطفاً جهت معاملات را دقیق‌تر مشخص کنید.'}`
+      : '';
+    const tpLine = s.tpTargets
+      .map((t) => `${t.target} (${t.closePct}%): ${t.pct !== null ? `${t.pct}%` : `${t.rMult}R`}`)
+      .join(' | ');
     await bot.sendMessage(
       chatId,
       `🧠 **${ag.name}** (${ag.is_active_for_trading ? '🟢 فعال روی ربات' : '⚪️ آماده آموزش'})\n\n` +
-        `• تایم‌فریم: ${rules.timeframe} | سبک: ${rules.style}\n` +
-        `• ارزها: ${rules.symbols.join('، ')}\n` +
-        `• SL ${rules.stopLossPct}% / TP ${rules.takeProfitPct}% | اهرم ${rules.maxLeverage}x`,
+        `• جهت معاملات: ${s.directionLabelFa}\n` +
+        `• حالت ریسک: ${s.riskModeLabelFa}\n` +
+        `• حد ضرر: ${s.stopLossSummaryFa}\n` +
+        `• تارگت‌ها و سهم خروج: ${tpLine}\n` +
+        `• تایم‌فریم: ${rules.timeframe} | سبک: ${rules.style} | اهرم ${rules.maxLeverage}x\n` +
+        `• ارزها: ${rules.symbols.join('، ')}` +
+        clarifyLine,
       {
         inlineKeyboard: [
           [{ text: '✍️ آموزش جدید به هوش مصنوعی من', callback_data: 'tg_myai_train', style: 'primary' }],
-          [{ text: '🚀 فعال‌سازی ترید خودکار با هوش مصنوعی من', callback_data: 'tg_myai_activate', style: 'success' }],
+          ...(rules.needsClarification
+            ? []
+            : [[{ text: '🚀 فعال‌سازی ترید خودکار با هوش مصنوعی من', callback_data: 'tg_myai_activate', style: 'success' as const }]]),
         ],
       }
     );

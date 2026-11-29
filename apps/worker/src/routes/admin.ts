@@ -84,6 +84,15 @@ adminRoutes.use('*', async (c, next) => {
   const ownerTg = await resolveOwnerTelegramId(c.env);
   const isOwnerOrAdmin = u.role === 'owner' || u.role === 'admin' || Boolean(ownerTg && u.telegramId && u.telegramId === ownerTg);
   if (!isOwnerOrAdmin) return c.json({ error: 'Admin access required' }, 403);
+  if (!u.totpEnabled || u.mustChangeCredentials) {
+    return c.json(
+      {
+        error: 'دسترسی به پنل مدیریت نیازمند تکمیل راه‌اندازی اولیه و فعال بودن دائمی تایید دوعاملی Google Authenticator (2FA) است.',
+        code: 'ADMIN_2FA_REQUIRED',
+      },
+      403
+    );
+  }
   await next();
 });
 

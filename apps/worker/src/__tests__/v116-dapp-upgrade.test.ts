@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateTotpCodeAt } from '../crypto.js';
 import { deriveEvmAddressFromPrivateKey } from '../dex/evm-tx.js';
@@ -15,7 +15,7 @@ import { invalidateSettingsCache } from '../services/settings-cache.js';
 import worker from '../index.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -84,15 +84,21 @@ async function issueUserToken(
     env
   );
   const j = (await res.json()) as { token: string };
+  if (role !== 'user') {
+    await db.prepare(`UPDATE users SET totp_enabled = 1 WHERE id = ? OR telegram_id = ?`).bind(userId, tgId).run();
+  }
   return j.token;
 }
 
 describe('V11.6 Trust Wallet DApp Integration, ECDSA Verification & Live 24/7 Execution', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
-      d1Databases: ['DB'],
+      // Unique DB name + isolated (in-memory) persistence: parallel suites must never
+      // share a D1 store, otherwise seeded rows leak across files and assertions flake.
+      d1Databases: { DB: 'test-v116-dapp-upgrade' },
+      d1Persist: false,
     });
     db = await mf.getD1Database('DB');
 

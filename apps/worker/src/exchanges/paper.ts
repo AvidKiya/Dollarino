@@ -1,6 +1,6 @@
 import type { Candle, Direction, InstrumentSpec, MarketType, Timeframe } from '@dollarino/core';
 import type { ExchangePosition, FuturesBalance, IExchangeAdapter, Market24hStats, OrderResult, PlaceOrderParams } from './base.js';
-import { fetchBitunixKlinesFallback, findMarketSpec, normalizeCanonicalSymbol } from './markets.js';
+import { fetchBitunixKlinesFallback, findMarketSpec, normalizeCanonicalSymbol, sanitizeCandlesOHLC } from './markets.js';
 import { buildToobitRequest, normalizeProxyBaseUrl, type ToobitProxyConfig } from './proxy.js';
 
 export async function fetchPublicMarket24h(symbol: string, proxyConfig?: ToobitProxyConfig): Promise<Market24hStats> {
@@ -262,6 +262,11 @@ export async function fetchPublicOrderBook(symbol: string, limit = 15, proxyConf
 }
 
 export async function fetchPublicKlines(symbol: string, tf: Timeframe, limit = 200, proxyConfig?: ToobitProxyConfig): Promise<Candle[]> {
+  const raw = await fetchPublicKlinesRaw(symbol, tf, limit, proxyConfig);
+  return sanitizeCandlesOHLC(raw);
+}
+
+async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, proxyConfig?: ToobitProxyConfig): Promise<Candle[]> {
   const clean = normalizeCanonicalSymbol(symbol);
   const toobitSym = clean.endsWith('USDT') ? `${clean.slice(0, -4)}-SWAP-USDT` : clean;
 

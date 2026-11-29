@@ -20,13 +20,12 @@
  *   any machine, instead of relying on per-script CLI flags that can drift.
  */
 export const sharedTestOptions = {
-  // Never let the implicit floor exceed the ceiling. Two workers keeps the
-  // Miniflare + D1 replay suites inside the CI runner's memory budget.
+  // Never let the implicit floor exceed the ceiling.
   minWorkers: 1,
   maxWorkers: 2,
-  // Booting Miniflare and replaying every D1 migration needs more than the 5s default.
-  testTimeout: 15000,
-  hookTimeout: 30000,
+  // Booting Miniflare and replaying 59+ D1 migrations needs generous hook/test timeouts.
+  testTimeout: 20000,
+  hookTimeout: 60000,
 };
 
 export default sharedTestOptions;

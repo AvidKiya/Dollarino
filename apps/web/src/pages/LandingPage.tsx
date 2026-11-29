@@ -1639,8 +1639,8 @@ export function LandingPage({
                     done: true,
                     title: isFa ? 'سوپرچارت، پورتفوی چندزنجیره و گزارش CSV' : 'Supercharts, Multi-Chain & CSV Reports',
                     items: isFa
-                      ? ['پیش‌فرض خاموش ۵ موتور + راهنمای تعاملی', 'پوشش ۸۲۰+ جفت‌ارز روی EVM, Solana, TON, TRON', 'سوپرچارت TradingView + Pine v6 + Hyperliquid', 'گزارش جامع مالی و خروجی اکسل CSV']
-                      : ['5 Default-OFF engines + guides', '820+ pairs across EVM, Solana, TON & TRON', 'TradingView Supercharts + Pine v6 + Hyperliquid', 'Unified Trade Reports + CSV/JSON Export'],
+                      ? ['پیش‌فرض خاموش ۵ موتور + راهنمای تعاملی', 'اسکنر رمزارزهای برتر + توکن‌های DEX روی EVM, Solana, TON, TRON', 'سوپرچارت TradingView + Pine v6 + Hyperliquid', 'گزارش جامع مالی و خروجی اکسل CSV']
+                      : ['5 Default-OFF engines + guides', 'Multi-chain DEX tokens + Top Perp/Spot markets across EVM, Solana, TON & TRON', 'TradingView Supercharts + Pine v6 + Hyperliquid', 'Unified Trade Reports + CSV/JSON Export'],
                   },
                   {
                     phase: 'PHASE 04 · V12 VISION',

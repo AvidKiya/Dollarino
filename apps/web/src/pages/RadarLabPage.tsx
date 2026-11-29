@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -25,10 +25,11 @@ import {
   runBacktest as runCoreBacktest,
   type BacktestResult,
   type Candle,
+  type DollarinoSignal,
   type StrategyKey,
   type Timeframe,
 } from '@dollarino/core';
-import { apiFetch } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import { priceDecimalsFor } from '../lib/tpsl';
 import { pushFloatingToast } from '../lib/toast';
@@ -37,6 +38,7 @@ import { CoinIcon } from '../components/CoinIcon';
 import { SmoothSlider } from '../components/SmoothSlider';
 import { AreaChart, ConsensusGauge } from '../components/DollarinoViz';
 import { HybridLab } from '../components/HybridLab';
+import { ConfirmTradeSheet, type PendingTradeConfirmation } from '../components/ConfirmTradeSheet';
 import { StrategyIdePanel } from '../components/StrategyIdePanel';
 import { SymbolPicker, type ExchangeMarket } from '../components/SymbolPickerModal';
 import { TradingViewAlertsHub } from '../components/TradingViewAlertsHub';
@@ -52,7 +54,7 @@ function parseLevels(raw: string, fallbackPrice: string) {
   };
   return {
     entry: num(/(?:entry|price|ورود|قیمت)\s*[:=]\s*\$?([\d.,]+)/i) ?? (Number(fallbackPrice) || null),
-    sl: num(/(?:sl|stop\s*loss|حد\s*ضرر)\s*[:=]\s*\$?([\d.,]+)/i),
+    sl: num(/(?:sl|stop(?:\s*loss)?|حد\s*ضرر)\s*[:=]\s*\$?([\d.,]+)/i),
     tp1: num(/(?:tp\s*1|target\s*1|تارگت\s*1)\s*[:=]\s*\$?([\d.,]+)/i),
   };
 }
@@ -132,10 +134,58 @@ export function RadarLabPage({
       rsi: number;
       mixerConfidence: number;
       mixerDirection: string;
+      signalDirection?: string | null;
+      signalLeverage?: number | null;
+      signalConfidence?: number | null;
+      isStaleSetup?: boolean;
+      barsAgo?: number | null;
+      setupTimestamp?: number | null;
+      signalAgeSec?: number | null;
+      setupHash?: string | null;
+      scannerVersion?: string | null;
+      setupPreview?: {
+        tradingMode: 'PAPER' | 'LIVE';
+        marginPct: number;
+        marginUsd: number;
+        notionalUsd: number;
+        estimatedFeesUsd: number;
+        serviceFeeRatePct: number;
+        exchangeFeeRoundtripPct: number;
+      } | null;
+      signal?: DollarinoSignal | null;
       formatted: string | null;
     }>
   >([]);
   const [notice, setNotice] = useState('');
+  const activeReviewIdRef = useRef<string | null>(null);
+  const [pendingScanSetup, setPendingScanSetup] = useState<{
+    reviewId: string;
+    scanItem: (typeof scanResults)[number];
+    formatted: string;
+    signal?: DollarinoSignal | null;
+    lockedSetup?: {
+      setupTimestamp?: number | null;
+      barsAgo?: number | null;
+      setupHash?: string | null;
+      allowStale?: boolean;
+      staleConsentAccepted?: boolean;
+      expectedEntryPrice?: string | null;
+      expectedStopLoss?: string | null;
+      expectedTp1?: string | null;
+      expectedTp2?: string | null;
+      expectedTp3?: string | null;
+      expectedLeverage?: number | null;
+      tradingMode?: 'PAPER' | 'LIVE' | null;
+      marketType?: 'SPOT' | 'FUTURES' | null;
+      marginPct?: number | null;
+      marginUsd?: number | null;
+      estimatedFeesUsd?: number | null;
+      previewVersion?: string | null;
+      scannerVersion?: string | null;
+    };
+    order: PendingTradeConfirmation;
+  } | null>(null);
+  const [execBusy, setExecBusy] = useState(false);
 
   useEffect(() => {
     if (!notice) return;
@@ -260,21 +310,316 @@ export function RadarLabPage({
     }
   };
 
-  const executeScannedSignal = async (formatted: string) => {
+  const fetchLockedPreview = (
+    reviewId: string,
+    r: (typeof scanResults)[number],
+    params: {
+      direction: 'LONG' | 'SHORT';
+      marketType: 'SPOT' | 'FUTURES';
+      lev: number;
+      entryPrice: string;
+      stopLoss?: string;
+      tp1?: string;
+      tp2?: string;
+      tp3?: string;
+      timeframe: Timeframe;
+    }
+  ) => {
+    if (!params.stopLoss || !params.tp1) {
+      setPendingScanSetup((cur) => {
+        if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
+        return {
+          ...cur,
+          order: {
+            ...cur.order,
+            loadingPreview: false,
+            previewError: isFa
+              ? 'سطوح حد ضرر یا تارگت این سیگنال ناقص است و پیش‌نمایش قابل تایید نیست.'
+              : 'Missing SL/TP levels — preview calculation blocked.',
+          },
+        };
+      });
+      return;
+    }
+
+    setPendingScanSetup((cur) => {
+      if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
+      return {
+        ...cur,
+        order: { ...cur.order, loadingPreview: true, previewError: null },
+      };
+    });
+
+    void apiFetch<{
+      ok: boolean;
+      error?: string;
+      preview?: {
+        tradingMode?: 'PAPER' | 'LIVE';
+        marketType?: 'SPOT' | 'FUTURES';
+        marginPct?: number;
+        marginUsd: number;
+        notionalUsd?: number;
+        estimatedFeesUsd?: number;
+        serviceFeeRatePct?: number;
+        exchangeFeeRoundtripPct?: number;
+        riskRewardRatio?: number;
+        referencePrice?: number;
+        leverage?: number;
+        stopLoss?: string;
+        tp1?: string;
+        tp2?: string | null;
+        tp3?: string | null;
+        previewVersion?: string;
+        setupHash?: string;
+        approved?: boolean;
+        reasonMessage?: string;
+      };
+    }>('/api/trading/orders/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        symbol: r.symbol,
+        direction: params.direction,
+        orderType: 'MARKET',
+        marketType: params.marketType,
+        marginPct: data.config.margin_pct ?? 50,
+        leverage: params.lev,
+        stopLoss: params.stopLoss,
+        tp1: params.tp1,
+        tp2: params.tp2,
+        tp3: params.tp3,
+        timeframe: params.timeframe,
+        setupTimestamp: r.setupTimestamp ?? null,
+        scannerVersion: r.scannerVersion ?? null,
+        lockedEntryPrice: params.entryPrice,
+      }),
+    })
+      .then((res) => {
+        const pv = res.preview;
+        setPendingScanSetup((cur) => {
+          if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
+          if (!res.ok || !pv || pv.approved === false) {
+            return {
+              ...cur,
+              order: {
+                ...cur.order,
+                loadingPreview: false,
+                previewError:
+                  pv?.reasonMessage ||
+                  res.error ||
+                  (isFa ? 'پیش‌نمایش سفارش توسط ریسک‌موتور تایید نشد.' : 'Order preview was rejected by risk engine.'),
+              },
+            };
+          }
+          return {
+            ...cur,
+            lockedSetup: {
+              ...cur.lockedSetup,
+              setupHash: pv.setupHash ?? cur.lockedSetup?.setupHash ?? null,
+              tradingMode: pv.tradingMode ?? cur.lockedSetup?.tradingMode ?? null,
+              marketType: pv.marketType ?? cur.lockedSetup?.marketType ?? null,
+              marginPct: pv.marginPct ?? cur.lockedSetup?.marginPct ?? null,
+              marginUsd: pv.marginUsd,
+              estimatedFeesUsd: pv.estimatedFeesUsd ?? cur.lockedSetup?.estimatedFeesUsd ?? null,
+              expectedStopLoss: pv.stopLoss ?? cur.lockedSetup?.expectedStopLoss ?? null,
+              expectedTp1: pv.tp1 ?? cur.lockedSetup?.expectedTp1 ?? null,
+              expectedTp2: pv.tp2 ?? cur.lockedSetup?.expectedTp2 ?? null,
+              expectedTp3: pv.tp3 ?? cur.lockedSetup?.expectedTp3 ?? null,
+              expectedLeverage: pv.leverage ?? cur.lockedSetup?.expectedLeverage ?? null,
+              previewVersion: pv.previewVersion ?? null,
+            },
+            order: {
+              ...cur.order,
+              tradingMode: pv.tradingMode ?? cur.order.tradingMode,
+              marketType: pv.marketType ?? cur.order.marketType,
+              leverage: pv.leverage ?? cur.order.leverage,
+              amountUsd: pv.marginUsd ?? cur.order.amountUsd,
+              notionalUsd: pv.notionalUsd ?? cur.order.notionalUsd,
+              estimatedFeesUsd: pv.estimatedFeesUsd ?? cur.order.estimatedFeesUsd,
+              serviceFeeRatePct: pv.serviceFeeRatePct ?? cur.order.serviceFeeRatePct,
+              exchangeFeeRoundtripPct: pv.exchangeFeeRoundtripPct ?? cur.order.exchangeFeeRoundtripPct,
+              riskRewardRatio: pv.riskRewardRatio ?? cur.order.riskRewardRatio,
+              loadingPreview: false,
+              previewError: null,
+            },
+          };
+        });
+      })
+      .catch((err) => {
+        setPendingScanSetup((cur) => {
+          if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
+          return {
+            ...cur,
+            order: {
+              ...cur.order,
+              loadingPreview: false,
+              previewError:
+                err instanceof Error
+                  ? err.message
+                  : isFa
+                    ? 'خطا در دریافت پیش‌نمایش مارجین و کارمزد از سرور.'
+                    : 'Failed to load server order preview.',
+            },
+          };
+        });
+      });
+  };
+
+  const openScannedConfirm = (r: (typeof scanResults)[number]) => {
+    if (!r.formatted && !r.signal) return;
+    const sig = r.signal ?? null;
+    const rawStr = r.formatted || '';
+    const lv = parseLevels(rawStr, String(r.price));
+    const dirUpper = String(sig?.direction || r.signalDirection || r.mixerDirection || 'LONG').toUpperCase();
+    const direction: 'LONG' | 'SHORT' = dirUpper.includes('SHORT') ? 'SHORT' : 'LONG';
+    const tp2M = rawStr.match(/(?:tp\s*2|تارگت\s*2)\s*[:=]\s*\$?([\d.,]+)/i);
+    const tp3M = rawStr.match(/(?:tp\s*3|تارگت\s*3)\s*[:=]\s*\$?([\d.,]+)/i);
+    const levM = rawStr.match(/(?:leverage|lev|اهرم)\s*[:=]?\s*(\d{1,3})\s*x?/i);
+    const lev = Math.max(1, Math.min(50, Number(sig?.leverage || r.signalLeverage || levM?.[1] || data.config.max_leverage || 5)));
+
+    const entryPrice = sig?.price || (lv.entry ? String(lv.entry) : String(r.price));
+    const stopLoss = sig?.stopLoss || (lv.sl ? String(lv.sl) : undefined);
+    const tp1 = sig?.tp1 || (lv.tp1 ? String(lv.tp1) : undefined);
+    const tp2 = sig?.tp2 || tp2M?.[1]?.replace(/,/g, '');
+    const tp3 = sig?.tp3 || tp3M?.[1]?.replace(/,/g, '');
+    const marketType = data.config.market_type || 'FUTURES';
+    const tradingMode = data.config.trading_mode || 'PAPER';
+    const timeframe = (sig?.timeframe || data.config.entry_timeframe || '15m') as Timeframe;
+    const reviewId = `rev_${r.symbol}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    activeReviewIdRef.current = reviewId;
+    const isStale = Boolean(r.isStaleSetup);
+
+    setPendingScanSetup({
+      reviewId,
+      scanItem: r,
+      formatted: rawStr || (sig ? formatDollarinoSignal(sig) : ''),
+      signal: sig,
+      lockedSetup: {
+        setupTimestamp: r.setupTimestamp ?? null,
+        barsAgo: r.barsAgo ?? null,
+        setupHash: r.setupHash ?? null,
+        allowStale: false,
+        staleConsentAccepted: false,
+        expectedEntryPrice: entryPrice,
+        expectedStopLoss: stopLoss ?? null,
+        expectedTp1: tp1 ?? null,
+        expectedTp2: tp2 ?? null,
+        expectedTp3: tp3 ?? null,
+        expectedLeverage: lev,
+        tradingMode,
+        marketType,
+        marginPct: r.setupPreview?.marginPct ?? (data.config.margin_pct ?? 50),
+        marginUsd: r.setupPreview?.marginUsd ?? null,
+        estimatedFeesUsd: r.setupPreview?.estimatedFeesUsd ?? null,
+        scannerVersion: r.scannerVersion ?? null,
+      },
+      order: {
+        reviewId,
+        symbol: r.symbol,
+        direction,
+        orderType: 'MARKET',
+        marketType,
+        entryPrice,
+        leverage: lev,
+        amountUsd: r.setupPreview?.marginUsd,
+        notionalUsd: r.setupPreview?.notionalUsd,
+        estimatedFeesUsd: r.setupPreview?.estimatedFeesUsd,
+        serviceFeeRatePct: r.setupPreview?.serviceFeeRatePct ?? 0,
+        exchangeFeeRoundtripPct: r.setupPreview?.exchangeFeeRoundtripPct ?? 0.1,
+        stopLoss,
+        tp1,
+        tp2,
+        tp3,
+        tradingMode,
+        isStaleSetup: isStale,
+        staleConsentRequired: isStale,
+        staleConsentChecked: false,
+        barsAgo: r.barsAgo ?? null,
+        signalAgeSec: r.signalAgeSec ?? null,
+        setupTimestamp: r.setupTimestamp ?? null,
+        scannerVersion: r.scannerVersion ?? null,
+        loadingPreview: true,
+        previewError: null,
+      },
+    });
+
+    fetchLockedPreview(reviewId, r, {
+      direction,
+      marketType,
+      lev,
+      entryPrice,
+      stopLoss,
+      tp1,
+      tp2,
+      tp3,
+      timeframe,
+    });
+  };
+
+  const executeScannedSignal = async (setup: NonNullable<typeof pendingScanSetup>) => {
+    if (setup.order.loadingPreview || setup.order.previewError) return;
+    if ((setup.order.isStaleSetup || setup.order.staleConsentRequired) && !setup.order.staleConsentChecked) {
+      return;
+    }
     setNotice('');
+    setExecBusy(true);
     try {
       const res = await apiFetch<{ ok: boolean; tradeId?: string; error?: string }>('/api/trading/signals/execute', {
         method: 'POST',
-        body: JSON.stringify({ rawText: formatted, executeNow: true, source: 'scanner' }),
+        body: JSON.stringify({
+          rawText: setup.formatted,
+          signal: setup.signal ?? undefined,
+          executeNow: true,
+          source: 'scanner',
+          lockedSetup: {
+            ...setup.lockedSetup,
+            allowStale: Boolean(setup.order.staleConsentChecked),
+            staleConsentAccepted: Boolean(setup.order.staleConsentChecked),
+          },
+        }),
       });
       setNotice(
         res.ok
           ? isFa ? `معامله اسکنر (${res.tradeId}) باز شد` : `Scanner trade ${res.tradeId} opened`
           : res.error || 'Rejected'
       );
+      activeReviewIdRef.current = null;
+      setPendingScanSetup(null);
       await onRefresh();
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : 'Execution error');
+      if (e instanceof ApiError && e.code === 'STALE_SIGNAL_REVALIDATION_REQUIRED') {
+        setPendingScanSetup((cur) => {
+          if (!cur || cur.reviewId !== setup.reviewId) return cur;
+          return {
+            ...cur,
+            lockedSetup: { ...cur.lockedSetup, allowStale: false, staleConsentAccepted: false },
+            order: {
+              ...cur.order,
+              isStaleSetup: true,
+              staleConsentRequired: true,
+              staleConsentChecked: false,
+              staleWarning: e.message,
+            },
+          };
+        });
+      } else if (
+        e instanceof ApiError &&
+        (e.code === 'SETUP_CHANGED_CONFIRM_REQUIRED' || e.code === 'STALE_SIGNAL_INVALIDATED')
+      ) {
+        setPendingScanSetup((cur) => {
+          if (!cur || cur.reviewId !== setup.reviewId) return cur;
+          return {
+            ...cur,
+            order: {
+              ...cur.order,
+              previewError: e.message,
+            },
+          };
+        });
+      } else {
+        setNotice(e instanceof Error ? e.message : 'Execution error');
+      }
+    } finally {
+      setExecBusy(false);
     }
   };
 
@@ -606,16 +951,32 @@ export function RadarLabPage({
                     </div>
                   </div>
                   <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {scanResults.map((r) => (
+                    {scanResults.map((r) => {
+                      const shownDir = r.signalDirection || r.mixerDirection;
+                      const shownConf = r.signalConfidence ?? r.mixerConfidence;
+                      return (
                       <div key={r.symbol} className="rounded-xl surface-card p-3 space-y-2 text-xs">
                         <div className="flex items-center justify-between gap-1.5">
                           <button type="button" onClick={() => onTradeSymbol(r.symbol)} className="font-bold text-main hover:underline inline-flex items-center gap-1.5 min-w-0">
                             <CoinIcon symbol={r.symbol} size={18} />
                             <span className="truncate">{r.symbol.replace('USDT', '')}</span>
                           </button>
-                          <span className={`px-2 py-0.5 rounded text-[10px] font-black shrink-0 ${r.mixerDirection === 'LONG' ? 'bg-jade/15 text-jade' : r.mixerDirection === 'SHORT' ? 'bg-rose-500/15 text-loss' : 'text-dim'}`}>
-                            {r.mixerDirection} {r.mixerConfidence}%
-                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {r.signal && (
+                              r.isStaleSetup ? (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 text-amber-400">
+                                  {isFa ? `قدیمی (${r.barsAgo ?? 1} کندل پیش)` : `Stale (${r.barsAgo ?? 1}b ago)`}
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-500/15 text-jade">
+                                  {isFa ? 'ستاپ تازه' : 'Fresh'}
+                                </span>
+                              )
+                            )}
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-black shrink-0 ${shownDir === 'LONG' ? 'bg-jade/15 text-jade' : shownDir === 'SHORT' ? 'bg-rose-500/15 text-loss' : 'text-dim'}`}>
+                              {shownDir} {shownConf}%
+                            </span>
+                          </div>
                         </div>
                         <div className="text-[10px] text-dim flex justify-between gap-1">
                           <span>RSI {r.rsi.toFixed(0)} · {r.trend}{r.category ? ` · ${r.category}` : ''}</span>
@@ -624,7 +985,7 @@ export function RadarLabPage({
                         {r.formatted && (
                           <button
                             type="button"
-                            onClick={() => void executeScannedSignal(r.formatted!)}
+                            onClick={() => openScannedConfirm(r)}
                             className="btn-gold w-full py-1.5 rounded-lg text-[10px] inline-flex items-center justify-center gap-1"
                           >
                             <Zap className="w-3 h-3" />
@@ -632,7 +993,8 @@ export function RadarLabPage({
                           </button>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1226,6 +1588,52 @@ export function RadarLabPage({
           onRefresh={onRefresh}
         />
       )}
+
+      <ConfirmTradeSheet
+        open={Boolean(pendingScanSetup)}
+        lang={lang}
+        order={pendingScanSetup?.order ?? null}
+        busy={execBusy}
+        onToggleStaleConsent={(checked) => {
+          setPendingScanSetup((cur) =>
+            cur
+              ? {
+                  ...cur,
+                  lockedSetup: {
+                    ...cur.lockedSetup,
+                    allowStale: checked,
+                    staleConsentAccepted: checked,
+                  },
+                  order: {
+                    ...cur.order,
+                    staleConsentChecked: checked,
+                  },
+                }
+              : cur
+          );
+        }}
+        onRetryPreview={() => {
+          if (!pendingScanSetup) return;
+          fetchLockedPreview(pendingScanSetup.reviewId, pendingScanSetup.scanItem, {
+            direction: pendingScanSetup.order.direction,
+            marketType: (pendingScanSetup.order.marketType || 'FUTURES') as 'SPOT' | 'FUTURES',
+            lev: pendingScanSetup.order.leverage,
+            entryPrice: pendingScanSetup.order.entryPrice || String(pendingScanSetup.scanItem.price),
+            stopLoss: pendingScanSetup.order.stopLoss,
+            tp1: pendingScanSetup.order.tp1,
+            tp2: pendingScanSetup.order.tp2,
+            tp3: pendingScanSetup.order.tp3,
+            timeframe: (pendingScanSetup.signal?.timeframe || data.config.entry_timeframe || '15m') as Timeframe,
+          });
+        }}
+        onConfirm={() => {
+          if (pendingScanSetup) void executeScannedSignal(pendingScanSetup);
+        }}
+        onCancel={() => {
+          activeReviewIdRef.current = null;
+          setPendingScanSetup(null);
+        }}
+      />
     </div>
   );
 }

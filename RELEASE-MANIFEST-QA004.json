@@ -1,0 +1,83 @@
+{
+  "releaseId": "v11.7.2-qa004-20261129",
+  "version": "11.7.2",
+  "generatedAtUtc": "2026-11-29T17:46:00Z",
+  "baselineReference": {
+    "githubMainAtAudit": "f611ecab175bc380fd439cc7742a5aebc13e9b60",
+    "priorDriveZipName": "Dollarino-V11.7.2-Complete-Audited-Final.zip",
+    "priorDriveZipFileId": "1gGys_TOyvhmZ13dEK1lbY8nQiRe50WSv",
+    "priorDriveZipSha256": "28f4d612d96abf87c6c7d16e1b7186c985e07da24519b0308325bfccaf7ee14b"
+  },
+  "repositoryHandoffStatus": {
+    "gitPresentInWorkspace": false,
+    "githubPushExecutedFromAgent": false,
+    "status": "handoff_ready_for_authorized_maintainer",
+    "recommendedTag": "v11.7.2-qa004",
+    "notes": "Workspace contains no .git directory and GitHub connector is unavailable; source-only vs packaging artifacts are separated below so the authorized release maintainer can commit the source changes directly to main and tag."
+  },
+  "toolchain": {
+    "node": "v22.23.5",
+    "npm": "10.9.9",
+    "wrangler": "4.169.1",
+    "miniflare": "5.20261127.1-beta",
+    "vite": "8.4.0",
+    "vitest": "4.1.12",
+    "esbuild": "0.28.2",
+    "undici": "7.30.2",
+    "ws": "8.21.0",
+    "sharp": "0.35.5"
+  },
+  "qa004ScopeCompleted": {
+    "D19": "Fixed (16-field computeLockedSetupHash including TP2/TP3/mode/marginUsd/feeRate/slippage/setupTimestamp, marginUsdMismatch + feesMismatch checks, reviewId-bound async preview matching, Confirm button lock on loadingPreview/previewError, explicit staleConsentAccepted gate, 3 server regression tests + React RTL regression)",
+    "D16": "Fixed (Atomic restore of activePaneId + primarySymbol + timeframe in App.tsx/TerminalPage.tsx, pendingInternalSyncRef race fix in MultiChartGrid.tsx, strict sanitizeSymbol in multichart-state.ts, React RTL mount test + full page.reload() Chromium test)",
+    "D13": "Fixed (Standardized Node 22 via .nvmrc/engines/CI, upgraded wrangler@^4.169.1 / miniflare 5, npm audit --omit=dev = 0, full npm audit = 0)",
+    "D14": "Partial / Handoff Ready (Version guard 14/14, clean reproducible lockfile build, explicit source-vs-packaging manifest and Drive archive; GitHub main commit/tag awaits authorized maintainer)",
+    "D12": "Completed Evidence + Real Defects Fixed (35-row 5-viewport Playwright matrix + 2 real defects fixed: hidden mobile dock in <=500px height landscape/soft-kb viewports, and header layout overflow at 640-1023px clipping Wallet/Start Bot/balance; real physical iOS/Android hardware access limitation noted)",
+    "Section7": "Passed (npm ci, typecheck, build, 59/59 D1 migrations on Wrangler 4.169.1, 47/47 test files / 234/234 tests passed, live Wrangler 4 HTTP smoke + PAPER D19/D22 + Playwright reload E2E passed)"
+  },
+  "sourceChangedAndAddedFiles": [
+    ".nvmrc",
+    ".github/workflows/android-apk.yml",
+    ".github/workflows/deploy.yml",
+    "package.json",
+    "package-lock.json",
+    "apps/web/package.json",
+    "apps/worker/package.json",
+    "apps/worker/src/engine/executor.ts",
+    "apps/worker/src/routes/trading.ts",
+    "apps/worker/src/__tests__/helpers/miniflare.ts",
+    "apps/worker/src/__tests__/qa004-d19-lock.test.ts",
+    "apps/worker/src/__tests__/qa003-fixes.test.ts",
+    "apps/worker/src/__tests__/* (40 additional worker test files migrated to createTestMiniflare for Miniflare 5 compatibility)",
+    "apps/web/src/App.tsx",
+    "apps/web/src/index.css",
+    "apps/web/src/components/ConfirmTradeSheet.tsx",
+    "apps/web/src/components/Layout.tsx",
+    "apps/web/src/components/tv/MultiChartGrid.tsx",
+    "apps/web/src/lib/multichart-state.ts",
+    "apps/web/src/pages/RadarLabPage.tsx",
+    "apps/web/src/pages/TerminalPage.tsx",
+    "apps/web/src/__tests__/qa004-d16-d19-react.test.tsx",
+    "DEV-WORKLOG.md",
+    "RELEASE-MANIFEST-QA004.json"
+  ],
+  "packagingOnlyArtifacts": [
+    "apps/web/dist/* (Vite 8 compiled production web bundle; excluded from source zip except when explicitly packaged)",
+    "apps/android/app/src/main/assets/public/* (86 compiled web assets synced by scripts/build-android.mjs for Android Studio package)",
+    "apps/web/public/downloads/dollarino-extension*.zip (built by scripts/build-extensions.mjs; source under apps/extension/* unchanged)"
+  ],
+  "extensionZipsSha256": {
+    "dollarino-extension-chrome-v11.7.2.zip": {
+      "bytes": 423666,
+      "sha256": "b6e1cf6f973778ba6a64dc62341894bc7141e45ac216a159fb5faacd909600c4"
+    },
+    "dollarino-extension-edge-v11.7.2.zip": {
+      "bytes": 423675,
+      "sha256": "e48b86f13ecfffcb3a00bb8cf320b45855341fbcf8073be9ee49012b645c91de"
+    },
+    "dollarino-extension-firefox-v11.7.2.zip": {
+      "bytes": 423743,
+      "sha256": "3de1bf83902f4b97660f51828959449e404e0f69a73e4152a881afc1703ed3f5"
+    }
+  }
+}

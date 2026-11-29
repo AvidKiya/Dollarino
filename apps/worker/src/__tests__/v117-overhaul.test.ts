@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { buildProfitCardSvg, renderProfitCardPng } from '../cards/renderer.js';
@@ -13,7 +13,7 @@ import { handleTelegramUpdate } from '../telegram/handler.js';
 import { calcPctFromPrice, calcPriceFromPct, calcRoePct } from '@dollarino/core';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -40,7 +40,7 @@ function makeEnv(): Env {
 
 describe('Dollarino V11.7 Overhaul: Safe Defaults, Unified Multi-Source Cards (16:9 & 9:16), Settings, Telegram & Admin Audit', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-v117-overhaul-db' },
@@ -125,9 +125,9 @@ describe('Dollarino V11.7 Overhaul: Safe Defaults, Unified Multi-Source Cards (1
     const env = makeEnv();
     await db
       .prepare(
-        `INSERT INTO users (id, email, username, password_hash, role, phone_verified, telegram_id, ui_mode)
-         VALUES ('usr_v117_cards', 'v117cards@example.com', 'CardPro', 'hash_117', 'user', 1, '7117001', 'pro'),
-                ('usr_v117_owner', 'owner117@dollarino.app', 'Owner117', 'hash_117', 'owner', 1, '944021185', 'pro')`
+        `INSERT INTO users (id, email, username, password_hash, role, phone_verified, telegram_id, ui_mode, totp_enabled)
+         VALUES ('usr_v117_cards', 'v117cards@example.com', 'CardPro', 'hash_117', 'user', 1, '7117001', 'pro', 0),
+                ('usr_v117_owner', 'owner117@dollarino.app', 'Owner117', 'hash_117', 'owner', 1, '944021185', 'pro', 1)`
       )
       .run();
     await ensureUserDefaults(db, 'usr_v117_cards');
@@ -418,8 +418,8 @@ describe('Dollarino V11.7 Overhaul: Safe Defaults, Unified Multi-Source Cards (1
     const adminId = 'usr_admin_oauth_117';
     await db
       .prepare(
-        `INSERT INTO users (id, email, username, password_hash, role, telegram_id, risk_terms_accepted_at)
-         VALUES (?, 'owner-oauth117@dollarino.app', 'OwnerOauth117', 'hash_owner', 'owner', '944021189', datetime('now'))`
+        `INSERT INTO users (id, email, username, password_hash, role, telegram_id, risk_terms_accepted_at, totp_enabled)
+         VALUES (?, 'owner-oauth117@dollarino.app', 'OwnerOauth117', 'hash_owner', 'owner', '944021189', datetime('now'), 1)`
       )
       .bind(adminId)
       .run();

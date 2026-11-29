@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { signJwt } from '../crypto.js';
 import type { Env } from '../env.js';
@@ -19,7 +19,7 @@ import {
 } from '../telegram/publisher.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 let tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
 
@@ -44,7 +44,7 @@ function makeEnv(): Env {
 
 describe('Official DOLLARINO 1+7+1 Ecosystem (Bot + Main + 7 Channels/Group)', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-official-171-db' },
@@ -66,10 +66,10 @@ describe('Official DOLLARINO 1+7+1 Ecosystem (Bot + Main + 7 Channels/Group)', (
       .prepare(
         `INSERT OR REPLACE INTO users (
           id, email, password_hash, username, display_name, role, telegram_id, telegram_username,
-          phone_number, phone_verified, profile_completed, must_change_credentials
+          phone_number, phone_verified, profile_completed, must_change_credentials, totp_enabled
         ) VALUES
-        ('usr_owner_171', 'owner@dollarino.test', 'test-hash-owner-171', 'owner171', 'Owner 171', 'owner', '944021185', 'owner171', '+989120000001', 1, 1, 0),
-        ('usr_trader_171', 'trader@dollarino.test', 'test-hash-trader-171', 'trader171', 'Trader 171', 'user', '777888999', 'trader171', '+989120000002', 1, 1, 0)`
+        ('usr_owner_171', 'owner@dollarino.test', 'test-hash-owner-171', 'owner171', 'Owner 171', 'owner', '944021185', 'owner171', '+989120000001', 1, 1, 0, 1),
+        ('usr_trader_171', 'trader@dollarino.test', 'test-hash-trader-171', 'trader171', 'Trader 171', 'user', '777888999', 'trader171', '+989120000002', 1, 1, 0, 0)`
       )
       .run();
 

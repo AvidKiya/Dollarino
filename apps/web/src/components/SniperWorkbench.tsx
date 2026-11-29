@@ -492,7 +492,16 @@ export function SniperWorkbench({
     try {
       const res = await apiFetch<{ ok: boolean; tradeId?: string; reason?: string }>('/api/trading/sniper/buy-candidate', {
         method: 'POST',
-        body: JSON.stringify({ candidate: cand }),
+        body: JSON.stringify({
+          candidateId: cand.candidateId,
+          candidate: {
+            candidateId: cand.candidateId,
+            chainId: cand.chainId,
+            tokenAddress: cand.tokenAddress,
+            pairAddress: cand.pairAddress,
+            priceUsd: cand.priceUsd,
+          },
+        }),
       });
       if (res.ok) {
         pushFloatingToast(
@@ -510,6 +519,12 @@ export function SniperWorkbench({
         } else if (err.status === 403) {
           onRequireOnboardingGate?.();
           window.dispatchEvent(new CustomEvent('dollarino:require-risk-terms'));
+        } else if (
+          err.code === 'STALE_CANDIDATE' ||
+          err.code === 'UNKNOWN_OR_EXPIRED_CANDIDATE' ||
+          err.code === 'STALE_QUOTE'
+        ) {
+          void handleScanNow(false);
         }
       }
       pushFloatingToast(

@@ -1,8 +1,8 @@
 import {
-  computeDynamicRecommendedSettings,
+  calcPriceFromPct,
   evaluateRiskGates,
+  priceDecimalsFor,
   quantizeDown,
-  resolveEffectiveBotCapital,
   type BotConfig,
   type Direction,
   type DirectionMode,
@@ -13,6 +13,7 @@ import {
   type Timeframe,
   type TradingMode,
 } from '@dollarino/core';
+import { resolveUserCapitalSummary, type UserCapitalSummary } from '../services/capital-budget.js';
 import { callBYOAI, resolveAIEnsemble } from '../ai/providers.js';
 import { decryptVaultJson, randomId } from '../crypto.js';
 import type { Env } from '../env.js';
@@ -34,8 +35,10 @@ import {
   recordPaperWalletLedger,
   runWithUserExecutionLock,
 } from '../services/paper-wallet.js';
-import { isPaperCopyPositionRow, isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
+import { isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
 import { checkPreTradeOnboardingGate } from './onboarding-gate.js';
+
+export { resolveUserCapitalSummary, type UserCapitalSummary };
 
 export interface UserBotConfigRow {
   user_id: string;
@@ -131,19 +134,19 @@ export function rowToBotConfig(r: UserBotConfigRow): BotConfig {
     strategyKey: r.strategy_key,
     entryTimeframe: r.entry_timeframe,
     higherTimeframe: r.higher_timeframe,
-    marginPct: r.margin_pct,
+    marginPct: Number.isFinite(Number(r.margin_pct)) ? Number(r.margin_pct) : 10,
     useSignalLeverage: Boolean(r.use_signal_leverage),
-    maxLeverage: r.max_leverage,
-    tp1ClosePct: r.tp1_close_pct,
-    tp2ClosePct: r.tp2_close_pct,
-    tp3ClosePct: r.tp3_close_pct,
+    maxLeverage: Number.isFinite(Number(r.max_leverage)) ? Number(r.max_leverage) : 5,
+    tp1ClosePct: Number.isFinite(Number(r.tp1_close_pct)) ? Number(r.tp1_close_pct) : 40,
+    tp2ClosePct: Number.isFinite(Number(r.tp2_close_pct)) ? Number(r.tp2_close_pct) : 35,
+    tp3ClosePct: Number.isFinite(Number(r.tp3_close_pct)) ? Number(r.tp3_close_pct) : 25,
     autoBreakevenOnTp1: Boolean(r.auto_breakeven_on_tp1),
     moveSlToTp1OnTp2: Boolean(r.move_sl_to_tp1_on_tp2),
     trailingStopEnabled: Boolean(r.trailing_stop_enabled ?? 1),
-    trailingStopPct: r.trailing_stop_pct ?? 1.2,
+    trailingStopPct: Number.isFinite(Number(r.trailing_stop_pct)) ? Number(r.trailing_stop_pct) : 1.2,
     trailAfterTp1: Boolean(r.trail_after_tp1 ?? 1),
-    dailyMaxLossPct: r.daily_max_loss_pct,
-    maxOpenPositions: r.max_open_positions,
+    dailyMaxLossPct: Number.isFinite(Number(r.daily_max_loss_pct)) ? Number(r.daily_max_loss_pct) : 5,
+    maxOpenPositions: Number.isFinite(Number(r.max_open_positions)) ? Number(r.max_open_positions) : 5,
     blockWeekends: Boolean(r.block_weekends),
     macroBlackout: Boolean(r.macro_blackout),
     aiGateEnabled: Boolean(r.ai_gate_enabled),
@@ -416,15 +419,20 @@ async function executeSignalForUserLocked(
     adapter.getTickerPrice(signal.symbol),
   ]);
 
-  const usedBotMarginUsd = Math.max(0, Number(openStatsRow?.used_margin ?? 0));
-  const walletFreeUsd = Math.max(0, Number(bal.free) || 0);
-  const walletTotalUsd = Math.max(walletFreeUsd + usedBotMarginUsd, Number(bal.total) || 0);
-  const capRes = resolveEffectiveBotCapital({
-    walletBalanceUsd: walletTotalUsd,
-    budgetMode: cfgRow.bot_budget_mode,
-    budgetUsd: cfgRow.bot_budget_usd,
-    budgetPct: cfgRow.bot_budget_pct,
-  });
+  const capSummary = await resolveUserCapitalSummary(
+    env.DB,
+    userId,
+    {
+      trading_mode: effectiveMode,
+      bot_budget_mode: cfgRow.bot_budget_mode,
+      bot_budget_usd: cfgRow.bot_budget_usd,
+      bot_budget_pct: cfgRow.bot_budget_pct,
+      paper_balance: cfgRow.paper_balance,
+      risk_profile_json: cfgRow.risk_profile_json,
+    },
+    bal
+  );
+  const unreservedFreeUsd = Math.max(0, (Number(bal.free) || 0) - capSummary.pendingReservedUsd);
 
   const sigPxNum = Number(signal.price);
   const livePxNum = Number(livePrice);
@@ -449,17 +457,129 @@ async function executeSignalForUserLocked(
     options?.strategyKey === 'manual_limit' ||
     options?.strategyKey === 'manual_signal'
   );
+
+  // PT-03 & PT-04 Hard Guard: enforce persisted MyAI directionMode, ambiguity block, TP split & PERCENT SL re-anchoring
+  const effectiveStrategyKey = options?.strategyKey ?? cfgRow.strategy_key;
+  let myAiPercentSlPct: number | undefined;
+  let myAiPercentTp1Pct: number | undefined;
+  let myAiRiskMode: 'PERCENT' | 'ATR' | undefined = signal.riskMode;
+  if (effectiveStrategyKey === 'my_custom_ai' && !isManualOrder) {
+    const aiAgent = await env.DB.prepare(
+      `SELECT system_rules_json FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+    )
+      .bind(userId)
+      .first<{ system_rules_json: string | null }>()
+      .catch(() => null);
+
+    if (aiAgent?.system_rules_json) {
+      try {
+        const parsedRules = JSON.parse(aiAgent.system_rules_json) as {
+          directionMode?: string;
+          needsClarification?: boolean;
+          clarificationQuestion?: string | null;
+          riskMode?: 'PERCENT' | 'ATR';
+          stopLossPct?: number;
+          takeProfitPct?: number;
+          tp1ClosePct?: number;
+          tp2ClosePct?: number;
+          tp3ClosePct?: number;
+        };
+        if (parsedRules.needsClarification) {
+          const rawQ = parsedRules.clarificationQuestion || 'قوانین هوش مصنوعی شخصی هنوز شفاف‌سازی نشده است.';
+          const msg = rawQ.startsWith('MY_AI_NEEDS_CLARIFICATION') ? rawQ : `MY_AI_NEEDS_CLARIFICATION: ${rawQ}`;
+          await logAudit(env.DB, userId, 'RISK', 'WARN', `Signal rejected: ${msg}`, signal.symbol);
+          return { ok: false, error: msg };
+        }
+        const aiDir = parsedRules.directionMode;
+        if (aiDir === 'LONG_ONLY' || aiDir === 'SHORT_ONLY') {
+          if (botConfig.directionMode !== 'BOTH' && botConfig.directionMode !== aiDir) {
+            const msg = `DIRECTION_CONFLICT: تضاد جهت بین MyAI (${aiDir}) و تنظیمات ربات (${botConfig.directionMode})`;
+            await logAudit(env.DB, userId, 'RISK', 'WARN', `Signal rejected: ${msg}`, signal.symbol);
+            return { ok: false, error: msg };
+          }
+          botConfig.directionMode = aiDir;
+        }
+        if (parsedRules.riskMode === 'PERCENT' || parsedRules.riskMode === 'ATR') {
+          myAiRiskMode = signal.riskMode ?? parsedRules.riskMode;
+        }
+        if (typeof parsedRules.stopLossPct === 'number' && parsedRules.stopLossPct > 0) {
+          myAiPercentSlPct = parsedRules.stopLossPct;
+        }
+        if (typeof parsedRules.takeProfitPct === 'number' && parsedRules.takeProfitPct > 0) {
+          myAiPercentTp1Pct = parsedRules.takeProfitPct;
+        }
+        const c1 = Number(parsedRules.tp1ClosePct);
+        const c2 = Number(parsedRules.tp2ClosePct);
+        const c3 = Number(parsedRules.tp3ClosePct);
+        if (
+          Number.isFinite(c1) &&
+          Number.isFinite(c2) &&
+          Number.isFinite(c3) &&
+          c1 >= 10 &&
+          c2 >= 0 &&
+          c3 >= 0 &&
+          Math.abs(c1 + c2 + c3 - 100) <= 0.1
+        ) {
+          botConfig.tp1ClosePct = Math.round(c1);
+          botConfig.tp2ClosePct = Math.round(c2);
+          botConfig.tp3ClosePct = 100 - botConfig.tp1ClosePct - botConfig.tp2ClosePct;
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+  }
+
+  if (Array.isArray(signal.tpClosePcts) && signal.tpClosePcts.length === 3) {
+    const [s1, s2, s3] = signal.tpClosePcts.map(Number);
+    if (Number.isFinite(s1) && Number.isFinite(s2) && Number.isFinite(s3) && Math.abs(s1! + s2! + s3! - 100) <= 0.1) {
+      botConfig.tp1ClosePct = Math.round(s1!);
+      botConfig.tp2ClosePct = Math.round(s2!);
+      botConfig.tp3ClosePct = 100 - botConfig.tp1ClosePct - botConfig.tp2ClosePct;
+    }
+  }
+
+  // Re-anchor SL and TP levels on live entry price when PERCENT mode is active and price drifted/gapped
+  const activeSlPct = Number(signal.slPct ?? myAiPercentSlPct ?? 0);
+  if (
+    myAiRiskMode === 'PERCENT' &&
+    activeSlPct > 0 &&
+    useLivePx &&
+    Number.isFinite(livePxNum) &&
+    livePxNum > 0 &&
+    Math.abs(livePxNum - sigPxNum) > 0
+  ) {
+    const dec = priceDecimalsFor(livePxNum);
+    const reSl = calcPriceFromPct({ entryPrice: livePxNum, side: signal.direction, kind: 'SL', pct: activeSlPct });
+    if (reSl) effectiveSignal.stopLoss = reSl.toFixed(dec);
+    const p1 = Number(signal.tp1Pct ?? myAiPercentTp1Pct ?? 0);
+    if (p1 > 0) {
+      const reTp1 = calcPriceFromPct({ entryPrice: livePxNum, side: signal.direction, kind: 'TP', pct: p1 });
+      if (reTp1) effectiveSignal.tp1 = reTp1.toFixed(dec);
+      const p2 = Number(signal.tp2Pct ?? 0);
+      if (p2 > 0 && effectiveSignal.tp2) {
+        const reTp2 = calcPriceFromPct({ entryPrice: livePxNum, side: signal.direction, kind: 'TP', pct: p2 });
+        if (reTp2) effectiveSignal.tp2 = reTp2.toFixed(dec);
+      }
+      const p3 = Number(signal.tp3Pct ?? 0);
+      if (p3 > 0 && effectiveSignal.tp3) {
+        const reTp3 = calcPriceFromPct({ entryPrice: livePxNum, side: signal.direction, kind: 'TP', pct: p3 });
+        if (reTp3) effectiveSignal.tp3 = reTp3.toFixed(dec);
+      }
+    }
+  }
+
   const decision = evaluateRiskGates({
     botState: options?.forceBypassState ? 'RUNNING_PAPER' : cfgRow.bot_state,
     config: botConfig,
     signal: effectiveSignal,
-    availableBalance: bal.free,
-    equity: bal.total,
+    availableBalance: String(unreservedFreeUsd),
+    equity: String(capSummary.walletTotalUsd > 0 ? capSummary.walletTotalUsd : bal.total),
     todayRealizedPnl: String(todayPnlRow?.pnl ?? 0),
     openPositionsCount: openStatsRow?.cnt ?? 0,
     instrument: spec,
-    effectiveCapitalUsd: capRes.effectiveCapitalUsd,
-    usedBotMarginUsd,
+    effectiveCapitalUsd: capSummary.effectiveCapitalUsd,
+    usedBotMarginUsd: capSummary.usedMarginUsd,
     manualConfirmed: isManualOrder,
   });
 
@@ -716,9 +836,9 @@ async function executeSignalForUserLocked(
       tp1: effectiveSignal.tp1,
       tp2: effectiveSignal.tp2,
       tp3: effectiveSignal.tp3,
-      tp1Pct: cfgRow.tp1_close_pct,
-      tp2Pct: cfgRow.tp2_close_pct,
-      tp3Pct: cfgRow.tp3_close_pct,
+      tp1Pct: botConfig.tp1ClosePct,
+      tp2Pct: botConfig.tp2ClosePct,
+      tp3Pct: botConfig.tp3ClosePct,
       engineKey: options?.strategyKey ?? cfgRow.strategy_key,
       engineLabel: effectiveSignal.engineLabel,
     })
@@ -799,67 +919,68 @@ export async function reconcileOpenPositionsForUser(
 
   let processed = 0;
 
-  // 0. Check pending LIMIT orders matching the current trading mode (skip D1 query when caller knows none exist)
-  if (opts?.checkPendingOrders !== false) {
-    const pendingRows = await env.DB.prepare(
-      `SELECT * FROM pending_orders WHERE user_id = ? AND status = 'PENDING' AND mode = ?`
-    ).bind(userId, cfg.trading_mode).all<{
-      id: string;
-      symbol: string;
-      direction: Direction;
-      price: string;
-      leverage: number;
-      stop_loss: string;
-      tp1: string;
-      tp2: string | null;
-      tp3: string | null;
-      strategy_key: string;
-      market_type?: MarketType | null;
-      margin_pct?: number | null;
-    }>();
-
-    for (const po of pendingRows.results) {
-      const { adapter } = await resolveUserExchangeAdapter(env, userId, cfg.trading_mode === 'PAPER' ? 'paper' : undefined);
-      const livePx = Number(await adapter.getTickerPrice(po.symbol));
-      const target = Number(po.price);
-      if (!Number.isFinite(livePx) || livePx <= 0 || !Number.isFinite(target) || target <= 0) continue;
-      const filled = po.direction === 'LONG' ? livePx <= target : livePx >= target;
-      if (filled) {
-        const fillUpd = await env.DB.prepare(`UPDATE pending_orders SET status = 'FILLED' WHERE id = ? AND status = 'PENDING'`).bind(po.id).run();
-        if (!fillUpd.meta?.changes || fillUpd.meta.changes < 1) continue;
-        const fillRes = await executeSignalForUser(
-          env,
-          userId,
-          {
-            symbol: po.symbol,
-            direction: po.direction,
-            timeframe: cfg.entry_timeframe,
-            price: po.price,
-            stopLoss: po.stop_loss,
-            leverage: po.leverage,
-            tp1: po.tp1,
-            tp2: po.tp2 ?? undefined,
-            tp3: po.tp3 ?? undefined,
-          },
-          {
-            forceBypassState: true,
-            manualConfirmed: true,
-            strategyKey: po.strategy_key || 'manual_limit',
-            marketType: (po.market_type === 'SPOT' || po.market_type === 'FUTURES' ? po.market_type : null) ?? cfg.market_type ?? 'FUTURES',
-            marginPctOverride: po.margin_pct && Number(po.margin_pct) > 0 ? Number(po.margin_pct) : undefined,
-          }
-        );
-        if (!fillRes.ok) {
-          await env.DB.prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ?`).bind(po.id).run().catch(() => {});
-          await logAudit(env.DB, userId, 'ORDER', 'WARN', `Limit order ${po.symbol} triggered at $${livePx} but rejected: ${fillRes.error || 'risk guard'}`, po.symbol);
-        }
-        processed++;
-      }
-    }
-  }
-
   processed += await runWithUserExecutionLock(userId, async () => {
     let lockProcessed = 0;
+
+    // 0. Check pending LIMIT orders atomically inside user execution lock
+    if (opts?.checkPendingOrders !== false) {
+      const pendingRows = await env.DB.prepare(
+        `SELECT * FROM pending_orders WHERE user_id = ? AND status = 'PENDING' AND mode = ?`
+      ).bind(userId, cfg.trading_mode).all<{
+        id: string;
+        symbol: string;
+        direction: Direction;
+        price: string;
+        leverage: number;
+        stop_loss: string;
+        tp1: string;
+        tp2: string | null;
+        tp3: string | null;
+        strategy_key: string;
+        market_type?: MarketType | null;
+        margin_pct?: number | null;
+      }>();
+
+      for (const po of pendingRows.results) {
+        const { adapter } = await resolveUserExchangeAdapter(env, userId, cfg.trading_mode === 'PAPER' ? 'paper' : undefined);
+        const livePx = Number(await adapter.getTickerPrice(po.symbol));
+        const target = Number(po.price);
+        if (!Number.isFinite(livePx) || livePx <= 0 || !Number.isFinite(target) || target <= 0) continue;
+        const filled = po.direction === 'LONG' ? livePx <= target : livePx >= target;
+        if (filled) {
+          const fillUpd = await env.DB.prepare(`UPDATE pending_orders SET status = 'FILLED' WHERE id = ? AND status = 'PENDING'`).bind(po.id).run();
+          if (!fillUpd.meta?.changes || fillUpd.meta.changes < 1) continue;
+          const fillRes = await executeSignalForUserLocked(
+            env,
+            userId,
+            {
+              symbol: po.symbol,
+              direction: po.direction,
+              timeframe: cfg.entry_timeframe,
+              price: po.price,
+              stopLoss: po.stop_loss,
+              leverage: po.leverage,
+              tp1: po.tp1,
+              tp2: po.tp2 ?? undefined,
+              tp3: po.tp3 ?? undefined,
+            },
+            {
+              forceBypassState: true,
+              manualConfirmed: true,
+              strategyKey: po.strategy_key || 'manual_limit',
+              marketType: (po.market_type === 'SPOT' || po.market_type === 'FUTURES' ? po.market_type : null) ?? cfg.market_type ?? 'FUTURES',
+              marginPctOverride: po.margin_pct && Number(po.margin_pct) > 0 ? Number(po.margin_pct) : undefined,
+            }
+          );
+          if (!fillRes.ok) {
+            await env.DB.prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ?`).bind(po.id).run().catch(() => {});
+            await logAudit(env.DB, userId, 'ORDER', 'WARN', `Limit order ${po.symbol} triggered at $${livePx} but rejected: ${fillRes.error || 'risk guard'}`, po.symbol);
+          }
+          lockProcessed++;
+        }
+      }
+    }
+
     const openTrades = await env.DB.prepare(
       `SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN'`
     ).bind(userId).all<OpenTradeRow>();
@@ -1295,114 +1416,3 @@ export async function reconcileOpenPositionsForUser(
   return processed;
 }
 
-export interface UserCapitalSummary {
-  walletTotalUsd: number;
-  walletFreeUsd: number;
-  budgetMode: 'FULL_BALANCE' | 'FIXED_USD' | 'PERCENT_OF_BALANCE';
-  budgetUsd: number;
-  budgetPct: number;
-  effectiveCapitalUsd: number;
-  usedMarginUsd: number;
-  remainingBudgetUsd: number;
-  isCapped: boolean;
-  recommended: ReturnType<typeof computeDynamicRecommendedSettings>;
-}
-
-export async function resolveUserCapitalSummary(
-  db: D1Database,
-  userId: string,
-  cfg: Pick<UserBotConfigRow, 'trading_mode' | 'bot_budget_mode' | 'bot_budget_usd' | 'bot_budget_pct' | 'paper_balance' | 'risk_profile_json'> | null,
-  balance?: { free?: string | number; total?: string | number } | null,
-  prefetched?: { usedTradesMarginUsd?: number; usedSniperUsd?: number }
-): Promise<UserCapitalSummary> {
-  const mode = cfg?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
-  let usedTrades = prefetched?.usedTradesMarginUsd;
-  let usedDexOrCopy = prefetched?.usedSniperUsd;
-
-  if (usedTrades === undefined || usedDexOrCopy === undefined) {
-    const [openMarginRow, openDexRows, openCopyRows] = await Promise.all([
-      usedTrades === undefined
-        ? db
-            .prepare(
-              `SELECT COALESCE(SUM(CAST(margin_used AS REAL) * (CAST(remaining_quantity AS REAL) / MAX(1e-9, CAST(initial_quantity AS REAL)))), 0) AS used_margin
-               FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
-            )
-            .bind(userId, mode)
-            .first<{ used_margin: number }>()
-            .catch(() => ({ used_margin: 0 }))
-        : Promise.resolve({ used_margin: usedTrades }),
-      usedDexOrCopy === undefined
-        ? db
-            .prepare(`SELECT amount_usd, tx_hash, note FROM dex_trades WHERE user_id = ? AND status = 'OPEN'`)
-            .bind(userId)
-            .all<{ amount_usd: number; tx_hash: string | null; note: string | null }>()
-            .catch(() => ({ results: [] }))
-        : Promise.resolve({ results: [] }),
-      usedDexOrCopy === undefined
-        ? db
-            .prepare(`SELECT margin_usd, remaining_pct, execution_mode, tx_hash FROM copy_positions_v2 WHERE user_id = ? AND status = 'OPEN'`)
-            .bind(userId)
-            .all<{ margin_usd: number; remaining_pct: number; execution_mode: string; tx_hash: string | null }>()
-            .catch(() => ({ results: [] }))
-        : Promise.resolve({ results: [] }),
-    ]);
-
-    usedTrades = Math.max(0, Number(openMarginRow?.used_margin ?? 0));
-    if (usedDexOrCopy === undefined) {
-      let dexSum = 0;
-      for (const d of openDexRows.results || []) {
-        const isPaper = isPaperDexTradeRow(d);
-        if ((mode === 'PAPER' && isPaper) || (mode === 'LIVE' && !isPaper)) {
-          dexSum += Math.max(0, Number(d.amount_usd || 0));
-        }
-      }
-      for (const cp of openCopyRows.results || []) {
-        const isPaper = isPaperCopyPositionRow(cp);
-        if ((mode === 'PAPER' && isPaper) || (mode === 'LIVE' && !isPaper)) {
-          const remRatio = Math.max(0, Math.min(100, Number(cp.remaining_pct ?? 100))) / 100;
-          dexSum += Math.max(0, Number(cp.margin_usd || 0) * remRatio);
-        }
-      }
-      usedDexOrCopy = dexSum;
-    }
-  }
-
-  const usedMarginUsd = round2(Math.max(0, usedTrades) + Math.max(0, usedDexOrCopy ?? 0));
-
-  const fallbackFree = mode === 'LIVE' ? 0 : (Number(cfg?.paper_balance ?? 10000) || 10000);
-  const hasExplicitFree = balance?.free !== undefined && balance?.free !== null;
-  const walletFreeUsd = round2(Math.max(0, Number(hasExplicitFree ? balance!.free : fallbackFree) || 0));
-  const computedTotal = round2(walletFreeUsd + usedMarginUsd);
-  const explicitTotal = Number(balance?.total ?? 0);
-  const walletTotalUsd = round2(explicitTotal > 0 ? Math.max(computedTotal, explicitTotal) : computedTotal);
-
-  const cap = resolveEffectiveBotCapital({
-    walletBalanceUsd: walletTotalUsd,
-    budgetMode: cfg?.bot_budget_mode,
-    budgetUsd: cfg?.bot_budget_usd,
-    budgetPct: cfg?.bot_budget_pct,
-  });
-
-  let preset: 'conservative' | 'balanced' | 'aggressive' = 'balanced';
-  try {
-    if (cfg?.risk_profile_json) {
-      const rp = JSON.parse(cfg.risk_profile_json) as { preset?: string };
-      if (rp.preset === 'conservative' || rp.preset === 'aggressive') preset = rp.preset;
-    }
-  } catch { /* balanced */ }
-
-  const remainingBudgetUsd = round2(Math.max(0, Math.min(walletFreeUsd, cap.effectiveCapitalUsd - usedMarginUsd)));
-
-  return {
-    walletTotalUsd,
-    walletFreeUsd,
-    budgetMode: cap.budgetMode,
-    budgetUsd: Math.max(0, Number(cfg?.bot_budget_usd ?? 0)),
-    budgetPct: Math.max(5, Math.min(100, Number(cfg?.bot_budget_pct ?? 100))),
-    effectiveCapitalUsd: round2(cap.effectiveCapitalUsd),
-    usedMarginUsd,
-    remainingBudgetUsd,
-    isCapped: cap.isCapped,
-    recommended: computeDynamicRecommendedSettings(cap.effectiveCapitalUsd, preset),
-  };
-}

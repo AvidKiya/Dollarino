@@ -3,14 +3,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runTokenRugAndSafetyScan } from '../dex/smart-copy.js';
 import type { Env } from '../env.js';
 import worker from '../index.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -70,7 +70,7 @@ async function issueUserToken(env: Env, userId: string, tgId: string): Promise<s
 }
 
 beforeAll(async () => {
-  mf = new Miniflare({
+  mf = createTestMiniflare({
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } }',
     d1Databases: { DB: 'test-tw-redesign-db' },

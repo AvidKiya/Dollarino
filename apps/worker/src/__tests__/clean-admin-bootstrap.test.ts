@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { generateTotpCodeAt } from '../crypto.js';
 import type { Env } from '../env.js';
@@ -11,7 +11,7 @@ import worker from '../index.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 
 function makeCleanEnv(): Env {
@@ -26,6 +26,7 @@ function makeCleanEnv(): Env {
     } as unknown as DurableObjectNamespace,
     SESSION_JWT_SECRET: 'clean-bootstrap-test-jwt-secret-key-99',
     MASTER_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    ADMIN_BOOTSTRAP_SECRET: 'clean-bootstrap-dedicated-secret-2026',
     ALLOW_LIVE_TRADING: 'true',
     PUBLIC_WEB_URL: 'https://dollarino.test',
   };
@@ -34,7 +35,7 @@ function makeCleanEnv(): Env {
 
 describe('Clean-Slate Bootstrap (Zero Default Creds, One-Time Setup Token), Auth Toggles & JWT/Password Hardening', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-clean-bootstrap-db' },
@@ -288,12 +289,23 @@ describe('Clean-Slate Bootstrap (Zero Default Creds, One-Time Setup Token), Auth
     );
     expect(unauthBootstrap.status).toBe(403);
 
-    // Issue single-use cryptographic bootstrap setup token via server secret
-    const issueRes = await worker.fetch(
+    // JWT / Encryption secrets MUST NOT authorize bootstrap-token/issue (D01 / D14)
+    const jwtSecretIssue = await worker.fetch(
       new Request('https://dollarino.test/api/auth/bootstrap-token/issue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bootstrapSecret: env.SESSION_JWT_SECRET }),
+      }),
+      env
+    );
+    expect(jwtSecretIssue.status).toBe(403);
+
+    // Issue single-use cryptographic bootstrap setup token via dedicated ADMIN_BOOTSTRAP_SECRET
+    const issueRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-token/issue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bootstrapSecret: env.ADMIN_BOOTSTRAP_SECRET }),
       }),
       env
     );

@@ -120,7 +120,9 @@ const SETUP_BYPASS_PATHS = new Set([
   '/api/auth/session',
   '/api/auth/logout',
   '/api/auth/check-username',
+  '/api/auth/2fa/status',
   '/api/auth/2fa/setup',
+  '/api/auth/2fa/enable',
   '/api/auth/complete-admin-setup',
   '/api/auth/ui-preferences',
 ]);
@@ -410,7 +412,7 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
   }
 
   const row = await c.env.DB.prepare(
-    'SELECT id, email, username, role, is_blocked, telegram_id, COALESCE(must_change_credentials, 0) as must_change_credentials, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?'
+    'SELECT id, email, username, role, is_blocked, telegram_id, COALESCE(must_change_credentials, 0) as must_change_credentials, COALESCE(totp_enabled, 0) as totp_enabled, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?'
   ).bind(payload.sub).first<{
     id: string;
     email: string;
@@ -419,6 +421,7 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
     is_blocked: number;
     telegram_id: string | null;
     must_change_credentials: number;
+    totp_enabled: number;
     token_version: number;
   }>();
 
@@ -451,6 +454,7 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
     role: (row.role as AuthUser['role']) || 'user',
     telegramId: row.telegram_id,
     mustChangeCredentials: mustChange,
+    totpEnabled: Number(row.totp_enabled ?? 0) === 1,
     authMethod: 'jwt',
   };
   if (!userMap) {
@@ -980,11 +984,10 @@ authRoutes.post('/bootstrap-token/issue', async (c) => {
     .json<{ bootstrapSecret?: string; secret?: string; ttlMinutes?: number }>()
     .catch(() => ({} as { bootstrapSecret?: string; secret?: string; ttlMinutes?: number }));
   const headerSecret = (c.req.header('X-Bootstrap-Secret') || body.bootstrapSecret || body.secret || '').trim();
-  const validSecrets = [c.env.ADMIN_BOOTSTRAP_SECRET, c.env.SESSION_JWT_SECRET, c.env.MASTER_ENCRYPTION_KEY]
-    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-  const secretAuthorized = Boolean(headerSecret && validSecrets.some((s) => timingSafeEqualStr(headerSecret, s.trim())));
+  const bootstrapSecret = (c.env.ADMIN_BOOTSTRAP_SECRET || '').trim();
+  const secretAuthorized = Boolean(headerSecret && bootstrapSecret && timingSafeEqualStr(headerSecret, bootstrapSecret));
   if (!secretAuthorized) {
-    return c.json({ error: 'Valid bootstrap secret is required' }, 403);
+    return c.json({ error: 'Valid ADMIN_BOOTSTRAP_SECRET is required' }, 403);
   }
 
   const ownerRow = await c.env.DB.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).first<{ id: string }>().catch(() => null);
@@ -1039,14 +1042,13 @@ authRoutes.post('/bootstrap-owner', async (c) => {
 
   const rawOneTimeToken = (body.setupToken ?? body.bootstrapToken ?? '').trim();
   const providedSecret = (c.req.header('X-Bootstrap-Secret') ?? body.bootstrapSecret ?? body.secret ?? '').trim();
-  const validSecrets = [c.env.ADMIN_BOOTSTRAP_SECRET, c.env.SESSION_JWT_SECRET, c.env.MASTER_ENCRYPTION_KEY]
-    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-  const authorizedBySecret = Boolean(providedSecret && validSecrets.some((s) => timingSafeEqualStr(providedSecret, s.trim())));
+  const bootstrapSecret = (c.env.ADMIN_BOOTSTRAP_SECRET || '').trim();
+  const authorizedBySecret = Boolean(providedSecret && bootstrapSecret && timingSafeEqualStr(providedSecret, bootstrapSecret));
 
   let tokenHashToConsume: string | null = null;
   if (!authorizedBySecret) {
     if (!rawOneTimeToken) {
-      return c.json({ error: 'Valid setupToken or bootstrap secret is required' }, 403);
+      return c.json({ error: 'Valid setupToken or ADMIN_BOOTSTRAP_SECRET is required' }, 403);
     }
     tokenHashToConsume = await sha256Hex(rawOneTimeToken);
     const tokenRow = await c.env.DB.prepare(
@@ -1075,8 +1077,8 @@ authRoutes.post('/bootstrap-owner', async (c) => {
   if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
     return c.json({ error: 'Username must be 3-32 valid characters (a-z, 0-9, _, ., -)' }, 400);
   }
-  if (password.length < 8) {
-    return c.json({ error: 'Valid email and strong password (min 8 chars) are required' }, 400);
+  if (password.length < 10) {
+    return c.json({ error: 'Valid email and strong password (min 10 chars) are required' }, 400);
   }
 
   const taken = await c.env.DB.prepare(
@@ -1114,7 +1116,7 @@ authRoutes.post('/bootstrap-owner', async (c) => {
     `INSERT INTO users (
        id, email, username, display_name, password_hash, has_custom_password,
        role, auth_provider, profile_completed, must_change_credentials, token_version, referral_code
-     ) VALUES (?, ?, ?, ?, ?, 1, 'owner', 'email', 1, 0, 1, ?)`
+     ) VALUES (?, ?, ?, ?, ?, 1, 'owner', 'email', 1, 1, 1, ?)`
   )
     .bind(id, email, username, displayName, passwordHash, myReferralCode)
     .run();
@@ -1136,7 +1138,24 @@ authRoutes.post('/bootstrap-owner', async (c) => {
     maxAge: 60 * 60 * 24 * 7,
   });
 
-  return c.json({ token, user: { id, email, username, display_name: displayName, role: 'owner', telegram_id: null } }, 201);
+  return c.json(
+    {
+      token,
+      requires2faSetup: true,
+      mustChangeCredentials: true,
+      user: {
+        id,
+        email,
+        username,
+        display_name: displayName,
+        role: 'owner',
+        telegram_id: null,
+        must_change_credentials: 1,
+        totp_enabled: 0,
+      },
+    },
+    201
+  );
 });
 
 const BOT_USERNAME_HEAL_COOLDOWN = new WeakMap<object, number>();
@@ -3021,8 +3040,8 @@ authRoutes.post('/complete-admin-setup', requireAuth, async (c) => {
   if (username.toLowerCase() === 'admin') {
     return c.json({ error: 'نام کاربری جدید نمی‌تواند همچنان admin باقی بماند؛ لطفاً نام کاربری اختصاصی انتخاب کنید.' }, 400);
   }
-  if (password.length < 6) {
-    return c.json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' }, 400);
+  if (password.length < 10) {
+    return c.json({ error: 'رمز عبور جدید باید حداقل ۱۰ کاراکتر باشد.' }, 400);
   }
   if (password === 'admin' || password === 'admin123') {
     return c.json({ error: 'رمز عبور جدید نمی‌تواند برابر با رمز پیش‌فرض اولیه باشد.' }, 400);
@@ -3187,7 +3206,14 @@ authRoutes.post('/2fa/enable', requireSessionAuth, async (c) => {
   }
 
   await c.env.DB.prepare(
-    `UPDATE users SET totp_enabled = 1, totp_verified_at = datetime('now') WHERE id = ?`
+    `UPDATE users
+     SET totp_enabled = 1,
+         totp_verified_at = datetime('now'),
+         must_change_credentials = CASE
+           WHEN COALESCE(has_custom_password, 0) = 1 AND LOWER(username) != 'admin' THEN 0
+           ELSE COALESCE(must_change_credentials, 0)
+         END
+     WHERE id = ?`
   )
     .bind(u.id)
     .run();
@@ -3198,6 +3224,19 @@ authRoutes.post('/2fa/enable', requireSessionAuth, async (c) => {
 
 authRoutes.post('/2fa/disable', requireSessionAuth, async (c) => {
   const u = c.get('user');
+  const ownerTg = await resolveOwnerTelegramId(c.env);
+  const isPrivilegedAdmin =
+    u.role === 'owner' || u.role === 'admin' || Boolean(ownerTg && u.telegramId && u.telegramId === ownerTg);
+  if (isPrivilegedAdmin) {
+    return c.json(
+      {
+        error: 'تایید دوعاملی Google Authenticator برای حساب‌های مدیر و مالک پلتفرم پس از فعال‌سازی دائمی است و قابل غیرفعال‌سازی نیست.',
+        code: 'ADMIN_2FA_MANDATORY',
+      },
+      403
+    );
+  }
+
   const rl = await enforceRateLimit(c.env, `2fadis:${u.id}`, 10, 300);
   if (!rl.allowed) return c.json({ error: `تلاش بیش از حد. لطفاً ${rl.retryAfterSec} ثانیه صبر کنید.` }, 429);
   const body = await c.req.json<{ code?: string }>().catch(() => ({} as { code?: string }));

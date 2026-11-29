@@ -18,6 +18,8 @@ import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { normalizeCanonicalSymbol } from '../exchanges/markets.js';
 import { resolveUserEntitlement } from './subscriptions.js';
 
+export type MyAiRiskMode = 'PERCENT' | 'ATR';
+
 export interface TrainedAIRules {
   style: 'SCALP' | 'SWING' | 'TREND' | 'HYBRID';
   timeframe: Timeframe;
@@ -28,10 +30,18 @@ export interface TrainedAIRules {
   rsiOverbought: number;
   emaFast: number;
   emaSlow: number;
+  riskMode: MyAiRiskMode;
   stopLossPct: number;
   takeProfitPct: number;
+  slAtrMult: number;
+  tp1ClosePct: number;
+  tp2ClosePct: number;
+  tp3ClosePct: number;
   maxLeverage: number;
   riskNotes: string[];
+  needsClarification?: boolean;
+  clarificationQuestion?: string | null;
+  ambiguityCode?: 'CONFLICTING_DIRECTION' | 'AMBIGUOUS_DIRECTION' | 'NEGATED_DIRECTION_ONLY' | 'UNRECOGNIZED_INSTRUCTION' | null;
 }
 
 export const DEFAULT_TRAINED_RULES: TrainedAIRules = {
@@ -44,44 +54,287 @@ export const DEFAULT_TRAINED_RULES: TrainedAIRules = {
   rsiOverbought: 65,
   emaFast: 9,
   emaSlow: 21,
+  riskMode: 'PERCENT',
   stopLossPct: 1.8,
   takeProfitPct: 4.5,
+  slAtrMult: 1.8,
+  tp1ClosePct: 50,
+  tp2ClosePct: 30,
+  tp3ClosePct: 20,
   maxLeverage: 5,
   riskNotes: [],
+  needsClarification: false,
+  clarificationQuestion: null,
+  ambiguityCode: null,
 };
+
+function normalizeTpCloseSplits(tp1?: unknown, tp2?: unknown, tp3?: unknown): [number, number, number] {
+  const a = Number(tp1);
+  const b = Number(tp2);
+  const c = Number(tp3);
+  if (
+    Number.isFinite(a) &&
+    Number.isFinite(b) &&
+    Number.isFinite(c) &&
+    a >= 10 &&
+    b >= 0 &&
+    c >= 0 &&
+    Math.abs(a + b + c - 100) <= 0.1
+  ) {
+    return [Math.round(a), Math.round(b), Math.round(100 - Math.round(a) - Math.round(b))];
+  }
+  return [50, 30, 20];
+}
 
 function parseRulesJson(raw: string | null | undefined): TrainedAIRules {
   if (!raw) return { ...DEFAULT_TRAINED_RULES };
   try {
     const parsed = JSON.parse(raw) as Partial<TrainedAIRules>;
+    const [tp1ClosePct, tp2ClosePct, tp3ClosePct] = normalizeTpCloseSplits(
+      parsed.tp1ClosePct,
+      parsed.tp2ClosePct,
+      parsed.tp3ClosePct
+    );
+    const riskMode: MyAiRiskMode = parsed.riskMode === 'ATR' ? 'ATR' : 'PERCENT';
+    const slAtrMult =
+      typeof parsed.slAtrMult === 'number' && Number.isFinite(parsed.slAtrMult)
+        ? Math.max(0.5, Math.min(6, parsed.slAtrMult))
+        : DEFAULT_TRAINED_RULES.slAtrMult;
     return {
       ...DEFAULT_TRAINED_RULES,
       ...parsed,
+      riskMode,
+      slAtrMult,
+      tp1ClosePct,
+      tp2ClosePct,
+      tp3ClosePct,
       symbols: Array.isArray(parsed.symbols) && parsed.symbols.length ? parsed.symbols : DEFAULT_TRAINED_RULES.symbols,
       indicators: Array.isArray(parsed.indicators) && parsed.indicators.length ? parsed.indicators : DEFAULT_TRAINED_RULES.indicators,
       riskNotes: Array.isArray(parsed.riskNotes) ? parsed.riskNotes : [],
+      needsClarification: Boolean(parsed.needsClarification),
+      clarificationQuestion: typeof parsed.clarificationQuestion === 'string' ? parsed.clarificationQuestion : null,
+      ambiguityCode: parsed.ambiguityCode ?? null,
     };
   } catch {
     return { ...DEFAULT_TRAINED_RULES };
   }
 }
 
-function normalizeDigitsToEn(input: string): string {
+export function normalizeMyAiText(input: string): string {
   const persian = '۰۱۲۳۴۵۶۷۸۹';
   const arabic = '٠١٢٣٤٥٦٧٨٩';
-  return input
+  return String(input || '')
     .replace(/[۰-۹]/g, (d) => String(persian.indexOf(d)))
     .replace(/[٠-٩]/g, (d) => String(arabic.indexOf(d)))
+    .replace(/[يیى]/g, 'ی')
+    .replace(/[كک]/g, 'ک')
+    .replace(/ة/g, 'ه')
+    .replace(/[أإ]/g, 'ا')
+    .replace(/ؤ/g, 'و')
+    .replace(/[\u064b-\u065f\u0670]/g, '')
+    .replace(/[\u200c\u200d\u200e\u200f]/g, ' ')
+    .replace(/٪/g, '%')
     .replace(/٫/g, '.')
-    .replace(/،/g, ',');
+    .replace(/،/g, ',')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+export function buildMyAiStructuredSummary(rules: TrainedAIRules, estimatedAtrPct?: number | null) {
+  const dirLabelFa =
+    rules.directionMode === 'LONG_ONLY'
+      ? 'فقط خرید (LONG_ONLY)'
+      : rules.directionMode === 'SHORT_ONLY'
+        ? 'فقط فروش (SHORT_ONLY)'
+        : 'دوطرفه (BOTH)';
+  const riskMode: MyAiRiskMode = rules.riskMode === 'ATR' ? 'ATR' : 'PERCENT';
+  const [c1, c2, c3] = normalizeTpCloseSplits(rules.tp1ClosePct, rules.tp2ClosePct, rules.tp3ClosePct);
+  const slMult = Math.max(0.5, Math.min(6, Number(rules.slAtrMult || 1.8)));
+  const atrEstPct =
+    typeof estimatedAtrPct === 'number' && Number.isFinite(estimatedAtrPct) && estimatedAtrPct > 0
+      ? Number(estimatedAtrPct.toFixed(3))
+      : null;
+  const estAtrSlPct = atrEstPct !== null ? Number((atrEstPct * slMult).toFixed(2)) : null;
+
+  const isSingleTp = c2 === 0 && c3 === 0;
+  const tp1Pct = Number(rules.takeProfitPct.toFixed(2));
+  const tp2Pct = isSingleTp ? tp1Pct : Number((tp1Pct * 1.5).toFixed(2));
+  const tp3Pct = isSingleTp ? tp1Pct : Number((tp1Pct * 2.0).toFixed(2));
+
+  const rr = Math.max(1.2, rules.takeProfitPct / Math.max(0.4, rules.stopLossPct));
+  const tp1R = Number(Math.max(1.0, rr * 0.5).toFixed(2));
+  const tp2R = Number(Math.max(tp1R + 0.5, rr * 0.85).toFixed(2));
+  const tp3R = Number(Math.max(tp2R + 0.5, rr * 1.2).toFixed(2));
+
+  const tpTargets =
+    riskMode === 'PERCENT'
+      ? [
+          {
+            target: 'TP1' as const,
+            pct: tp1Pct,
+            rMult: Number((tp1Pct / Math.max(0.3, rules.stopLossPct)).toFixed(2)),
+            closePct: c1,
+            meaningFa: isSingleTp ? 'خروج کامل ۱۰۰٪ در هدف اصلی' : 'هدف اولیه + فعال‌سازی ریسک‌فری',
+          },
+          ...(!isSingleTp
+            ? [
+                {
+                  target: 'TP2' as const,
+                  pct: tp2Pct,
+                  rMult: Number((tp2Pct / Math.max(0.3, rules.stopLossPct)).toFixed(2)),
+                  closePct: c2,
+                  meaningFa: 'هدف میانی + انتقال استاپ به TP1',
+                },
+                {
+                  target: 'TP3' as const,
+                  pct: tp3Pct,
+                  rMult: Number((tp3Pct / Math.max(0.3, rules.stopLossPct)).toFixed(2)),
+                  closePct: c3,
+                  meaningFa: 'بستن باقی‌مانده پوزیشن',
+                },
+              ]
+            : []),
+        ]
+      : [
+          {
+            target: 'TP1' as const,
+            pct: atrEstPct !== null ? Number((atrEstPct * slMult * tp1R).toFixed(2)) : null,
+            rMult: tp1R,
+            closePct: c1,
+            meaningFa: isSingleTp ? 'خروج کامل ۱۰۰٪ (متغیر با ATR)' : 'هدف اولیه + ریسک‌فری (متغیر با ATR)',
+          },
+          ...(!isSingleTp
+            ? [
+                {
+                  target: 'TP2' as const,
+                  pct: atrEstPct !== null ? Number((atrEstPct * slMult * tp2R).toFixed(2)) : null,
+                  rMult: tp2R,
+                  closePct: c2,
+                  meaningFa: 'هدف میانی (متغیر با ATR)',
+                },
+                {
+                  target: 'TP3' as const,
+                  pct: atrEstPct !== null ? Number((atrEstPct * slMult * tp3R).toFixed(2)) : null,
+                  rMult: tp3R,
+                  closePct: c3,
+                  meaningFa: 'هدف نهایی (متغیر با ATR)',
+                },
+              ]
+            : []),
+        ];
+
+  const stopLossSummaryFa =
+    riskMode === 'PERCENT'
+      ? `دقیقاً ${rules.stopLossPct}% از قیمت ورود (≈ ${(rules.stopLossPct * rules.maxLeverage).toFixed(1)}% مارجین در ${rules.maxLeverage}x)`
+      : `ضریب ${slMult}× ATR (متغیر با نوسان${estAtrSlPct !== null ? `؛ در بازار فعلی حدود ${estAtrSlPct}%` : '؛ درصد ثابت نیست'})`;
+
+  return {
+    style: rules.style,
+    timeframe: rules.timeframe,
+    directionMode: rules.directionMode,
+    directionLabelFa: dirLabelFa,
+    riskMode,
+    riskModeLabelFa: riskMode === 'PERCENT' ? 'درصد ثابت از قیمت ورود (PERCENT)' : 'ضریب نوسان بازار (ATR)',
+    slAtrMult: slMult,
+    estimatedAtrPct: atrEstPct,
+    estimatedAtrSlPct: estAtrSlPct,
+    stopLossSummaryFa,
+    tpClosePcts: [c1, c2, c3] as [number, number, number],
+    tpTargets,
+    symbols: rules.symbols,
+    indicators: rules.indicators,
+    ema: `${rules.emaFast}/${rules.emaSlow}`,
+    rsi: `${rules.rsiOversold}/${rules.rsiOverbought}`,
+    stopLossPct: rules.stopLossPct,
+    takeProfitPct: rules.takeProfitPct,
+    maxLeverage: rules.maxLeverage,
+  };
+}
+
+function parseDirectionIntent(txt: string): {
+  mode: 'LONG_ONLY' | 'SHORT_ONLY' | 'BOTH' | null;
+  conflict: boolean;
+  negatedExclusivity: boolean;
+  ambiguousDirectionMention: boolean;
+} {
+  // Mask negated exclusivity phrases ("فقط معاملات لانگ باز نکن", "نه فقط لانگ", "not long only")
+  const negLongExclRe =
+    /(?:(?<![\p{L}\p{N}_])نه\s+(?:فقط|تنها|صرفا)(?:\s+[\p{L}\p{N}_]+){0,4}\s+(?:لانگ|خرید|صعودی|long)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:فقط|تنها|صرفا)(?:\s+[\p{L}\p{N}_]+){0,5}\s+(?:لانگ|خرید|صعودی|long)(?:\s+[\p{L}\p{N}_]+){0,2}\s+(?:نگیر|نزن|باز\s*نکن|نکن|نباش[هد]?|ندار(?:د|م)?|نه)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:not|never|don'?t(?:\s+(?:do|open|trade|take))?)\s+(?:only\s+)?(?:long|buy)\s*(?:only)?(?![\p{L}\p{N}_]))/giu;
+  const negShortExclRe =
+    /(?:(?<![\p{L}\p{N}_])نه\s+(?:فقط|تنها|صرفا)(?:\s+[\p{L}\p{N}_]+){0,4}\s+(?:شورت|فروش|نزولی|short)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:فقط|تنها|صرفا)(?:\s+[\p{L}\p{N}_]+){0,5}\s+(?:شورت|فروش|نزولی|short)(?:\s+[\p{L}\p{N}_]+){0,2}\s+(?:نگیر|نزن|باز\s*نکن|نکن|نباش[هد]?|ندار(?:د|م)?|نه)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:not|never|don'?t(?:\s+(?:do|open|trade|take))?)\s+(?:only\s+)?(?:short|sell)\s*(?:only)?(?![\p{L}\p{N}_]))/giu;
+
+  const hasNegatedExclusivity = negLongExclRe.test(txt) || negShortExclRe.test(txt);
+  const masked = txt.replace(negLongExclRe, ' ').replace(negShortExclRe, ' ');
+
+  const bothForbidden =
+    /(?<![\p{L}\p{N}_])(?:نه\s+لانگ(?:\s+و)?\s+نه\s+شورت|نه\s+خرید(?:\s+و)?\s+نه\s+فروش|(?:دو\s*طرفه|هر\s*دو\s*(?:جهت|سمت)|هم\s*لانگ(?:\s+و)?\s*هم\s*شورت)(?:\s+[\p{L}\p{N}_]+){0,3}\s+(?:نگیر|نزن|باز\s*نکن|ممنوع|نباش[هد]?)|no\s+long(?:\s+and)?\s+no\s+short|neither\s+long\s+nor\s+short)(?![\p{L}\p{N}_])/iu.test(
+      masked
+    );
+
+  const hasExplicitBoth =
+    !bothForbidden &&
+    /(?<![\p{L}\p{N}_])(?:دو\s*طرفه|هر\s*دو\s*(?:جهت|سمت|طرف)|هم\s*لانگ(?:\s+و)?\s*هم\s*شورت|هم\s*خرید(?:\s+و)?\s*هم\s*فروش|لانگ\s*و\s*شورت\s*هر\s*دو|both\s*(?:directions?|sides?)?|long\s*(?:and|&|\+)\s*short)(?![\p{L}\p{N}_])/iu.test(
+      masked
+    );
+
+  const wantLongOnly =
+    /(?<![\p{L}\p{N}_])(?:فقط|تنها|صرفا|منحصرا)(?:\s+[\p{L}\p{N}_/\-]+){0,7}\s+(?:لانگ|خرید|صعودی|long)(?![\p{L}\p{N}_])/iu.test(masked) ||
+    /(?<![\p{L}\p{N}_])(?:لانگ|خرید|صعودی)\s+(?:فقط|تنها|صرفا)(?![\p{L}\p{N}_])/iu.test(masked) ||
+    /(?<![\p{L}\p{N}_])(?:شورت|فروش|نزولی|short)(?:\s+[\p{L}\p{N}_/\-]+){0,4}\s+(?:نگیر|نزن|باز\s*نکن|ندار(?:د|م)?|ممنوع|نباش[هد]?|حذف)(?![\p{L}\p{N}_])/iu.test(
+      masked
+    ) ||
+    /(?<![\p{L}\p{N}_])(?:بدون|بی|نه|هیچ|ممنوعیت)\s+(?:معاملات\s+)?(?:شورت|فروش|short)(?![\p{L}\p{N}_])/iu.test(masked) ||
+    /(?<![\p{L}\p{N}_])(?:only\s+(?:[\p{L}\p{N}_/\-]+\s+){0,3}(?:long|buy)|(?:long|buy)[\s-]+only|(?:no|never|avoid|disable|don'?t\s+(?:open|take|trade)\s+)(?:shorts?|selling))(?![\p{L}\p{N}_])/iu.test(
+      masked
+    );
+
+  const wantShortOnly =
+    /(?<![\p{L}\p{N}_])(?:فقط|تنها|صرفا|منحصرا)(?:\s+[\p{L}\p{N}_/\-]+){0,7}\s+(?:شورت|فروش|نزولی|short)(?![\p{L}\p{N}_])/iu.test(masked) ||
+    /(?<![\p{L}\p{N}_])(?:شورت|فروش|نزولی)\s+(?:فقط|تنها|صرفا)(?![\p{L}\p{N}_])/iu.test(masked) ||
+    /(?<![\p{L}\p{N}_])(?:لانگ|خرید|صعودی|long)(?:\s+[\p{L}\p{N}_/\-]+){0,4}\s+(?:نگیر|نزن|باز\s*نکن|ندار(?:د|م)?|ممنوع|نباش[هد]?|حذف)(?![\p{L}\p{N}_])/iu.test(
+      masked
+    ) ||
+    /(?<![\p{L}\p{N}_])(?:بدون|بی|نه|هیچ|ممنوعیت)\s+(?:معاملات\s+)?(?:لانگ|خرید|long)(?![\p{L}\p{N}_])/iu.test(masked) ||
+    /(?<![\p{L}\p{N}_])(?:only\s+(?:[\p{L}\p{N}_/\-]+\s+){0,3}(?:short|sell)|(?:short|sell)[\s-]+only|(?:no|never|avoid|disable|don'?t\s+(?:open|take|trade)\s+)(?:longs?|buying))(?![\p{L}\p{N}_])/iu.test(
+      masked
+    );
+
+  if (bothForbidden || (wantLongOnly && wantShortOnly) || (hasExplicitBoth && (wantLongOnly || wantShortOnly))) {
+    return { mode: null, conflict: true, negatedExclusivity: hasNegatedExclusivity, ambiguousDirectionMention: false };
+  }
+  if (hasNegatedExclusivity && !wantLongOnly && !wantShortOnly && !hasExplicitBoth) {
+    return { mode: null, conflict: false, negatedExclusivity: true, ambiguousDirectionMention: true };
+  }
+  if (wantLongOnly) {
+    return { mode: 'LONG_ONLY', conflict: false, negatedExclusivity: false, ambiguousDirectionMention: false };
+  }
+  if (wantShortOnly) {
+    return { mode: 'SHORT_ONLY', conflict: false, negatedExclusivity: false, ambiguousDirectionMention: false };
+  }
+  if (hasExplicitBoth) {
+    return { mode: 'BOTH', conflict: false, negatedExclusivity: false, ambiguousDirectionMention: false };
+  }
+
+  const mentionsDirectionWords = /(?<![\p{L}\p{N}_])(?:جهت|سمت|لانگ|شورت|long|short|direction)(?![\p{L}\p{N}_])/iu.test(masked);
+  return {
+    mode: null,
+    conflict: false,
+    negatedExclusivity: false,
+    ambiguousDirectionMention: mentionsDirectionWords,
+  };
 }
 
 export function extractRulesFromConversation(message: string, current: TrainedAIRules): {
   next: TrainedAIRules;
   learnedHighlights: string[];
+  riskWarnings: string[];
+  needsClarification: boolean;
+  clarificationQuestion: string | null;
+  ambiguityCode: TrainedAIRules['ambiguityCode'];
+  directionExplicitlySet: boolean;
+  riskModeExplicitlySet: boolean;
 } {
-  const rawTrimmed = message.trim();
-  const txt = normalizeDigitsToEn(rawTrimmed);
+  const txt = normalizeMyAiText(message);
   const lower = txt.toLowerCase();
   const next: TrainedAIRules = {
     ...current,
@@ -90,16 +343,17 @@ export function extractRulesFromConversation(message: string, current: TrainedAI
     riskNotes: [...current.riskNotes],
   };
   const highlights: string[] = [];
+  const riskWarnings: string[] = [];
 
-  // Timeframe extraction (Persian & English, after Persian digit normalization)
+  // Timeframe extraction (supports spaceless Persian-to-ASCII e.g. "فریم1h", "فریم5دقیقه")
   const tfMatches: Array<[RegExp, Timeframe]> = [
-    [/(?:\b1m\b|یک\s*دقیق|\b1\s*دقیق)/i, '1m'],
-    [/(?:\b5m\b|پنج\s*دقیق|\b5\s*دقیق)/i, '5m'],
-    [/(?:\b15m\b|پانزده\s*دقیق|\b15\s*دقیق)/i, '15m'],
-    [/(?:\b30m\b|سی\s*دقیق|\b30\s*دقیق)/i, '30m'],
-    [/(?:\b1h\b|یک\s*ساعت|\b1\s*ساعت)/i, '1h'],
-    [/(?:\b4h\b|چهار\s*ساعت|\b4\s*ساعت)/i, '4h'],
-    [/(?:\b1d\b|روزانه|\b1\s*روز)/i, '1d'],
+    [/(?:(?<![0-9a-zA-Z_])30m(?![0-9a-zA-Z_])|(?:(?<![\p{L}\p{N}_])سی|(?<![0-9a-zA-Z_])30)\s*دقیقه?(?:\s*ای)?(?![\p{L}\p{N}_]))/iu, '30m'],
+    [/(?:(?<![0-9a-zA-Z_])15m(?![0-9a-zA-Z_])|(?:(?<![\p{L}\p{N}_])پانزده|(?<![0-9a-zA-Z_])15)\s*دقیقه?(?:\s*ای)?(?![\p{L}\p{N}_]))/iu, '15m'],
+    [/(?:(?<![0-9a-zA-Z_])5m(?![0-9a-zA-Z_])|(?:(?<![\p{L}\p{N}_])پنج|(?<![0-9a-zA-Z_])5)\s*دقیقه?(?:\s*ای)?(?![\p{L}\p{N}_]))/iu, '5m'],
+    [/(?:(?<![0-9a-zA-Z_])1m(?![0-9a-zA-Z_])|(?:(?<![\p{L}\p{N}_])یک|(?<![0-9a-zA-Z_])1)\s*دقیقه?(?:\s*ای)?(?![\p{L}\p{N}_]))/iu, '1m'],
+    [/(?:(?<![0-9a-zA-Z_])4h(?![0-9a-zA-Z_])|(?:(?<![\p{L}\p{N}_])چهار|(?<![0-9a-zA-Z_])4)\s*ساعت(?:\s*ه)?(?:\s*ای)?(?![\p{L}\p{N}_]))/iu, '4h'],
+    [/(?:(?<![0-9a-zA-Z_])1h(?![0-9a-zA-Z_])|(?:(?<![\p{L}\p{N}_])یک|(?<![0-9a-zA-Z_])1)\s*ساعت(?:\s*ه)?(?:\s*ای)?(?![\p{L}\p{N}_]))/iu, '1h'],
+    [/(?:(?<![0-9a-zA-Z_])1d(?![0-9a-zA-Z_])|(?<![\p{L}\p{N}_])روزانه(?![\p{L}\p{N}_])|(?:(?<![\p{L}\p{N}_])یک|(?<![0-9a-zA-Z_])1)\s*روز(?:\s*ه)?(?![\p{L}\p{N}_]))/iu, '1d'],
   ];
   for (const [re, tf] of tfMatches) {
     if (re.test(txt)) {
@@ -110,49 +364,54 @@ export function extractRulesFromConversation(message: string, current: TrainedAI
   }
 
   // Style extraction
-  if (/(?:اسکلپ|scalp)/i.test(txt)) {
+  if (/(?:اسکلپ|اسکالپ|scalp)/iu.test(txt)) {
     next.style = 'SCALP';
     highlights.push('سبک اسکلپ سریع');
-  } else if (/(?:سوئینگ|سویینگ|swing)/i.test(txt)) {
+  } else if (/(?:سوئینگ|سویینگ|swing)/iu.test(txt)) {
     next.style = 'SWING';
     highlights.push('سبک سوئینگ میان‌مدت');
-  } else if (/(?:روند|trend|پرایس\s*اکشن)/i.test(txt)) {
+  } else if (/(?:روند|trend|پرایس\s*اکشن)/iu.test(txt)) {
     next.style = 'TREND';
     highlights.push('سبک روند و پرایس‌اکشن');
   }
 
-  // Direction bias
-  if (/(?:فقط\s*لانگ|فقط\s*خرید|only\s*long|long\s*only)/i.test(txt)) {
-    next.directionMode = 'LONG_ONLY';
-    highlights.push('جهت فقط LONG');
-  } else if (/(?:فقط\s*شورت|فقط\s*فروش|only\s*short|short\s*only)/i.test(txt)) {
-    next.directionMode = 'SHORT_ONLY';
-    highlights.push('جهت فقط SHORT');
-  } else if (/(?:دو\s*طرفه|هردو|هم\s*لانگ\s*هم\s*شورت|both)/i.test(txt)) {
+  // Direction intent, negation, contradiction & ambiguity analysis
+  const dirIntent = parseDirectionIntent(txt);
+  let directionExplicitlySet = false;
+  if (dirIntent.mode === 'BOTH') {
     next.directionMode = 'BOTH';
+    directionExplicitlySet = true;
     highlights.push('معامله دوطرفه (Long + Short)');
+  } else if (dirIntent.mode === 'LONG_ONLY') {
+    next.directionMode = 'LONG_ONLY';
+    directionExplicitlySet = true;
+    highlights.push('جهت فقط LONG');
+  } else if (dirIntent.mode === 'SHORT_ONLY') {
+    next.directionMode = 'SHORT_ONLY';
+    directionExplicitlySet = true;
+    highlights.push('جهت فقط SHORT');
   }
 
-  // Symbols extraction (English tickers + Persian coin aliases)
+  // Symbols extraction (English tickers + normalized Persian coin aliases)
   const knownCoins = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX', 'TON', 'LINK', 'SUI', 'PEPE', 'SHIB', 'PAXG'];
   const persianCoinAliases: Array<[RegExp, string]> = [
-    [/بیت[\s‌]*کوین/i, 'BTC'],
-    [/اتریوم/i, 'ETH'],
-    [/سولانا/i, 'SOL'],
-    [/بایننس|بی[\s‌]*ان[\s‌]*بی/i, 'BNB'],
-    [/ریپل/i, 'XRP'],
-    [/دوج[\s‌]*کوین|دوج/i, 'DOGE'],
-    [/کاردانو/i, 'ADA'],
-    [/اولنچ/i, 'AVAX'],
-    [/تون[\s‌]*کوین/i, 'TON'],
-    [/چین[\s‌]*لینک/i, 'LINK'],
-    [/سویی/i, 'SUI'],
-    [/پپه/i, 'PEPE'],
-    [/شیبا/i, 'SHIB'],
-    [/طلا|پکس[\s‌]*جی/i, 'PAXG'],
+    [/بیت\s*کوین/iu, 'BTC'],
+    [/اتریوم/iu, 'ETH'],
+    [/سولانا/iu, 'SOL'],
+    [/بایننس|بی\s*ان\s*بی/iu, 'BNB'],
+    [/ریپل/iu, 'XRP'],
+    [/دوج\s*کوین|(?<![\p{L}\p{N}_])دوج(?![\p{L}\p{N}_])/iu, 'DOGE'],
+    [/کاردانو/iu, 'ADA'],
+    [/اولنچ/iu, 'AVAX'],
+    [/تون\s*کوین/iu, 'TON'],
+    [/چین\s*لینک/iu, 'LINK'],
+    [/سویی/iu, 'SUI'],
+    [/پپه/iu, 'PEPE'],
+    [/شیبا/iu, 'SHIB'],
+    [/طلا|پکس\s*جی/iu, 'PAXG'],
   ];
   const coinSet = new Set<string>(
-    knownCoins.filter((c) => new RegExp(`\\b${c}(?:USDT)?\\b`, 'i').test(txt))
+    knownCoins.filter((c) => new RegExp(`(?<![a-zA-Z])${c}(?:USDT)?(?![a-zA-Z0-9_])`, 'i').test(txt))
   );
   for (const [re, sym] of persianCoinAliases) {
     if (re.test(txt)) coinSet.add(sym);
@@ -165,12 +424,12 @@ export function extractRulesFromConversation(message: string, current: TrainedAI
 
   // Indicators extraction
   const foundInds: string[] = [];
-  if (/rsi|آر\s*اس\s*آی/i.test(txt)) foundInds.push('RSI');
-  if (/ema|میانگین\s*متحرک|مووینگ/i.test(txt)) foundInds.push('EMA_CROSS');
-  if (/macd|مکدی/i.test(txt)) foundInds.push('MACD');
-  if (/bollinger|بولینگر|\bbb\b/i.test(txt)) foundInds.push('BOLLINGER');
-  if (/supertrend|سوپر\s*ترند/i.test(txt)) foundInds.push('SUPERTREND');
-  if (/volume|حجم/i.test(txt)) foundInds.push('VOLUME');
+  if (/rsi|[آا]ر\s*اس\s*[آا]ی/iu.test(txt)) foundInds.push('RSI');
+  if (/ema|میانگین\s*متحرک|مووینگ/iu.test(txt)) foundInds.push('EMA_CROSS');
+  if (/macd|مکدی/iu.test(txt)) foundInds.push('MACD');
+  if (/bollinger|بولینگر|\bbb\b/iu.test(txt)) foundInds.push('BOLLINGER');
+  if (/supertrend|سوپر\s*ترند/iu.test(txt)) foundInds.push('SUPERTREND');
+  if (/volume|حجم/iu.test(txt)) foundInds.push('VOLUME');
   if (foundInds.length > 0) {
     next.indicators = Array.from(new Set(foundInds));
     highlights.push(`اندیکاتورها: ${next.indicators.join(' + ')}`);
@@ -199,37 +458,149 @@ export function extractRulesFromConversation(message: string, current: TrainedAI
   }
 
   // Leverage
-  const levMatch = txt.match(/(?:اهرم|لوریج|leverage)\s*[:=]?\s*(\d{1,2})x?/i) ?? lower.match(/\b(\d{1,2})x\b/);
+  const levMatch = txt.match(/(?:اهرم|لوریج|leverage)\s*[:=]?\s*(\d{1,3})x?/iu) ?? lower.match(/(?<![0-9a-zA-Z_])(\d{1,3})x(?![0-9a-zA-Z_])/);
   if (levMatch) {
-    next.maxLeverage = Math.max(1, Math.min(25, Number(levMatch[1])));
-    highlights.push(`اهرم حداکثر ${next.maxLeverage}x`);
+    const rawLev = Number(levMatch[1]);
+    if (rawLev >= 1 && rawLev <= 25) {
+      next.maxLeverage = rawLev;
+      highlights.push(`اهرم حداکثر ${next.maxLeverage}x`);
+    } else {
+      riskWarnings.push(`اهرم درخواستی (${rawLev}x) خارج از بازه مجاز 1x تا 25x است و اعمال نشد (مقدار فعلی ${next.maxLeverage}x حفظ شد).`);
+    }
   }
 
-  // Stop Loss %
-  const slMatch = txt.match(/(?:حد\s*ضرر|استاپ(?:\s*لاس)?|stop\s*loss|\bsl\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%?/i);
+  // Explicit risk mode (ATR vs PERCENT) & SL/TP & Exit splits
+  let riskModeExplicitlySet = false;
+  const atrModeMentioned = /(?:حالت\s*(?:ریسک\s*)?atr|مبتنی\s*بر\s*atr|بر\s*اساس\s*atr|atr\s*mode|atr[\s-]+based)/iu.test(txt);
+  const atrSlMatch =
+    txt.match(
+      /(?:حد\s*ضرر|استاپ(?:\s*لاس)?|stop\s*loss|\bsl\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:×|x|ضریب)?\s*(?:atr|ای\s*تی\s*[آا]ر)/iu
+    ) ?? txt.match(/(\d+(?:\.\d+)?)\s*(?:×|x|برابر)?\s*(?:atr|ای\s*تی\s*[آا]ر)/iu);
+  const percentModeMentioned = /(?:حالت\s*(?:ریسک\s*)?درصد|درصد\s*ثابت|percent\s*mode|fixed\s*percent)/iu.test(txt);
+
+  if (atrModeMentioned || atrSlMatch) {
+    next.riskMode = 'ATR';
+    riskModeExplicitlySet = true;
+    if (atrSlMatch) {
+      const mult = Number(atrSlMatch[1]);
+      if (mult >= 0.5 && mult <= 6) {
+        next.slAtrMult = mult;
+      } else {
+        riskWarnings.push(`ضریب ATR حد ضرر (${mult}×) خارج از بازه مجاز 0.5 تا 6 است و اعمال نشد (مقدار فعلی ${next.slAtrMult}× حفظ شد).`);
+      }
+    }
+    highlights.push(`حالت ریسک ATR (${next.slAtrMult}× ATR؛ فاصله درصدی متغیر)`);
+  } else if (percentModeMentioned) {
+    next.riskMode = 'PERCENT';
+    riskModeExplicitlySet = true;
+    highlights.push('حالت ریسک درصد ثابت (PERCENT)');
+  }
+
+  // Stop Loss % (ignored when immediately qualified as ATR multiplier)
+  const slMatch = txt.match(
+    /(?:حد\s*ضرر|استاپ(?:\s*لاس)?|stop\s*loss|\bsl\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:%|درصد)?(?!(?:\s*[×x]?\s*(?:atr|ای\s*تی\s*[آا]ر)))/iu
+  );
   if (slMatch) {
     const val = Number(slMatch[1]);
     if (val >= 0.3 && val <= 15) {
       next.stopLossPct = val;
-      highlights.push(`حد ضرر ${val}%`);
+      if (!atrModeMentioned && !atrSlMatch) {
+        next.riskMode = 'PERCENT';
+        riskModeExplicitlySet = true;
+      }
+      highlights.push(next.riskMode === 'PERCENT' ? `حد ضرر دقیق ${val}% (PERCENT)` : `حد ضرر مبنا ${val}%`);
+    } else {
+      riskWarnings.push(`حد ضرر درخواستی (${val}%) خارج از بازه مجاز 0.3% تا 15% است و اعمال نشد (مقدار فعلی ${next.stopLossPct}% حفظ شد).`);
     }
   }
 
   // Take Profit %
-  const tpMatch = txt.match(/(?:حد\s*سود|تیک\s*پروفیت|تارگت|take\s*profit|\btp\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%?/i);
+  const tpMatch = txt.match(
+    /(?:حد\s*سود|تیک\s*پروفیت|تارگت|take\s*profit|\btp\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:%|درصد)?/iu
+  );
   if (tpMatch) {
     const val = Number(tpMatch[1]);
     if (val >= 0.5 && val <= 40) {
       next.takeProfitPct = val;
       highlights.push(`حد سود ${val}%`);
+    } else {
+      riskWarnings.push(`حد سود درخواستی (${val}%) خارج از بازه مجاز 0.5% تا 40% است و اعمال نشد (مقدار فعلی ${next.takeProfitPct}% حفظ شد).`);
     }
   }
 
-  if (txt.length >= 6) {
+  // Single-target vs multi-target exit shares
+  if (/(?:تک\s*تارگت|تک\s*پله|single\s*(?:tp|target))/iu.test(txt)) {
+    next.tp1ClosePct = 100;
+    next.tp2ClosePct = 0;
+    next.tp3ClosePct = 0;
+    highlights.push('سهم خروج: ۱۰۰٪ تک‌تارگت در TP1');
+  } else {
+    const splitMatch = txt.match(
+      /(?:خروج(?:\s*پله\s*ای)?|سهم\s*خروج|split|exit)\s*[:=]?\s*(\d{1,3})\s*[/\-,\s]+\s*(\d{1,3})\s*[/\-,\s]+\s*(\d{1,3})/iu
+    );
+    if (splitMatch) {
+      const s1 = Number(splitMatch[1]);
+      const s2 = Number(splitMatch[2]);
+      const s3 = Number(splitMatch[3]);
+      if (s1 >= 10 && s2 >= 0 && s3 >= 0 && s1 + s2 + s3 === 100) {
+        next.tp1ClosePct = s1;
+        next.tp2ClosePct = s2;
+        next.tp3ClosePct = s3;
+        highlights.push(`سهم خروج پله‌ای: ${s1}% / ${s2}% / ${s3}%`);
+      } else {
+        riskWarnings.push(`سهم خروج پله‌ای (${s1}/${s2}/${s3}) نامعتبر است؛ جمع درصدها باید دقیقاً 100% و TP1 حداقل 10% باشد.`);
+      }
+    }
+  }
+
+  let needsClarification = false;
+  let clarificationQuestion: string | null = null;
+  let ambiguityCode: TrainedAIRules['ambiguityCode'] = null;
+
+  if (dirIntent.conflict) {
+    needsClarification = true;
+    ambiguityCode = 'CONFLICTING_DIRECTION';
+    clarificationQuestion =
+      'دستور جهت معاملات متناقض است (هم‌زمان قیود ناسازگار برای لانگ و شورت یا دوطرفه دیده شد). لطفاً دقیق بنویسید: «فقط لانگ»، «فقط شورت» یا «دوطرفه».';
+  } else if (dirIntent.negatedExclusivity) {
+    needsClarification = true;
+    ambiguityCode = 'NEGATED_DIRECTION_ONLY';
+    clarificationQuestion =
+      'نفی قید تک‌جهت بدون مشخص کردن جایگزین مبهم است. لطفاً صریح مشخص کنید که معاملات «دوطرفه» باشد یا «فقط شورت» / «فقط لانگ»؟';
+  } else if (dirIntent.ambiguousDirectionMention && highlights.length === 0) {
+    needsClarification = true;
+    ambiguityCode = 'AMBIGUOUS_DIRECTION';
+    clarificationQuestion =
+      'جهت معاملات در پیام شما مشخص نیست. لطفاً به‌طور صریح انتخاب کنید: «فقط لانگ»، «فقط شورت» یا «دوطرفه».';
+  } else if (highlights.length === 0 && riskWarnings.length === 0 && txt.length > 0) {
+    needsClarification = true;
+    ambiguityCode = 'UNRECOGNIZED_INSTRUCTION';
+    clarificationQuestion =
+      'قانون معاملاتی مشخصی از این پیام استخراج نشد؛ لطفاً تایم‌فریم، ارزها، اندیکاتورها، جهت (فقط لانگ / فقط شورت / دوطرفه) یا حد ضرر و سود را دقیق بیان کنید.';
+  } else if (highlights.length === 0 && riskWarnings.length > 0) {
+    needsClarification = true;
+    ambiguityCode = 'UNRECOGNIZED_INSTRUCTION';
+    clarificationQuestion = riskWarnings.join(' ');
+  }
+
+  next.needsClarification = needsClarification;
+  next.clarificationQuestion = clarificationQuestion;
+  next.ambiguityCode = ambiguityCode;
+
+  if (!needsClarification && txt.length >= 6) {
     next.riskNotes = [...current.riskNotes.slice(-6), txt.slice(0, 220)];
   }
 
-  return { next, learnedHighlights: highlights };
+  return {
+    next,
+    learnedHighlights: highlights,
+    riskWarnings,
+    needsClarification,
+    clarificationQuestion,
+    ambiguityCode,
+    directionExplicitlySet,
+    riskModeExplicitlySet,
+  };
 }
 
 export function compileTrainedRulesToVisualDef(
@@ -273,15 +644,48 @@ export function compileTrainedRulesToVisualDef(
     shortRules.push({ id: 'ai_s_vol', kind: 'VOLUME_SPIKE', param1: 1.2 });
   }
 
-  const rr = Math.max(1.2, rules.takeProfitPct / Math.max(0.4, rules.stopLossPct));
+  const riskMode: MyAiRiskMode = rules.riskMode === 'ATR' ? 'ATR' : 'PERCENT';
+  const tpClosePcts = normalizeTpCloseSplits(rules.tp1ClosePct, rules.tp2ClosePct, rules.tp3ClosePct);
+  const isSingleTp = tpClosePcts[1] === 0 && tpClosePcts[2] === 0;
+  const slPct = Math.max(0.3, Math.min(15, Number(rules.stopLossPct || 2)));
+  const tp1Pct = Math.max(0.4, Math.min(40, Number(rules.takeProfitPct || 4)));
+  const tp2Pct = isSingleTp ? tp1Pct : Number((tp1Pct * 1.5).toFixed(2));
+  const tp3Pct = isSingleTp ? tp1Pct : Number((tp1Pct * 2.0).toFixed(2));
+  const rr = Math.max(1.2, tp1Pct / Math.max(0.4, slPct));
+
+  if (riskMode === 'ATR') {
+    const slAtrMult = Math.max(0.5, Math.min(6, Number(rules.slAtrMult || 1.8)));
+    const tp1R = Number(Math.max(1.0, rr * 0.5).toFixed(2));
+    const tp2R = Number(Math.max(tp1R + 0.5, rr * 0.85).toFixed(2));
+    const tp3R = Number(Math.max(tp2R + 0.5, rr * 1.2).toFixed(2));
+    return {
+      name: agentName,
+      logic: longRules.length > 2 ? 'ANY' : 'ALL',
+      riskMode: 'ATR',
+      slAtrMult,
+      tp1R,
+      tp2R,
+      tp3R,
+      tpClosePcts,
+      longRules: rules.directionMode === 'SHORT_ONLY' ? [] : longRules,
+      shortRules: rules.directionMode === 'LONG_ONLY' ? [] : shortRules,
+    };
+  }
 
   return {
     name: agentName,
     logic: longRules.length > 2 ? 'ANY' : 'ALL',
-    slAtrMult: Math.max(1.0, Math.min(3.5, rules.stopLossPct * 0.9)),
-    tp1R: Math.max(1.0, Number((rr * 0.5).toFixed(2))),
-    tp2R: Math.max(1.8, Number((rr * 0.85).toFixed(2))),
-    tp3R: Math.max(2.5, Number((rr * 1.2).toFixed(2))),
+    riskMode: 'PERCENT',
+    stopLossPct: slPct,
+    takeProfitPct: tp1Pct,
+    tp1Pct,
+    tp2Pct,
+    tp3Pct,
+    tpClosePcts,
+    slAtrMult: Math.max(0.5, Math.min(6, Number(rules.slAtrMult || 1.8))),
+    tp1R: Number((tp1Pct / slPct).toFixed(2)),
+    tp2R: Number((tp2Pct / slPct).toFixed(2)),
+    tp3R: Number((tp3Pct / slPct).toFixed(2)),
     longRules: rules.directionMode === 'SHORT_ONLY' ? [] : longRules,
     shortRules: rules.directionMode === 'LONG_ONLY' ? [] : shortRules,
   };
@@ -334,12 +738,20 @@ myAiRoutes.get('/', async (c) => {
     resolveUserEntitlement(c.env.DB, user),
   ]);
 
-  const isTrained = Boolean(agent.last_trained_at || String(agent.training_notes || '').trim().length > 0);
+  const rules = parseRulesJson(agent.system_rules_json);
+  const needsClarification = Boolean(rules.needsClarification);
+  const isTrained = Boolean(
+    !needsClarification && (agent.last_trained_at || String(agent.training_notes || '').trim().length > 0)
+  );
   return c.json({
     agent: {
       ...agent,
       isTrained,
-      rules: parseRulesJson(agent.system_rules_json),
+      needsClarification,
+      clarificationQuestion: rules.clarificationQuestion || null,
+      ambiguityCode: rules.ambiguityCode || null,
+      structuredSummary: buildMyAiStructuredSummary(rules),
+      rules,
     },
     messages: messagesRes.results,
     hasActivePlan: entitlement.hasPaidPlan || !entitlement.subscriptionRequired,
@@ -360,12 +772,24 @@ myAiRoutes.post('/chat', async (c) => {
 
   const agent = await ensureAgent(c.env.DB, user.id);
   const currentRules = parseRulesJson(agent.system_rules_json);
-  const { next, learnedHighlights } = extractRulesFromConversation(msgText, currentRules);
+  const extracted = extractRulesFromConversation(msgText, currentRules);
+  const {
+    next,
+    learnedHighlights,
+    riskWarnings,
+    needsClarification,
+    clarificationQuestion,
+    ambiguityCode,
+    directionExplicitlySet,
+    riskModeExplicitlySet,
+  } = extracted;
 
-  const ensemble = await resolveAIEnsemble(c.env, user.id).catch(() => ({ engines: [] }));
+  const ensemble = imageDataUrl || !needsClarification
+    ? await resolveAIEnsemble(c.env, user.id).catch(() => ({ engines: [] }))
+    : { engines: [] };
   let replyText = '';
 
-  if (ensemble.engines.length > 0) {
+  if (ensemble.engines.length > 0 && !needsClarification) {
     const orderedEngines = imageDataUrl
       ? [
           ...ensemble.engines.filter((e) => detectVisionSupport(e.provider, e.model, e.label, e.baseUrl)),
@@ -376,7 +800,8 @@ myAiRoutes.post('/chat', async (c) => {
     const extractorSys = [
       'You are the user’s blank, personal trainable AI trading assistant inside Dollarino ("هوش مصنوعی من").',
       'Analyze the user’s instructions (and optional chart/setup screenshot) and return a warm concise reply + updated JSON rules at the very end wrapped in <RULES_JSON>{...}</RULES_JSON>.',
-      'Allowed JSON keys: style ("SCALP"|"SWING"|"TREND"|"HYBRID"), timeframe ("1m"|"5m"|"15m"|"30m"|"1h"|"4h"|"1d"), directionMode ("BOTH"|"LONG_ONLY"|"SHORT_ONLY"), symbols (string[] like ["BTCUSDT","ETHUSDT"]), indicators (subset of ["EMA_CROSS","RSI","MACD","BOLLINGER","SUPERTREND","VOLUME"]), rsiOversold (10-45), rsiOverbought (55-90), emaFast (3-50), emaSlow (10-200), stopLossPct (0.3-15), takeProfitPct (0.5-40), maxLeverage (1-50).',
+      'CRITICAL RULE: Never change or override `directionMode` or `riskMode` if the baseline already sets a specific constraint or explicit mode.',
+      'Allowed JSON keys: style ("SCALP"|"SWING"|"TREND"|"HYBRID"), timeframe ("1m"|"5m"|"15m"|"30m"|"1h"|"4h"|"1d"), directionMode ("BOTH"|"LONG_ONLY"|"SHORT_ONLY"), riskMode ("PERCENT"|"ATR"), slAtrMult (0.5-6), symbols (string[] like ["BTCUSDT","ETHUSDT"]), indicators (subset of ["EMA_CROSS","RSI","MACD","BOLLINGER","SUPERTREND","VOLUME"]), rsiOversold (10-45), rsiOverbought (55-90), emaFast (3-50), emaSlow (10-200), stopLossPct (0.3-15), takeProfitPct (0.5-40), maxLeverage (1-25).',
       `Current rules baseline: ${JSON.stringify(next)}`,
     ].join('\n');
 
@@ -394,7 +819,18 @@ myAiRoutes.post('/chat', async (c) => {
             const parsed = JSON.parse(jsonMatch[1].trim()) as Partial<TrainedAIRules>;
             if (parsed.timeframe) next.timeframe = parsed.timeframe;
             if (parsed.style) next.style = parsed.style;
-            if (parsed.directionMode) next.directionMode = parsed.directionMode;
+            if (
+              !directionExplicitlySet &&
+              (parsed.directionMode === 'BOTH' || parsed.directionMode === 'LONG_ONLY' || parsed.directionMode === 'SHORT_ONLY')
+            ) {
+              next.directionMode = parsed.directionMode;
+            }
+            if (!riskModeExplicitlySet && (parsed.riskMode === 'PERCENT' || parsed.riskMode === 'ATR')) {
+              next.riskMode = parsed.riskMode;
+            }
+            if (typeof parsed.slAtrMult === 'number' && parsed.slAtrMult >= 0.5 && parsed.slAtrMult <= 6) {
+              next.slAtrMult = Number(parsed.slAtrMult);
+            }
             if (Array.isArray(parsed.symbols) && parsed.symbols.length) {
               next.symbols = parsed.symbols.map((s) => String(s).toUpperCase()).slice(0, 12);
             }
@@ -404,13 +840,13 @@ myAiRoutes.post('/chat', async (c) => {
               );
               if (validInd.length) next.indicators = Array.from(new Set(validInd));
             }
-            if (typeof parsed.stopLossPct === 'number' && parsed.stopLossPct >= 0.3 && parsed.stopLossPct <= 15) {
+            if (!riskModeExplicitlySet && typeof parsed.stopLossPct === 'number' && parsed.stopLossPct >= 0.3 && parsed.stopLossPct <= 15) {
               next.stopLossPct = Number(parsed.stopLossPct);
             }
             if (typeof parsed.takeProfitPct === 'number' && parsed.takeProfitPct >= 0.5 && parsed.takeProfitPct <= 40) {
               next.takeProfitPct = Number(parsed.takeProfitPct);
             }
-            if (typeof parsed.maxLeverage === 'number' && parsed.maxLeverage >= 1 && parsed.maxLeverage <= 50) {
+            if (typeof parsed.maxLeverage === 'number' && parsed.maxLeverage >= 1 && parsed.maxLeverage <= 25) {
               next.maxLeverage = Math.round(parsed.maxLeverage);
             }
             if (typeof parsed.emaFast === 'number' && parsed.emaFast >= 3 && parsed.emaFast <= 100) {
@@ -437,30 +873,54 @@ myAiRoutes.post('/chat', async (c) => {
     }
   }
 
-  const nextNotes = `${agent.training_notes ? `${agent.training_notes}\n` : ''}• ${msgText}`.slice(-4000);
+  const nextNotes = needsClarification
+    ? agent.training_notes || ''
+    : `${agent.training_notes ? `${agent.training_notes}\n` : ''}• ${msgText}`.slice(-4000);
   const nextName = body.agentName?.trim() ? body.agentName.trim().slice(0, 60) : agent.name;
 
-  await c.env.DB.prepare(
-    `UPDATE user_ai_agents
-     SET name = ?, training_notes = ?, system_rules_json = ?, last_trained_at = datetime('now'), updated_at = datetime('now')
-     WHERE user_id = ?`
-  ).bind(nextName, nextNotes, JSON.stringify(next), user.id).run();
+  if (needsClarification) {
+    await c.env.DB.prepare(
+      `UPDATE user_ai_agents
+       SET name = ?, system_rules_json = ?, is_active_for_trading = 0, updated_at = datetime('now')
+       WHERE user_id = ?`
+    ).bind(nextName, JSON.stringify(next), user.id).run();
+    await toggleTradingEngine(c.env.DB, user.id, 'MY_AI', false, {
+      auditSource: 'my_ai_needs_clarification',
+    }).catch(() => {});
+  } else {
+    await c.env.DB.prepare(
+      `UPDATE user_ai_agents
+       SET name = ?, training_notes = ?, system_rules_json = ?, last_trained_at = datetime('now'), updated_at = datetime('now')
+       WHERE user_id = ?`
+    ).bind(nextName, nextNotes, JSON.stringify(next), user.id).run();
+  }
 
   await c.env.DB.prepare(
     `INSERT INTO user_ai_messages (id, user_id, role, content) VALUES (?, ?, 'user', ?)`
   ).bind(randomId('msg'), user.id, imageDataUrl ? `📷 [تصویر ستاپ] ${msgText}` : msgText).run();
 
-  if (!replyText.trim()) {
+  const structuredSummary = buildMyAiStructuredSummary(next);
+
+  if (needsClarification) {
+    replyText = `⚠️ پیش از ثبت یا فعال‌سازی استراتژی، نیاز به شفاف‌سازی دارم:\n\n${clarificationQuestion}\n\n📌 تنظیمات فعلی بدون تغییر باقی ماند:\n• جهت فعلی: ${structuredSummary.directionLabelFa}\n• تایم‌فریم: ${structuredSummary.timeframe} · ارزها: ${structuredSummary.symbols.join('، ')}`;
+  } else if (!replyText.trim()) {
+    const tpLine = structuredSummary.tpTargets
+      .map((t) => `${t.target} (${t.closePct}% خروج): ${t.pct !== null ? `${t.pct}%` : `${t.rMult}R`}`)
+      .join(' / ');
     const summaryParts = [
-      `تایم‌فریم: ${next.timeframe}`,
-      `سبک: ${next.style}`,
-      `ارزها: ${next.symbols.join('، ')}`,
-      `اندیکاتورها: ${next.indicators.join(' + ')}`,
-      `حد ضرر ${next.stopLossPct}% · حد سود ${next.takeProfitPct}% · اهرم ${next.maxLeverage}x`,
+      `جهت: ${structuredSummary.directionLabelFa}`,
+      `حالت ریسک: ${structuredSummary.riskModeLabelFa}`,
+      `حد ضرر: ${structuredSummary.stopLossSummaryFa}`,
+      `اهداف: ${tpLine}`,
+      `تایم‌فریم: ${structuredSummary.timeframe} · اهرم ${structuredSummary.maxLeverage}x`,
+      `ارزها: ${structuredSummary.symbols.join('، ')}`,
     ];
+    const warnBlock = riskWarnings.length > 0 ? `\n\n⚠️ هشدارهای محدودیت ریسک:\n• ${riskWarnings.join('\n• ')}` : '';
     replyText = learnedHighlights.length > 0
-      ? `✅ عالی! این موارد را یاد گرفتم و در مغز معاملاتی‌ام ثبت کردم:\n• ${learnedHighlights.join('\n• ')}\n\n📌 پروفایل فعلی استراتژی من:\n${summaryParts.join(' | ')}\n\nمی‌توانید جزئیات بیشتری یاد بدهید، روی بازار تست بگیرید یا دکمه «فعال‌سازی ترید با هوش مصنوعی من» را بزنید.`
-      : `🧠 پیام شما به عنوان دستورالعمل شخصی در حافظه‌ام ثبت شد!\nبرای اینکه دقیق‌تر معامله کنم، می‌توانید تایم‌فریم (مثلاً 15m)، اندیکاتورها (RSI / EMA / MACD)، حد ضرر و سود یا ارزها را هم مشخص کنید.\n\n📌 وضعیت فعلی: ${summaryParts.join(' | ')}`;
+      ? `✅ عالی! این موارد را یاد گرفتم و در مغز معاملاتی‌ام ثبت کردم:\n• ${learnedHighlights.join('\n• ')}${warnBlock}\n\n📌 خلاصه ساختاریافته برای تایید شما:\n${summaryParts.join(' | ')}\n\nاگر این قوانین تایید است، می‌توانید روی بازار تست بگیرید یا دکمه «فعال‌سازی ترید با هوش مصنوعی من» را بزنید.`
+      : `🧠 پیام شما دریافت شد! برای اینکه استراتژی دقیق بر اساس کندل و ریسک شما ساخته شود، لطفاً این موارد را مشخص کنید: تایم‌فریم (مثلاً 15m یا 1h)، جهت معامله (فقط خرید / فقط فروش / دوطرفه)، حد ضرر (مثلاً 2%)، حد سود و اهرم مجاز (1x تا 25x).${warnBlock}\n\n📌 وضعیت فعلی استراتژی: ${summaryParts.join(' | ')}`;
+  } else if (riskWarnings.length > 0) {
+    replyText = `${replyText}\n\n⚠️ هشدارهای محدودیت ریسک:\n• ${riskWarnings.join('\n• ')}`;
   }
 
   const assistantMsgId = randomId('msg');
@@ -468,12 +928,19 @@ myAiRoutes.post('/chat', async (c) => {
     `INSERT INTO user_ai_messages (id, user_id, role, content, extracted_rules_json) VALUES (?, ?, 'assistant', ?, ?)`
   ).bind(assistantMsgId, user.id, replyText, JSON.stringify(next)).run();
 
+  const isTrainedAfter = Boolean(!needsClarification && (nextNotes.trim().length > 0 || agent.last_trained_at));
+
   return c.json({
     ok: true,
-    isTrained: true,
+    isTrained: isTrainedAfter,
+    needsClarification,
+    clarificationQuestion,
+    ambiguityCode,
+    structuredSummary,
     reply: replyText,
     rules: next,
     learnedHighlights,
+    riskWarnings,
   });
 });
 
@@ -482,6 +949,76 @@ function ensureUsdtSymbol(raw: string): string {
   if (!clean) return 'BTCUSDT';
   return clean.endsWith('USDT') || clean.endsWith('USDC') || clean.endsWith('USD') ? clean : `${clean}USDT`;
 }
+
+myAiRoutes.post('/risk-config', async (c) => {
+  const user = c.get('user');
+  const body = await c.req
+    .json<{
+      riskMode?: MyAiRiskMode;
+      stopLossPct?: number;
+      takeProfitPct?: number;
+      slAtrMult?: number;
+      tpClosePcts?: [number, number, number];
+    }>()
+    .catch(() => ({} as Record<string, unknown>));
+
+  const agent = await ensureAgent(c.env.DB, user.id);
+  const rules = parseRulesJson(agent.system_rules_json);
+
+  if (body.riskMode === 'PERCENT' || body.riskMode === 'ATR') {
+    rules.riskMode = body.riskMode;
+  }
+  if (typeof body.stopLossPct === 'number' && Number.isFinite(body.stopLossPct)) {
+    if (body.stopLossPct < 0.3 || body.stopLossPct > 15) {
+      return c.json({ ok: false, error: 'حد ضرر درصدی باید بین 0.3% تا 15% باشد.' }, 400);
+    }
+    rules.stopLossPct = Number(body.stopLossPct);
+  }
+  if (typeof body.takeProfitPct === 'number' && Number.isFinite(body.takeProfitPct)) {
+    if (body.takeProfitPct < 0.4 || body.takeProfitPct > 40) {
+      return c.json({ ok: false, error: 'حد سود درصدی باید بین 0.4% تا 40% باشد.' }, 400);
+    }
+    rules.takeProfitPct = Number(body.takeProfitPct);
+  }
+  if (typeof body.slAtrMult === 'number' && Number.isFinite(body.slAtrMult)) {
+    if (body.slAtrMult < 0.5 || body.slAtrMult > 6) {
+      return c.json({ ok: false, error: 'ضریب ATR حد ضرر باید بین 0.5 تا 6 باشد.' }, 400);
+    }
+    rules.slAtrMult = Number(body.slAtrMult);
+  }
+  if (Array.isArray(body.tpClosePcts)) {
+    if (body.tpClosePcts.length !== 3) {
+      return c.json({ ok: false, error: 'سهم خروج تارگت‌ها باید دقیقاً ۳ عدد باشد.' }, 400);
+    }
+    const [a, b, cVal] = body.tpClosePcts.map(Number);
+    if (
+      !Number.isFinite(a) ||
+      !Number.isFinite(b) ||
+      !Number.isFinite(cVal) ||
+      a! < 10 ||
+      b! < 0 ||
+      cVal! < 0 ||
+      Math.abs(a! + b! + cVal! - 100) > 0.1
+    ) {
+      return c.json({ ok: false, error: 'مجموع سهم خروج پله‌های حد سود باید دقیقاً ۱۰۰٪ باشد.' }, 400);
+    }
+    rules.tp1ClosePct = Math.round(a!);
+    rules.tp2ClosePct = Math.round(b!);
+    rules.tp3ClosePct = 100 - rules.tp1ClosePct - rules.tp2ClosePct;
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE user_ai_agents SET system_rules_json = ?, updated_at = datetime('now') WHERE user_id = ?`
+  )
+    .bind(JSON.stringify(rules), user.id)
+    .run();
+
+  return c.json({
+    ok: true,
+    rules,
+    structuredSummary: buildMyAiStructuredSummary(rules),
+  });
+});
 
 myAiRoutes.post('/test', async (c) => {
   const user = c.get('user');
@@ -508,6 +1045,17 @@ myAiRoutes.post('/test', async (c) => {
   const candles = await adapter.getKlines(symbol, tf, 320);
   const visualDef = compileTrainedRulesToVisualDef(rules, agent.name);
   const evalRes = evaluateCustomStrategy('visual', JSON.stringify(visualDef), candles, tf);
+  const lastSig = evalRes.signals[evalRes.signals.length - 1];
+  const estimatedAtrPct =
+    lastSig && lastSig.price > 0 && lastSig.atr > 0
+      ? Number(((lastSig.atr / lastSig.price) * 100).toFixed(3))
+      : null;
+
+  const [tp1ClosePct, tp2ClosePct, tp3ClosePct] = normalizeTpCloseSplits(
+    rules.tp1ClosePct,
+    rules.tp2ClosePct,
+    rules.tp3ClosePct
+  );
 
   const bt = candles.length >= 40
     ? runBacktest(candles, [], {
@@ -517,9 +1065,9 @@ myAiRoutes.post('/test', async (c) => {
         initialBalance,
         marginPct: 10,
         leverage: rules.maxLeverage,
-        tp1ClosePct: 40,
-        tp2ClosePct: 30,
-        tp3ClosePct: 30,
+        tp1ClosePct,
+        tp2ClosePct,
+        tp3ClosePct,
         autoBreakevenOnTp1: true,
         moveSlToTp1OnTp2: true,
         customSignals: evalRes.signals,
@@ -531,6 +1079,9 @@ myAiRoutes.post('/test', async (c) => {
     symbol,
     timeframe: tf,
     initialBalance,
+    riskMode: rules.riskMode,
+    estimatedAtrPct,
+    structuredSummary: buildMyAiStructuredSummary(rules, estimatedAtrPct),
     latestSignal: evalRes.latestSignal,
     markersCount: evalRes.markers.length,
     backtest: bt ? { metrics: bt.metrics, equityCurve: bt.equityCurve } : null,
@@ -549,6 +1100,18 @@ myAiRoutes.post('/activate', async (c) => {
   const isTrained = Boolean(agent.last_trained_at || String(agent.training_notes || '').trim().length > 0);
 
   if (active) {
+    if (rules.needsClarification) {
+      return c.json(
+        {
+          ok: false,
+          code: 'MY_AI_NEEDS_CLARIFICATION',
+          error:
+            rules.clarificationQuestion ||
+            'دستور جهت یا قوانین هوش مصنوعی شخصی هنوز مبهم است و نیاز به شفاف‌سازی دارد.',
+        },
+        400
+      );
+    }
     if (!isTrained) {
       return c.json(
         {
@@ -572,6 +1135,11 @@ myAiRoutes.post('/activate', async (c) => {
       auditSource: 'my_ai_activate',
     });
 
+    const [tp1ClosePct, tp2ClosePct, tp3ClosePct] = normalizeTpCloseSplits(
+      rules.tp1ClosePct,
+      rules.tp2ClosePct,
+      rules.tp3ClosePct
+    );
     const cfg = await c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ?`)
       .bind(user.id).first<{ trading_mode: string }>();
     const nextState = body.startBot ? (cfg?.trading_mode === 'LIVE' ? 'RUNNING_LIVE' : 'RUNNING_PAPER') : undefined;
@@ -580,6 +1148,9 @@ myAiRoutes.post('/activate', async (c) => {
        SET entry_timeframe = ?,
            max_leverage = ?,
            direction_mode = ?,
+           tp1_close_pct = ?,
+           tp2_close_pct = ?,
+           tp3_close_pct = ?,
            watchlist_json = ?,
            symbol = ?,
            ${nextState ? 'bot_state = ?,' : ''}
@@ -587,8 +1158,29 @@ myAiRoutes.post('/activate', async (c) => {
        WHERE user_id = ?`
     ).bind(
       ...(nextState
-        ? [rules.timeframe, rules.maxLeverage, rules.directionMode, JSON.stringify(rules.symbols), rules.symbols[0] || 'BTCUSDT', nextState, user.id]
-        : [rules.timeframe, rules.maxLeverage, rules.directionMode, JSON.stringify(rules.symbols), rules.symbols[0] || 'BTCUSDT', user.id])
+        ? [
+            rules.timeframe,
+            rules.maxLeverage,
+            rules.directionMode,
+            tp1ClosePct,
+            tp2ClosePct,
+            tp3ClosePct,
+            JSON.stringify(rules.symbols),
+            rules.symbols[0] || 'BTCUSDT',
+            nextState,
+            user.id,
+          ]
+        : [
+            rules.timeframe,
+            rules.maxLeverage,
+            rules.directionMode,
+            tp1ClosePct,
+            tp2ClosePct,
+            tp3ClosePct,
+            JSON.stringify(rules.symbols),
+            rules.symbols[0] || 'BTCUSDT',
+            user.id,
+          ])
     ).run();
 
     if (body.startBot && c.env.TRADING_BOT_DO) {
@@ -708,12 +1300,13 @@ myAiRoutes.post('/convert-strategy', async (c) => {
       if (Array.isArray(parsed.longRules) || Array.isArray(parsed.shortRules)) {
         title = String(parsed.name || title).slice(0, 60);
         visualDef = {
+          ...visualDef,
           name: title,
           logic: parsed.logic === 'ANY' ? 'ANY' : 'ALL',
-          slAtrMult: Number(parsed.slAtrMult || 1.8),
-          tp1R: Number(parsed.tp1R || 1.4),
-          tp2R: Number(parsed.tp2R || 2.5),
-          tp3R: Number(parsed.tp3R || 3.8),
+          slAtrMult: visualDef.riskMode === 'PERCENT' ? visualDef.slAtrMult : Number(parsed.slAtrMult || visualDef.slAtrMult || 1.8),
+          tp1R: Number(parsed.tp1R || visualDef.tp1R || 1.4),
+          tp2R: Number(parsed.tp2R || visualDef.tp2R || 2.5),
+          tp3R: Number(parsed.tp3R || visualDef.tp3R || 3.8),
           longRules: Array.isArray(parsed.longRules) ? parsed.longRules.slice(0, 6) : visualDef.longRules,
           shortRules: Array.isArray(parsed.shortRules) ? parsed.shortRules.slice(0, 6) : visualDef.shortRules,
         };

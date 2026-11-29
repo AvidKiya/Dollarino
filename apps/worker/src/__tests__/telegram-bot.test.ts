@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import type { Env } from '../env.js';
@@ -23,7 +23,7 @@ interface RecordedTgCall {
   body: Record<string, unknown>;
 }
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 let tgCalls: RecordedTgCall[] = [];
 const realFetch = globalThis.fetch;
@@ -53,7 +53,7 @@ function makeEnv(): Env {
 
 describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extension Suite', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'tg-test-db' },
@@ -960,7 +960,7 @@ describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extensio
     expect(dexTrade.status).toBe(200);
 
     // 6. Verify Owner Admin Overview & DEX Trades Endpoint
-    await db.prepare(`UPDATE users SET role = 'owner' WHERE id = ?`).bind(regJson.user.id).run();
+    await db.prepare(`UPDATE users SET role = 'owner', totp_enabled = 1 WHERE id = ?`).bind(regJson.user.id).run();
     const [adminOv, adminDex] = await Promise.all([
       worker.fetch(
         new Request('https://dollarino.test/api/admin/overview', {

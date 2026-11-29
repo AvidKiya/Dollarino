@@ -330,9 +330,50 @@ export function OnboardingAcademyModal({
             </div>
           </div>
 
-          {/* Step 0: Overview + Animated Live Bot & PnL Preview */}
+          {/* Step 0: Overview + Beginner Quick-Start Button (FTU-01) */}
           {step === 0 && (
             <div className="space-y-3">
+              <div className="rounded-2xl p-4 border border-emerald-500/35 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1 flex-1 min-w-[200px]">
+                  <p className="text-xs sm:text-sm font-black text-main flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>{isFa ? 'تازه‌وارد هستید؟ با یک کلیک سریع وارد حساب دمو شوید!' : 'New to trading? Start risk-free in 1 click!'}</span>
+                  </p>
+                  <p className="text-[11px] text-sub leading-relaxed">
+                    {isFa
+                      ? 'بدون نیاز به تور ۸ مرحله‌ای، مستقیماً با $10,000 سرمایه تمرینی رایگان و راهنمای قدم‌به‌قدم شروع کنید.'
+                      : 'Skip the 8-step tour and jump straight into your free $10,000 Demo simulator.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setTradingMode('PAPER');
+                    setExecMode('MANUAL_CONFIRM');
+                    void (async () => {
+                      setBusy(true);
+                      try {
+                        await apiFetch('/api/trustwallet/execution-mode', {
+                          method: 'POST',
+                          body: JSON.stringify({ executionMode: 'MANUAL_CONFIRM', tradingMode: 'PAPER', syncCopyRules: true }),
+                        }).catch(() => null);
+                        localStorage.setItem(`dollarino_academy_done_${user.id}`, '1');
+                        tgNotifyHaptic('success');
+                        await onDone();
+                        onClose();
+                      } finally {
+                        setBusy(false);
+                      }
+                    })();
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-xs font-black inline-flex items-center gap-1.5 shrink-0 shadow"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{busy ? '...' : isFa ? 'شروع سریع با دمو ($10K)' : 'Quick Start Free Demo'}</span>
+                </button>
+              </div>
+
               <div className="rounded-2xl p-4 bg-gradient-to-br from-[#06122B] to-[#0D2558] text-white border border-sky-400/25 relative overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-3 relative z-10">
                   <div className="flex items-center gap-2.5">

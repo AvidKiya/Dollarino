@@ -39,11 +39,12 @@
 |---|---|
 | CI روی `main` | ✅ هر دو ورک‌فلو سبز |
 | مهاجرت‌های D1 | ⏳ ۵۹/۵۹ تا `0059` **محلی** — روی پروداکشن تا مرج PR #18 روی `0058` است |
-| تست‌ها | ✅ 19/19 core · 182/182 worker (۳۸ سوئیت) |
+| تست‌ها | ✅ 20/20 core · 7/7 web · 207/207 worker = **۲۳۴ تست** (۴۶ فایل) |
 | Typecheck | ✅ ۰ خطا |
 | گارد نسخه | ✅ `11.7.2` روی **۱۴** سطح |
+| زنجیرهٔ ابزار | ✅ Node 22.12+ · wrangler 4.169.1 · vitest 4.1.12 · vite 8.4.0 · miniflare 5 |
 | آسیب‌پذیری Production | ✅ `npm audit --omit=dev` → **۰** |
-| آسیب‌پذیری devDependencies | ⚠️ ۱۳ مورد (۲ critical) — همه در `devDependencies`، نیازمند ارتقای major (`vitest 4`/`vite 8`/`wrangler 4`) |
+| آسیب‌پذیری devDependencies | ✅ **۰ مورد** — ارتقای major انجام شد و `npm audit` کامل پاک شد |
 | APK اندروید | ✅ ساخته می‌شود (unsigned release) |
 | Secret لو‌رفته در کد | ✅ هیچ‌کدام |
 | توکن `cfut_…` که در چت گذاشته شد | ⚠️ **هنوز باطل نشده — اقدام کاربر لازم است** |
@@ -126,6 +127,46 @@
   - **ریسک باقی‌مانده:** فقط زنجیرهٔ ابزار توسعه/CI. ارتقا نیازمند major است (`vitest 4`، `vite 8`، `wrangler 4`) و در پنجرهٔ جداگانه با اجرای کامل تست انجام می‌شود.
 - **وضعیت:** ⏳ روی شاخهٔ `arena/dbcebfb2-dollarino` (PR #18).
 - **امنیت:** این بسته خودش یک دور سخت‌سازی است (قفل نقش مالک با تریگر، `revoked_tokens`/`jti`، الزام رمز فعلی در تغییر رمز، ورودی معتبر سفارش، ایزوله‌سازی دمو/واقعی، `provider: 'builtin'` برای AI بدون کلید). **اقدام لازم پیش از دیپلوی: `ADMIN_BOOTSTRAP_SECRET` در Secrets.**
+
+### 2026-11-29 — حسابرسی اشتراک‌گذاری عمومی گوگل درایو
+- **درخواست:** لینک‌های دسترسی عمومی پروژه برای همکاران (تب QA و تب GitHub/Security) به اشتراک گذاشته شد.
+- **دسترسی‌های تأییدشده با API:** `01 — Dollarino Project`، `01 — Latest Version` و `02 — Previous Versions Archive` همه `anyoneWithLink / reader` با `allowFileDiscovery = false` (فقط با لینک، ایندکس‌پذیر نیست — درست).
+- **تأیید کنترل بحرانی:** پوشهٔ `TrustWalletBackup` **فقط `owner`** است ✅ (هیچ دسترسی عمومی ندارد).
+- **یافتهٔ نیازمند اقدام — `KIYA Proxy`:** پوشهٔ `1FTz3mn26TTEHBcob4jJ9Cs0UVFXXJgMG` هنوز `anyoneWithLink / reader` است و **برای همهٔ دنیا** در دسترس. محتوایش اسکن شد: `wrangler.toml` (placeholder `YOUR_D1_DATABASE_ID_HERE`)، `worker-kiya-proxy.js` (۵۱۶KB) — **هیچ Secret هاردکدی پیدا نشد** (`cfut_`/`ghp_`/`sk-`/`AIza`/PRIVATE KEY/توکن تلگرام = صفر مورد؛ همه از `env.IOT_DB`/`env.RELAY_IP`)، تنها نشت اطلاعاتی: نام relay پیش‌فرض. **پیشنهاد: بستن دسترسی عمومی چون ارتباطی به دلارینو ندارد.**
+- **حسابرسی محتوای عمومی (اسکن واقعی فایل‌ها):**
+  - `Dollarino-V11.7.2-Complete-Audited-QA002.zip`: فایل حساس صفر؛ فقط `.dev.vars.example` و `.env.example` (هر دو placeholder خالی). دو match الگوی secret = **false positive** (توکن تستی جعلی `777888999:AA_SUPER_SECRET_DB_BOT_TOKEN_V105` و دادهٔ base64 فونت در `card-assets.ts`).
+  - `Dollarino-Workspace-Project.zip` (بکاپ V11.5): `.dev.vars` واقعی / keystore / `.jks` / کلید خصوصی = **صفر**؛ توکن‌های `SESSION_JWT_SECRET`/`MASTER_ENCRYPTION_KEY` فقط داخل `__tests__` و جعلی.
+  - `Workspace-Uploads.zip` (۶ تصویر، بررسی بصری): ۴ اسکرین‌شات از سشن Arena (شامل URL سشن `arena.ai/agent/01a11423-…`، نام `AvidKiya/Admin`، آمار تست) + ۲ تصویر گرافیکی بی‌خطر (rocket/vault). **بدون کلید یا توکن.**
+- **⚠️ ریسک باقی‌مانده (مهم):** کد عمومی رمز پیش‌فرض مالک را مستند می‌کند (`admin` / `admin123` — در `AdminSecuritySetupGate.tsx`). مهاجرت `0059` فقط حساب seed **استفاده‌نشده** را حذف می‌کند (شرط: `username='admin'` **و** `must_change_credentials=1`). اگر مالک قدیمی هنوز رمز پیش‌فرض دارد و `must_change_credentials=0` است، حساب از پاکسازی جان سالم به‌در می‌برد.
+  - **کاهش ریسک موجود:** ورود مستقیم توکن نمی‌دهد؛ `must_change_credentials=1` ⇒ `403 ADMIN_CREDENTIAL_CHANGE_REQUIRED` به‌جز مسیرهای setup. ولی این محافظ به پرچم DB وابسته است، نه به یک کنترل ساختاری.
+  - **اقدام لازم:** از `AdminSecuritySetupGate` عبور کنید و ۲FA را فعال کنید؛ بعد از آن ورود بدون کد پویا ممکن نیست.
+- **اعتبارسنجی:** ریپوی GitHub (`AvidKiya/Dollarino`) از قبل **public** است (`private=false`) ⇒ ریسک افشای کد، ریسکِ **قبلی** است و از این اشتراک‌گذاری درایو ناشی نمی‌شود.
+- **وضعیت:** ✅ حسابرسی کامل — بدون تغییر فایل در مخزن.
+- **امنیت:** اقدامات پیشنهادی: (۱) بستن `anyoneWithLink` روی `KIYA Proxy` و پوشهٔ `Dollarino Workspace Backup`/`Workspace Archive` اگر لازم نیست عمومی باشند؛ (۲) چرخش رمز مالک + ۲FA؛ (۳) باطل‌کردن توکن `cfut_…`.
+
+### 2026-11-29 — همگام‌سازی بستهٔ QA-004 (Node 22 / wrangler 4 / vitest 4)
+- **منبع:** `Dollarino-V11.7.2-QA004-Complete-Final.zip` (۲۰۲۶-۱۱-۲۹ ۱۷:۴۸ UTC، ۱۰.۸ MB) + `QA-004-RESPONSE.md` (۲۹ KB) + `RELEASE-MANIFEST-QA004.json`.
+- **یافته‌های رفع‌شده در بسته:** `D19` (قفل ۱۶فیلدی setup + `staleConsentAccepted`)، `D16` (بازیابی اتمیک کاشی فعال پس از reload)، `D13` (ارتقای زنجیرهٔ ابزار)، `D12` (۲ نقص واقعی چیدمان + ماتریس ۳۵ ردیفه)، `D14` (مانیفست تفکیک سورس از خروجی بیلد).
+- **دستاورد امنیتی اصلی:** `npm audit` **کامل** (نه فقط production) → **`found 0 vulnerabilities`**؛ قبلاً ۱۳ مورد (۲ critical). ارتقا: `wrangler 4.169.1`، `vitest 4.1.12`، `vite 8.4.0`، `miniflare 5.20261127.1-beta`، `undici 7.30.2`، `ws 8.21.0`، `sharp 0.35.5`، `esbuild 0.28.2` + `.nvmrc`/`engines` روی Node `>=22.12.0`.
+- **شکاف واقعی CI که خودم پیدا و رفع کردم:** بسته ۷ تست جدید `apps/web` اضافه کرده بود (`qa003-web-logic`، `qa004-d16-d19-react`) ولی `scripts/run-tests.mjs` فقط `packages/core` و `apps/worker` را اجرا می‌کرد ⇒ **آن ۷ تست هرگز در CI اجرا نمی‌شدند**. `apps/web` اضافه شد؛ مجموع ۱۸۹ → **۲۳۴ تست**.
+- **باگ تکراری بسته (سومین بار):** stub شبکه دوباره از `pine-v6-supercharts.test.ts` حذف شده بود؛ نسخهٔ hermetic با همان assertionها برگردانده و روی ساختار جدید بسته (`helpers/miniflare.ts` + `helpers/split-sql.ts`) پورت شد.
+- **فایل حفظ‌شده از مخزن:** `wrangler.toml` (بسته متغیرهای `OWNER_TELEGRAM_ID`/`DEFAULT_SIGNAL_CHANNEL`/`HILINKUP_*` را ندارد).
+- **تأیید مثبت:** بسته **نسخهٔ اصلاح‌شدهٔ ورک‌فلوهای ما** را دارد (`cf-step.sh`، PR trigger، schedule) و فیکس‌های اندروید (`PublicAssetsPathHandler`، `KeysDownloader`) هم در آن هست ⇒ این بار نیازی به بازگردانی ورک‌فلو نبود، فقط `node-version: 22`.
+- **بررسی‌های لوکال (Node v22.22.3):** `npm ci` ✅ · `npm audit` کامل **۰** · typecheck **۰ خطا** · `run-tests.mjs` **20/20 + 7/7 + 207/207 = ۲۳۴** · بیلد + گارد **۱۴/۱۴** · `wrangler 4.169.1 --dry-run` ✅ · مهاجرت **۵۹/۵۹**.
+- **ریسک ارتقا که بررسی شد:** دستورات `wrangler d1 migrations apply` / `deploy` / `pages deploy` بدون تغییر با wrangler 4 کار می‌کنند (dry-run با D1 binding تأیید کرد).
+- **حادثهٔ ثبت‌شده:** در جریان همگام‌سازی، `WORKLOG.md` (که بسته ندارد) حذف شد؛ از `origin/arena/21fb7dd8` (`1b88c1e`) بازیابی شد — هیچ ردیفی گم نشد.
+- **وضعیت:** ⏳ شاخهٔ `arena/21fb7dd8-dollarino` (کامیت `acc3aea`).
+- **امنیت:** بستهٔ مثبت — سطح CVE صفر شد. اقدامات باز همچنان: `ADMIN_BOOTSTRAP_SECRET`، باطل‌کردن `cfut_…`، بستن `anyoneWithLink` روی `KIYA Proxy`، چرخش رمز پیش‌فرض مالک.
+
+### 2026-11-29 — رفع ناپایداری واقعی CI (اشتراک D1 بین سوئیت‌های موازی)
+- **مسئله:** run `46295657136` در CI شکست خورد: `v116-dapp-upgrade.test.ts` → `AssertionError: expected 1 to be 3` (`closedCount`)، در حالی که همان تست لوکال **۳ بار پشت‌سرهم** پاس شده بود.
+- **تشخیص:** `pine-v6-supercharts.test.ts` و `v116-dapp-upgrade.test.ts` هر دو `d1Databases: ['DB']` را **بدون نام یکتا و بدون مسیر persistence** تعریف می‌کردند. با Miniflare 5 (همراه wrangler 4) این شکل خلاصه می‌تواند همان **انبار D1 پیش‌فرض** را به دو سوئیت همزمان بدهد ⇒ ردیف‌های seed یک سوئیت (`trades`/`dex_trades`/`perp_dex_orders`) به سوئیت دیگر نشت می‌کند و شمارش batch-close غلط می‌شود. لوکال فقط به‌خاطر تفاوت زمان‌بندی پاس می‌شد.
+- **رفع:** نام دیتابیس یکتا برای هر سوئیت + `d1Persist: false` (`test-pine-v6-supercharts` و `test-v116-dapp-upgrade`). **هیچ assertion/تستی حذف یا skip نشد.**
+- **تأیید:** سه اجرای متوالی `node scripts/run-tests.mjs` → **20/20 + 7/7 + 207/207** هر بار. CI: `46296858490` ✅ و APK `46296858501` ✅.
+- **کشف جانبی مهم:** در `vitest@4` فلگ‌های `--minWorkers`/`--maxWorkers` از CLI **حذف شده‌اند** (`CACError: Unknown option`). این دقیقاً همان دلیلی است که کانفیگ‌محور بودن مرزهای worker در `vitest.config.base.mts` نجات‌بخش شد.
+- **فایل‌ها:** `apps/worker/src/__tests__/pine-v6-supercharts.test.ts`، `apps/worker/src/__tests__/v116-dapp-upgrade.test.ts`.
+- **وضعیت:** ✅ کامیت `b899619` — PR #19 سبز (`MERGEABLE`/`CLEAN`).
+- **امنیت:** بدون تغییر سطح دسترسی؛ فقط ایزوله‌سازی محیط تست.
 
 ---
 

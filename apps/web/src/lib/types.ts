@@ -155,6 +155,8 @@ export interface TerminalTradeOverlay {
   symbol: string;
   direction?: 'LONG' | 'SHORT';
   timeframe?: Timeframe;
+  leverage?: number;
+  autoOpenChart?: boolean;
   entryPrice?: number;
   stopLoss?: number;
   tp1?: number;
@@ -224,6 +226,17 @@ export interface PerpDexOrderRow {
   source_label_en?: string;
 }
 
+export interface TradeFeeBreakdown {
+  gross: number;
+  entryFee: number;
+  exitFee: number;
+  serviceFee: number;
+  totalExecutionFee: number;
+  net: number;
+  exchangeFeeRatePctPerSide: number;
+  serviceFeeRatePct: number;
+}
+
 export interface ClosedTradeRow {
   id: string;
   symbol: string;
@@ -233,6 +246,8 @@ export interface ClosedTradeRow {
   entry_price: string;
   exit_price: string;
   realized_pnl: string;
+  fees_paid?: string;
+  feeBreakdown?: TradeFeeBreakdown;
   exit_reason?: string | null;
   close_reason?: string;
   closed_at: string;
@@ -363,8 +378,14 @@ export interface SniperSettings {
 }
 
 export interface SniperCandidate {
+  candidateId?: string;
+  discoveredAtMs?: number;
+  expiresAtMs?: number;
+  provenance?: string;
   symbol: string;
   tokenAddress: string;
+  pairAddress?: string;
+  dexId?: string;
   chainId: string;
   source: string;
   targetKind?: 'CEX_NEW_LISTING' | 'DEX_BOOM_MEME';
@@ -527,6 +548,8 @@ export interface DashboardPayload {
     budgetUsd: number;
     budgetPct: number;
     effectiveCapitalUsd: number;
+    lockedMarginUsd?: number;
+    pendingReservedUsd?: number;
     usedMarginUsd: number;
     remainingBudgetUsd: number;
     isCapped: boolean;
@@ -909,6 +932,7 @@ export interface PortfolioBreakdownPayload {
   tradingMode?: 'PAPER' | 'LIVE';
   freeBalanceUsd: number;
   lockedMarginUsd: number;
+  pendingReservedUsd?: number;
   unrealizedPnlUsd: number;
   totalEquityUsd: number;
   realizedPnlUsd: number;

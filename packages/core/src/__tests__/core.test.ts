@@ -1064,7 +1064,34 @@ if shortCond
     expect(manualDecision.approved).toBe(true);
     expect(manualDecision.effectiveLeverage).toBe(15);
   });
+
+  it('D08: rejects Pine and Python scripts referencing undefined identifiers instead of silently returning valid=true', () => {
+    const start = Date.UTC(2026, 2, 1);
+    const candles: Candle[] = Array.from({ length: 60 }, (_, i) => ({
+      timestamp: start + i * 900_000,
+      open: 60000 + i * 10,
+      high: 60100 + i * 10,
+      low: 59900 + i * 10,
+      close: 60050 + i * 10,
+      volume: 1000,
+    }));
+
+    const badPine = `//@version=5
+indicator("Broken Script", overlay=true)
+plot(unknown_variable + close, "Broken", color=color.red)`;
+    const pineRes = evaluatePineStrategy(badPine, candles, '15m');
+    expect(pineRes.valid).toBe(false);
+    expect(pineRes.errors.some((e) => e.includes('unknown_variable'))).toBe(true);
+
+    const badPy = `import pandas as pd
+x = unknown_py_ident + close
+plot("Line", x)`;
+    const pyRes = evaluatePythonStrategy(badPy, candles, '15m');
+    expect(pyRes.valid).toBe(false);
+    expect(pyRes.errors.some((e) => e.includes('unknown_py_ident'))).toBe(true);
+  });
 });
+
 
 
 

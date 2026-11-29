@@ -956,9 +956,12 @@ export function DedicatedAiChatSurface({
                                 ? (st.timeframe as Timeframe)
                                 : undefined;
                               onSelectSymbolForTerminal?.(clean, 'FUTURES', {
+                                id: `${clean}_${Date.now()}`,
                                 symbol: clean,
                                 direction: st.direction,
                                 timeframe: validTf,
+                                leverage: Number(st.leverage) || undefined,
+                                autoOpenChart: true,
                                 entryPrice: Number(st.entry) || undefined,
                                 stopLoss: Number(st.stopLoss) || undefined,
                                 tp1: Number(st.tp1) || undefined,

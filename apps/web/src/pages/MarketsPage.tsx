@@ -150,11 +150,11 @@ export function MarketsPage({
       arr = arr.filter(
         (m) =>
           m.symbol.includes(query) ||
-          m.base.includes(query) ||
-          m.exchangeSymbol.toUpperCase().includes(query) ||
+          (m.base || '').includes(query) ||
+          (m.exchangeSymbol || '').toUpperCase().includes(query) ||
           (m.nameEn && m.nameEn.toUpperCase().includes(query)) ||
           (m.nameFa && m.nameFa.includes(query)) ||
-          coinDisplayName(m.base, true).includes(query)
+          coinDisplayName(m.base || m.symbol.replace(/USDT$/, ''), true).includes(query)
       );
     }
     if (sortBy === 'gainers') arr.sort((a, b) => Number(b.changePct24h) - Number(a.changePct24h));
@@ -486,7 +486,7 @@ export function MarketsPage({
               {Math.round(liveIrt).toLocaleString('en-US')} <span className="text-[10px]">ت</span>
             </p>
             <p className="text-[10px] font-bold text-dim truncate">
-              {liveIrtSource === 'arzdigital' ? (isFa ? 'مرجع ارزدیجیتال' : 'ArzDigital') : liveIrtSource.toUpperCase()}
+              {liveIrtSource === 'arzdigital' ? (isFa ? 'مرجع ارزدیجیتال' : 'ArzDigital') : String(liveIrtSource || 'LIVE').toUpperCase()}
             </p>
           </div>
 
@@ -832,7 +832,7 @@ export function MarketsPage({
             {Math.round(liveIrt).toLocaleString('en-US')} <span className="text-[11px]">ت</span>
           </p>
           <p className="text-[10px] font-bold text-dim">
-            {liveIrtSource === 'arzdigital' ? (isFa ? 'مرجع ارزدیجیتال (ArzDigital)' : 'ArzDigital') : liveIrtSource.toUpperCase()}
+            {liveIrtSource === 'arzdigital' ? (isFa ? 'مرجع ارزدیجیتال (ArzDigital)' : 'ArzDigital') : String(liveIrtSource || 'LIVE').toUpperCase()}
           </p>
         </div>
 

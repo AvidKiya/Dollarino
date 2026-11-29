@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureUserDefaults, normalizePhoneInput, resolveEffectiveReferralCode } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -13,7 +13,7 @@ import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { handleTelegramUpdate } from '../telegram/handler.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 
 function makeEnv(): Env {
@@ -39,7 +39,7 @@ function makeEnv(): Env {
 
 describe('Dollarino V11.7.2 Release — Admin Reset/Exemption, Auto Admin Referral, Phone Gate & Chrome Side Panel', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-v1172-db' },
@@ -69,12 +69,12 @@ describe('Dollarino V11.7.2 Release — Admin Reset/Exemption, Auto Admin Referr
            id, email, username, display_name, password_hash, role,
            referral_code, wallet_balance_usdt, fee_prepaid_credit_usd, fee_penalty_usd,
            fee_lock_status, trust_wallet_address, trust_wallet_verified, extension_api_key,
-           profile_completed, ui_mode, telegram_id
+           profile_completed, ui_mode, telegram_id, totp_enabled
          ) VALUES (
            ?, 'owner@dollarino.app', 'owner_v1172', 'Platform Owner', 'hash', 'owner',
            'DLROWNER72', 5400, 125, 30,
            'WARNING', '0x1111111111111111111111111111111111111111', 1, 'dlr_ext_owner_secret',
-           1, 'pro', '944021185'
+           1, 'pro', '944021185', 1
          )`
       )
       .bind(ownerId)

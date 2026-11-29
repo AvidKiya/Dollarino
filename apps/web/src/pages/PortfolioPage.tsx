@@ -24,8 +24,9 @@ import {
 import { apiFetch, getApiBase, getStoredToken } from '../lib/api';
 import { coinDisplayName, formatTomanEq, getLiveUsdtIrt, setLiveUsdtIrt } from '../lib/format';
 import type { Lang } from '../lib/i18n';
+import { buildPortfolioCurveForRange } from '../lib/time-ranges';
 import { pushFloatingToast } from '../lib/toast';
-import type { DashboardPayload } from '../lib/types';
+import type { DashboardPayload, TradeFeeBreakdown } from '../lib/types';
 import { CoinIcon } from '../components/CoinIcon';
 import { ChainLogo } from '../components/BrandLogos';
 import { DexPortfolioPanel } from '../components/DexPortfolioPanel';
@@ -269,6 +270,7 @@ export function PortfolioPage({
       entryPrice: number;
       exitPrice: number;
       realizedPnl: number;
+      feeBreakdown?: TradeFeeBreakdown;
       reason: string;
       closedAt: string;
       chainId?: string;
@@ -286,6 +288,7 @@ export function PortfolioPage({
         entryPrice: Number(c.entry_price || 0),
         exitPrice: Number(c.exit_price || c.entry_price || 0),
         realizedPnl: Number(c.realized_pnl || 0),
+        feeBreakdown: c.feeBreakdown,
         reason: c.exit_reason ?? c.close_reason ?? 'SETTLED',
         closedAt: c.closed_at || '',
       });
@@ -689,25 +692,11 @@ export function PortfolioPage({
 
   const unreal = data.stats.unrealizedPnl ?? openBreakdown.sum;
 
-  const curveSeries = useMemo(() => {
-    const raw = data.charts.equityCurve || [];
-    const pts =
-      raw.length >= 2
-        ? raw.map((x) => ({
-            time: x.time,
-            label: x.label,
-            equity: Number(x.equity || 0),
-          }))
-        : [
-            { time: Math.floor(Date.now() / 1000) - 3600, label: 'Start', equity: totalEq },
-            { time: Math.floor(Date.now() / 1000), label: 'Live Now', equity: totalEq },
-          ];
-    if (range === '1D') return pts.slice(-12);
-    if (range === '1W') return pts.slice(-36);
-    if (range === '1M') return pts.slice(-90);
-    return pts;
-  }, [data.charts.equityCurve, range, totalEq]);
-
+  const curveResult = useMemo(
+    () => buildPortfolioCurveForRange(data.charts.equityCurve, range, totalEq),
+    [data.charts.equityCurve, range, totalEq]
+  );
+  const curveSeries = curveResult.points;
   const curvePoints = useMemo(() => curveSeries.map((p) => p.equity), [curveSeries]);
 
   const slices = useMemo(() => {
@@ -1056,6 +1045,17 @@ export function PortfolioPage({
             height={224}
           />
         </div>
+        {(curveResult.hasSparseHistory || ((data.charts.equityCurve?.length ?? 0) <= 2 && unifiedClosedHistory.length === 0)) && (
+          <p className="text-[11px] text-dim text-center">
+            {unifiedClosedHistory.length === 0
+              ? isFa
+                ? 'نمودار رشد از لحظه بسته شدن اولین معامله با نقاط واقعی معاملات شما ترسیم می‌شود.'
+                : 'Your real equity curve begins plotting points as soon as your first trade closes.'
+              : isFa
+                ? `داده بسته جدیدی در بازه ${range} ثبت نشده است — نمایش تداوم از آخرین سرمایه واقعی`
+                : `No closed trades within ${range} — showing continuity at current real equity`}
+          </p>
+        )}
       </div>
 
       {/* 4. Holdings Breakdown */}
@@ -1521,11 +1521,25 @@ export function PortfolioPage({
                         <p dir="ltr" className="text-[10px] text-dim tabular">
                           ${fmtAssetPx(c.entryPrice)} → ${fmtAssetPx(c.exitPrice)} · {c.reason}
                         </p>
+                        {c.feeBreakdown && (
+                          <p dir={isFa ? 'rtl' : 'ltr'} className="text-[10px] text-sub tabular mt-0.5">
+                            {isFa
+                              ? `ناخالص: ${c.feeBreakdown.gross >= 0 ? `+$${c.feeBreakdown.gross.toFixed(2)}` : `-$${Math.abs(c.feeBreakdown.gross).toFixed(2)}`} · اجرا: $${c.feeBreakdown.totalExecutionFee.toFixed(2)} (ورود $${c.feeBreakdown.entryFee.toFixed(2)} + خروج $${c.feeBreakdown.exitFee.toFixed(2)}) · سرویس: $${c.feeBreakdown.serviceFee.toFixed(2)} (${c.feeBreakdown.serviceFeeRatePct}%)`
+                              : `Gross: ${c.feeBreakdown.gross >= 0 ? `+$${c.feeBreakdown.gross.toFixed(2)}` : `-$${Math.abs(c.feeBreakdown.gross).toFixed(2)}`} · Exec Fee: $${c.feeBreakdown.totalExecutionFee.toFixed(2)} ($${c.feeBreakdown.entryFee.toFixed(2)}+$${c.feeBreakdown.exitFee.toFixed(2)}) · Service: $${c.feeBreakdown.serviceFee.toFixed(2)} (${c.feeBreakdown.serviceFeeRatePct}%)`}
+                          </p>
+                        )}
                       </div>
                     </div>
-                    <span dir="ltr" className={`font-num font-bold ${pnl >= 0 ? 'text-jade' : 'text-loss'}`}>
-                      {pnl >= 0 ? `+$${pnl.toFixed(2)}` : `-$${Math.abs(pnl).toFixed(2)}`}
-                    </span>
+                    <div className="text-end shrink-0">
+                      <span dir="ltr" className={`font-num font-bold block ${pnl >= 0 ? 'text-jade' : 'text-loss'}`}>
+                        {pnl >= 0 ? `+$${pnl.toFixed(2)}` : `-$${Math.abs(pnl).toFixed(2)}`}
+                      </span>
+                      <span className="text-[10px] text-dim block">
+                        {isPaper
+                          ? isFa ? 'دمو · سرویس ۰٪ (+اجرای صرافی)' : 'Demo · 0% Service (+Exec Fee)'
+                          : isFa ? 'سود/زیان خالص حساب واقعی' : 'Live Net Realized'}
+                      </span>
+                    </div>
                   </div>
                 );
               })}

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -11,7 +11,7 @@ import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { handleTelegramUpdate } from '../telegram/handler.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let rawDb: D1Database;
 const capturedTgCalls: Array<{ method: string; body: Record<string, unknown>; multipartDoc?: string }> = [];
 
@@ -53,8 +53,8 @@ async function seedUser(
   const role = opts.role ?? 'user';
   await db
     .prepare(
-      `INSERT INTO users (id, email, username, password_hash, role, auth_provider, profile_completed, has_custom_password, email_verified, phone_verified, risk_terms_accepted_at, telegram_id, telegram_admin_perms, referral_code, wallet_balance_usdt)
-       VALUES (?, ?, ?, 'hash', ?, 'email', 1, 1, 1, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO users (id, email, username, password_hash, role, auth_provider, profile_completed, has_custom_password, email_verified, phone_verified, risk_terms_accepted_at, telegram_id, telegram_admin_perms, referral_code, wallet_balance_usdt, totp_enabled)
+       VALUES (?, ?, ?, 'hash', ?, 'email', 1, 1, 1, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       id,
@@ -66,7 +66,8 @@ async function seedUser(
       opts.telegramId ?? null,
       opts.permsJson ?? '{}',
       `D9${id.slice(-6).toUpperCase()}`,
-      opts.walletUsd ?? 0
+      opts.walletUsd ?? 0,
+      role === 'user' ? 0 : 1
     )
     .run();
   await ensureUserDefaults(db, id);
@@ -125,7 +126,7 @@ beforeAll(async () => {
     });
   });
 
-  mf = new Miniflare({
+  mf = createTestMiniflare({
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } }',
     d1Databases: { DB: 'test-sec9-db' },

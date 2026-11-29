@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import type { Env } from '../env.js';
@@ -17,7 +17,7 @@ import {
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -66,7 +66,7 @@ describe('Arena AI + DeepSeek Full Stack Upgrade Suite', () => {
   let userToken = '';
 
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'arena-ai-upgrade-db' },
@@ -85,8 +85,8 @@ describe('Arena AI + DeepSeek Full Stack Upgrade Suite', () => {
 
     const passHash = await hashPassword('StrongPass!2026');
     await db.prepare(
-      `INSERT INTO users (id, email, username, password_hash, role, profile_completed, must_change_credentials)
-       VALUES ('u_owner', 'owner@dollarino.test', 'owner', ?, 'owner', 1, 0)`
+      `INSERT INTO users (id, email, username, password_hash, role, profile_completed, must_change_credentials, totp_enabled)
+       VALUES ('u_owner', 'owner@dollarino.test', 'owner', ?, 'owner', 1, 0, 1)`
     ).bind(passHash).run();
     await db.prepare(
       `INSERT INTO users (id, email, username, password_hash, role, profile_completed, must_change_credentials, trust_wallet_address)

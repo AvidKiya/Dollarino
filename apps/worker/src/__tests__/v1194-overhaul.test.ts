@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -12,7 +12,7 @@ import { computeUnifiedPortfolioAccounting } from '../services/portfolio-account
 import { invalidateRuntimeSnapshot } from '../services/d1-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -45,8 +45,8 @@ async function seedUser(opts: {
 }) {
   await db
     .prepare(
-      `INSERT INTO users (id, email, username, password_hash, role, profile_completed, risk_terms_accepted_at, wallet_balance_usdt, trust_wallet_address)
-       VALUES (?, ?, ?, ?, ?, 1, datetime('now'), ?, ?)`
+      `INSERT INTO users (id, email, username, password_hash, role, profile_completed, risk_terms_accepted_at, wallet_balance_usdt, trust_wallet_address, totp_enabled)
+       VALUES (?, ?, ?, ?, ?, 1, datetime('now'), ?, ?, ?)`
     )
     .bind(
       opts.id,
@@ -55,7 +55,8 @@ async function seedUser(opts: {
       opts.passwordHash ?? 'hash_secret_keep_me',
       opts.role ?? 'user',
       opts.walletBalanceUsdt ?? 0,
-      '0x1111111111111111111111111111111111111111'
+      '0x1111111111111111111111111111111111111111',
+      opts.role && opts.role !== 'user' ? 1 : 0
     )
     .run();
   await ensureUserDefaults(db, opts.id);
@@ -86,7 +87,7 @@ async function seedUser(opts: {
 
 describe('Dollarino V11.9.4 Overhaul Verification Suite', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-v1194-db' },
