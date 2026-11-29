@@ -1,0 +1,142 @@
+# گزارش کار — نقش: اپدیت از گوگل درایو → گیت‌هاب + امنیت پروژه
+
+> **این فایل ثابت است.** هر بار حتی یک فایل تغییر کند، یک ردیف جدید در بخش «لاگ تغییرات»
+> اضافه می‌شود. قدیمی‌ترین ردیف بالاست، جدیدترین پایین. ردیف‌های قبلی هرگز حذف یا بازنویسی
+> نمی‌شوند تا سابقهٔ کامل قابل حسابرسی بماند.
+
+| | |
+|---|---|
+| **نقش این تب** | اپدیت از گوگل درایو به گیت‌هاب + امنیت پروژه |
+| **تب‌های دیگر (هم‌کاران)** | ۱) مسئول تست پروژه · ۲) مسئول توسعه |
+| **شاخهٔ کاری** | `arena/dbcebfb2-dollarino` (بر پایهٔ `799a727`) |
+| **آخرین وضعیت `main`** | `799a727` — Merge PR #17 |
+| **تاریخ ایجاد این فایل** | 2026-11-28 (UTC) |
+
+---
+
+## ۱) دامنهٔ مسئولیت این نقش
+
+- دریافت بستهٔ نسخهٔ جدید از **Google Drive** و آوردن آن به مخزن (بدون گم‌شدن اصلاحات مخزن).
+- **امنیت:** نبود Secret/Token در کد و لاگ، بررسی وابستگی‌ها، سخت‌سازی هدرها و دسترسی‌ها.
+- همگام نگه‌داشتن مهاجرت‌های D1، متغیرهای `wrangler.toml` و سطوح نسخه.
+- بازبینی PRها از منظر امنیت و «آیا چیزی از مخزن عقب‌تر رفته؟».
+- **خارج از دامنه:** نوشتن تست جدید (تب تست) · توسعهٔ فیچر (تب توسعه).
+
+## ۲) قواعد کاری این نقش (تعهد ثابت)
+
+1. **هیچ مرج یا دیپلوی مخرب بدون اجازهٔ صریح کاربر.** (به‌جز وقتی کاربر بگوید «مرج کن».)
+2. **هیچ تست/assert حذف یا skip نمی‌شود** و هیچ خطایی پنهان نمی‌شود.
+3. **هیچ Secret در کد، فایل، کامیت یا گزارش نوشته نمی‌شود.**
+4. بستهٔ درایو **قبل از اعمال** با مخزن diff می‌شود؛ فایل‌های CI/امنیتی تازه‌ترِ مخزن حفظ می‌شوند.
+5. پس از هر تغییر: `typecheck` → `test` → `build` + `version-guard` → `wrangler --dry-run` → مهاجرت محلی.
+6. هر تغییر، حتی یک فایل، **بدون استثنا** در بخش ۵ ثبت می‌شود.
+
+---
+
+## ۳) وضعیت فعلی (خلاصهٔ یک‌نگاه)
+
+| مورد | وضعیت |
+|---|---|
+| CI روی `main` | ✅ هر دو ورک‌فلو سبز |
+| مهاجرت‌های D1 | ⏳ ۵۹/۵۹ تا `0059` **محلی** — روی پروداکشن تا مرج PR #18 روی `0058` است |
+| تست‌ها | ✅ 19/19 core · 182/182 worker (۳۸ سوئیت) |
+| Typecheck | ✅ ۰ خطا |
+| گارد نسخه | ✅ `11.7.2` روی **۱۴** سطح |
+| آسیب‌پذیری Production | ✅ `npm audit --omit=dev` → **۰** |
+| آسیب‌پذیری devDependencies | ⚠️ ۱۳ مورد (۲ critical) — همه در `devDependencies`، نیازمند ارتقای major (`vitest 4`/`vite 8`/`wrangler 4`) |
+| APK اندروید | ✅ ساخته می‌شود (unsigned release) |
+| Secret لو‌رفته در کد | ✅ هیچ‌کدام |
+| توکن `cfut_…` که در چت گذاشته شد | ⚠️ **هنوز باطل نشده — اقدام کاربر لازم است** |
+| `ADMIN_BOOTSTRAP_SECRET` (جدید در `0059`) | ⚠️ **باید در Secrets ست شود (≥۱۶ کاراکتر)** وگرنه bootstrap مالک کار نمی‌کند |
+
+---
+
+## ۴) کارهای باز (Backlog این نقش)
+
+- [ ] **بازبینی امنیتی بستهٔ `0055`–`0058`**: بررسی `0057` (OTP/تایید زنده) و `0056` (audit log) از نظر نشت داده و نرخ‌محدودیت.
+- [ ] **بازبینی هدرهای امنیتی** `apps/web/public/_headers` (CSP، HSTS، `X-Frame-Options`) بعد از تغییرات بسته.
+- [ ] **`npm audit`** و بررسی وابستگی‌های تازه (`miniflare`، `vitest`) برای CVE.
+- [ ] **ارتقای اکشن‌های منسوخ** (`checkout@v4`→v5، `setup-node@v4`→v5، `upload-artifact@v4`→v5، `setup-java@v4`→v5) در یک PR جدا.
+- [ ] **بازبینی `wrangler.toml`** برای متغیرهای حساس (`ALLOW_LIVE_TRADING="true"`) و تفکیک محیط.
+- [ ] تأیید باطل‌شدن توکن `cfut_…` توسط کاربر.
+
+---
+
+## ۵) لاگ تغییرات (قدیمی → جدید)
+
+### 2026-11-26 — اصلاح CI ویتست (PR #15)
+- **مسئله:** `--maxWorkers=2` بدون `--minWorkers` ⇒ `minThreads = availableParallelism()-1` روی رانر ۴-هسته‌ای بزرگ‌تر از ۲ می‌شد و `RangeError: options.minThreads and options.maxThreads must not conflict`.
+- **رفع:** `vitest.config.base.mts` (هر دو کران: `minWorkers 1`, `maxWorkers 2`)، کانفیگ‌های per-workspace، حذف فلگ‌ها از CLI.
+- **فایل‌ها:** `vitest.config.base.mts`، `packages/core/vitest.config.mts`، `apps/worker/vitest.config.mts`، `apps/worker/package.json`، `scripts/run-tests.mjs`.
+- **وضعیت:** ✅ مرج شد (`dd25b22`).
+- **امنیت:** بدون تغییر سطح دسترسی؛ فقط مرزهای اجرای تست.
+
+### 2026-11-26 — خوانا کردن خطاهای CI (افزودنی)
+- **مسئله:** لاگ Job از URL امضاشدهٔ Azure سرو می‌شود و در بعضی محیط‌ها `EOF` می‌دهد ⇒ علت شکست دیده نمی‌شد. annotationها فقط فریم‌های `at org.gradle…` را نشان می‌دادند.
+- **رفع:** `summarize_failure()` در `scripts/cf-step.sh` (استخراج `FAILURE`/`What went wrong`/`error:`/`Caused by`/`Could not` و حذف فریم‌های stack).
+- **فایل‌ها:** `scripts/cf-step.sh`، `.github/workflows/android-apk.yml`.
+- **وضعیت:** ✅ مرج شد.
+- **امنیت:** لاگ‌ها فیلتر می‌شوند، ولی هیچ Secret چاپ نمی‌شود؛ خروجی فقط خطوط خطا است.
+
+### 2026-11-27 — رفع شکست بیلد APK اندروید (PR #16)
+- **مسئله (۵ لایه، پشت سر هم):**
+  1. `android-actions/setup-android@v3` دوباره `commandlinetools` را دانلود می‌کرد → حذف شد.
+  2. `error: no suitable constructor found for AssetsPathHandler(Context,String)` — چنین سازنده‌ای وجود ندارد.
+  3. `error: cannot inherit from final AssetsPathHandler` — کلاس `final` است.
+  4. `R8: Missing class com.google.errorprone.annotations.* / javax.annotation.*` — Tink به annotationهای compile-only ارجاع می‌دهد.
+  5. `R8: Missing class com.google.api.client.*` → `org.joda.time.Instant` — همه از یک ریشه: `tink.util.KeysDownloader`.
+- **رفع:** `PublicAssetsPathHandler implements WebViewAssetLoader.PathHandler` (سرو `assets/public/**`، MIME صریح، `null` در نبود فایل برای fallback SPA) + `-dontwarn` و حذف `KeysDownloader` از گراف R8 (مسیر اختیاری remote-keyset که اپ استفاده نمی‌کند؛ کلیدها در Android Keystore).
+- **فایل‌ها:** `DollarinoWebViewClient.java`، `proguard-rules.pro`، `.github/workflows/android-apk.yml` (`pull_request` trigger + مراحل تشخیص Gradle).
+- **وضعیت:** ✅ مرج شد (`b509c6b`) — APK سبز و آپلود می‌شود.
+- **امنیت:** حذف فقط مسیر **استفاده‌نشدهٔ** دانلود remote-keyset؛ مسیر امن Keystore دست‌نخورده. هیچ کلید امضا در مخزن نیست.
+
+### 2026-11-28 — همگام‌سازی بستهٔ جدید گوگل درایو (PR #17)
+- **منبع:** `Dollarino-V11.7.2-Complete-Audited.zip` (ساخته‌شده ۲۰۲۶-۱۱-۲۸ ۲۳:۱۱ UTC، ۶۵۳ فایل، ۱۵.۴ MB) از پوشهٔ «Dollarino — Complete 10-Section Audited Production (V11.7.2)».
+- **تصمیم:** diff کامل قبل از اعمال؛ بسته **جدیدتر** بود (۵۸ مهاجرت در برابر ۵۴، `auth.ts` ۲۸۲۴→۳۳۶۹ خط، `routes/trading.ts` ۴۸۷۱→۶۰۲۸ خط).
+- **فایل‌های درایو که اعمال شد:** ۶۵۳ فایل — مهاجرت‌های `0055`–`0058`، سرویس‌های `account-verification`/`paper-wallet`/`trade-reports`، `LiveVerificationModal`، ۱۲ سوئیت تست جدید (۱۳۴→۱۷۹ تست)، مجموعهٔ تصاویر webp.
+- **فایل‌های مخزن که عمداً حفظ شد** (در بسته عقب‌تر/شکسته بودند): `.github/workflows/deploy.yml`، `.github/workflows/android-apk.yml`، `scripts/cf-step.sh`، `scripts/run-tests.mjs`، `vitest.config.base.mts`، کانفیگ‌های vitest، `apps/worker/package.json`، `DollarinoWebViewClient.java`، `proguard-rules.pro`، `wrangler.toml`.
+- **باگ واقعی پیدا و رفع شد:** بسته stub شبکه را از `pine-v6-supercharts.test.ts` حذف کرده بود ⇒ دو تست به Binance/Bybit واقعی وصل می‌شدند (`expected 0 to be greater than 30`). نسخهٔ stubدار با همان assertionها برگردانده شد.
+- **بررسی تصاویر:** ۲۵ ارجاع کد به `images/*` چک شد ⇒ صفر فایل مفقود.
+- **تغییرات جانبی:** `version-guard`/`sync-version` حالا Edge + Firefox + Android را هم پوشش می‌دهند (۷ سطح)؛ `deploy-production.sh` گارد نسخه + بیلد افزونه/اندروید + مهاجرت تا `0058`؛ `google_drive/` به `.gitignore` اضافه شد.
+- **بررسی‌های لوکال:** typecheck ۰ خطا · 17/17 core + 179/179 worker · build + version-guard `11.7.2` · `wrangler --dry-run` · D1 58/58.
+- **CI:** `46201437503` (APK) ✅ · `46201437508` (verify) ✅.
+- **وضعیت:** ✅ مرج شد (`799a727`) و دیپلوی پروداکشن کامل موفق (`46201854850`): مهاجرت `0055`–`0058` + Worker + Pages + smoke test.
+- **امنیت:** هیچ Secret در بسته یا گزارش نبود؛ `wrangler.toml` از مخزن حفظ شد تا متغیرهای پروداکشن جابه‌جا نشوند.
+
+### 2026-11-29 — ایجاد همین فایل گزارش ثابت
+- **درخواست:** «یه فایل ثابت داشته باشی گزارش کاراتو توش هربار که حتی یه فایل رو تغییر میدی گزارش کارتو بنویسی مرتب».
+- **فایل‌ها:** `WORKLOG.md` (جدید).
+- **وضعیت:** ✅ روی شاخهٔ `arena/dbcebfb2-dollarino`.
+- **امنیت:** فقط گزارش؛ بدون هیچ Secret یا دادهٔ کاربر.
+
+### 2026-11-29 — همگام‌سازی بستهٔ QA-002 (رفع ۱۴ یافتهٔ امنیتی) + گزارش `npm audit`
+- **منبع:** `Dollarino-V11.7.2-Complete-Audited-QA002.zip` (ساخته‌شده ۲۰۲۶-۱۱-۲۹ ۰۱:۰۸ UTC، ۱۰.۷ MB) + `QA-002-RESPONSE.md` و `DEV-WORKLOG.md` از همان پوشه.
+- **محتوا:** رفع ۱۴ یافتهٔ ممیزی QA-001 (`D01`–`D14`) و مهاجرت تازهٔ **`0059_qa_fixes_security_and_integrity.sql`**.
+- **فایل‌های درایو که اعمال شد:** کل snapshot (۶۵۱ فایل) به‌جز موارد زیر.
+- **باگ واقعی در بسته پیدا و رفع شد (تکرار مشکل قبلی):** بسته دوباره stub شبکه را از `pine-v6-supercharts.test.ts` حذف کرده بود ⇒ دو تست به Binance/Bybit واقعی وصل می‌شدند. نسخهٔ stubدار (assertionهای دست‌نخورده) بازگردانده شد و `splitSqlStatements` به helper مشترک جدید بسته (`__tests__/helpers/split-sql.ts`) منتقل شد.
+- **فایل‌های مخزن که بازگردانده شدند** (بسته نسخهٔ قدیمی/شکسته دارد): `.github/workflows/deploy.yml`، `.github/workflows/android-apk.yml`، `scripts/cf-step.sh`، `scripts/run-tests.mjs`، `vitest.config.base.mts`، `apps/worker/vitest.config.mts`، `packages/core/vitest.config.mts`، `apps/worker/package.json`، `wrangler.toml`، `proguard-rules.pro`، `DollarinoWebViewClient.java`، `apps/android/README.md`.
+  - **حادثهٔ ثبت‌شده:** در جریان این کار `deploy.yml` لحظه‌ای با نسخهٔ بسته overwrite شد؛ بلافاصله با `git checkout` بازگردانده شد (بدون کامیت، بدون اثر).
+  - **حادثهٔ ثبت‌شده:** پوشهٔ `/tmp/keep` بین نوبت‌ها پاک شد؛ فایل‌های حساس از `origin/main` بازیابی و با grep تأیید شدند (`cf-step`×۵، `summarize_failure`×۲، `minWorkers/minForks`×۳، `PublicAssetsPathHandler`×۳، `KeysDownloader`×۳، `OWNER_TELEGRAM_ID`×۱).
+- **تست:** اجرای کامل اول یک شکست ناپایدار داد (`v11-upgrade.test.ts` → `expected 500 to be 200`). بررسی شد: تکی پاس، کل سوئیت ۳۸/۳۸ پاس، و `run-tests.mjs` دو بار متوالی ۱۸۲/۱۸۲ ⇒ ناپایداری زمان‌بندی، نه رگرسیون. هیچ تستی skip یا حذف نشد.
+- **بررسی‌های لوکال:** typecheck ۰ خطا · 19/19 core + 182/182 worker · build + `version:check` **۱۴/۱۴** سطح `11.7.2` · `wrangler --dry-run` · D1 **۵۹/۵۹** تا `0059`.
+- **گزارش امنیتی `npm audit`:**
+  - `npm audit --omit=dev` → **`found 0 vulnerabilities`**.
+  - `npm audit` (شامل dev) → **۱۳ مورد** (۲ critical، ۸ high، ۳ moderate): `vitest`/`@vitest/mocker`/`tinypool` (critical)، `vite`/`vite-node`/`esbuild`، `wrangler`→`miniflare`→`undici`/`ws`/`sharp`، `zod@3.22.3`.
+  - **اثبات ایزوله بودن با lockfile:** `node_modules/zod dev=True`، `node_modules/sharp dev=True`؛ `vitest`/`wrangler`/`miniflare` هم در `devDependencies` تعریف شده‌اند ⇒ **وارد باندل Worker/Pages نمی‌شوند**.
+  - **ریسک باقی‌مانده:** فقط زنجیرهٔ ابزار توسعه/CI. ارتقا نیازمند major است (`vitest 4`، `vite 8`، `wrangler 4`) و در پنجرهٔ جداگانه با اجرای کامل تست انجام می‌شود.
+- **وضعیت:** ⏳ روی شاخهٔ `arena/dbcebfb2-dollarino` (PR #18).
+- **امنیت:** این بسته خودش یک دور سخت‌سازی است (قفل نقش مالک با تریگر، `revoked_tokens`/`jti`، الزام رمز فعلی در تغییر رمز، ورودی معتبر سفارش، ایزوله‌سازی دمو/واقعی، `provider: 'builtin'` برای AI بدون کلید). **اقدام لازم پیش از دیپلوی: `ADMIN_BOOTSTRAP_SECRET` در Secrets.**
+
+---
+
+## ۶) الگوی ثبت ردیف جدید (برای خودم)
+
+```
+### YYYY-MM-DD — <عنوان کوتاه کار>
+- **مسئله / درخواست:**
+- **رفع / اقدام:**
+- **فایل‌ها:** (مسیر دقیق، هر فایل یک‌بار)
+- **بررسی‌ها:** (دستور + نتیجه)
+- **وضعیت:** ✅ / ⏳ / ⚠️ + هش/PR/ران
+- **امنیت:** تأثیر امنیتی (مثبت/خنثی/نیازمند پیگیری)
+```

@@ -8,6 +8,7 @@ import {
   DEFAULT_MIXER_WEIGHTS,
   ema,
   evaluateCustomStrategy,
+  evaluateRiskGates,
   evaluateSignalMixerAtBar,
   formatDollarinoSignal,
   mergeKbosParams,
@@ -66,6 +67,7 @@ import {
   logAudit,
   reconcileOpenPositionsForUser,
   resolveUserCapitalSummary,
+  rowToBotConfig,
   type UserBotConfigRow,
 } from '../engine/executor.js';
 import type { Env } from '../env.js';
@@ -3498,7 +3500,10 @@ tradingRoutes.post('/positions/:id/partial-close', async (c) => {
       };
     }
 
-    const nextRemStr = quantizeDown(Math.max(0, remQty - actualQ).toFixed(spec.basePrecision + 2), spec.basePrecision);
+    const nextRemStr = quantizeDown(
+      (Math.max(0, remQty - actualQ) + 1e-12).toFixed(spec.basePrecision + 2),
+      spec.basePrecision
+    );
     const upd = await c.env.DB.prepare(
       `UPDATE trades SET remaining_quantity = ?, realized_pnl = ?, fees_paid = ?
        WHERE id = ? AND user_id = ? AND status = 'OPEN' AND remaining_quantity = ?`
@@ -3878,6 +3883,283 @@ tradingRoutes.post('/positions/close-batch', async (c) => {
   });
 });
 
+interface ManualOrderRequestBody {
+  symbol: string;
+  direction: Direction;
+  orderType?: 'MARKET' | 'LIMIT';
+  marketType?: MarketType;
+  marginMode?: MarginMode;
+  marginPct?: number;
+  limitPrice?: string;
+  leverage?: number;
+  stopLoss?: string;
+  tp1?: string;
+  tp2?: string;
+  tp3?: string;
+  timeframe?: string;
+}
+
+async function validateAndPrepareManualOrder(
+  env: Env,
+  userId: string,
+  body: ManualOrderRequestBody
+) {
+  const cfgRow = await env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?')
+    .bind(userId)
+    .first<UserBotConfigRow>();
+
+  const rawMarket = body.marketType ?? cfgRow?.market_type ?? 'FUTURES';
+  if (rawMarket !== 'FUTURES' && rawMarket !== 'SPOT') {
+    return { ok: false as const, status: 400 as const, error: 'نوع بازار باید FUTURES یا SPOT باشد.' };
+  }
+  const marketType: MarketType = rawMarket;
+  const rawOrderType = body.orderType ?? 'MARKET';
+  if (rawOrderType !== 'MARKET' && rawOrderType !== 'LIMIT') {
+    return { ok: false as const, status: 400 as const, error: 'نوع سفارش باید MARKET یا LIMIT باشد.' };
+  }
+  const orderType: 'MARKET' | 'LIMIT' = rawOrderType;
+  const effectiveMarginMode: MarginMode = body.marginMode === 'CROSS' ? 'CROSS' : 'ISOLATED';
+  const cleanSymbol = String(body.symbol || '').trim().toUpperCase();
+  if (!cleanSymbol || (body.direction !== 'LONG' && body.direction !== 'SHORT')) {
+    return { ok: false as const, status: 400 as const, error: 'نماد و جهت معامله (LONG/SHORT) الزامی است.' };
+  }
+  if (body.marginPct !== undefined && (!Number.isFinite(Number(body.marginPct)) || Number(body.marginPct) <= 0 || Number(body.marginPct) > 100)) {
+    return { ok: false as const, status: 400 as const, error: 'درصد سرمایه درگیر باید بین ۰.۱٪ تا ۱۰۰٪ باشد.' };
+  }
+  if (marketType === 'SPOT' && body.direction === 'SHORT') {
+    return {
+      ok: false as const,
+      status: 400 as const,
+      error: 'در بازار اسپات امکان باز کردن پوزیشن Short مارجین وجود ندارد؛ فقط خرید (Buy / Long) یا بستن موجودی مجاز است.',
+    };
+  }
+
+  const { adapter } = await resolveUserExchangeAdapter(env, userId, cfgRow?.trading_mode === 'PAPER' ? 'paper' : undefined);
+  const spec = await adapter.getInstrumentSpec(cleanSymbol, marketType);
+  const maxAllowedLev = marketType === 'SPOT' ? 1 : Math.max(1, Number(spec.maxLeverage || 100));
+
+  let effectiveLeverage = 1;
+  if (marketType === 'SPOT') {
+    if (body.leverage !== undefined && body.leverage !== null) {
+      const levNum = Number(body.leverage);
+      if (!Number.isFinite(levNum) || levNum < 1 || levNum > 1) {
+        return { ok: false as const, status: 400 as const, error: 'در بازار اسپات فقط اهرم ۱× مجاز است.' };
+      }
+    }
+    effectiveLeverage = 1;
+  } else {
+    const rawLev = body.leverage === undefined || body.leverage === null ? 1 : Number(body.leverage);
+    if (!Number.isFinite(rawLev) || rawLev < 1 || rawLev > maxAllowedLev) {
+      return {
+        ok: false as const,
+        status: 400 as const,
+        error: `اهرم انتخابی باید بین ۱× تا حداکثر مجاز نماد (${maxAllowedLev}×) باشد.`,
+      };
+    }
+    effectiveLeverage = rawLev;
+  }
+
+  let refPx = 0;
+  if (orderType === 'LIMIT') {
+    const limPxNum = Number(body.limitPrice);
+    if (!body.limitPrice || !Number.isFinite(limPxNum) || limPxNum <= 0) {
+      return { ok: false as const, status: 400 as const, error: 'برای سفارش لیمیت، وارد کردن قیمت ورود معتبر الزامی است.' };
+    }
+    refPx = limPxNum;
+  } else {
+    refPx = await getCachedTickerPrice(adapter, cleanSymbol, 2500);
+    if (!(refPx > 0)) {
+      const hintPx = Number(body.limitPrice || 0);
+      if (Number.isFinite(hintPx) && hintPx > 0) refPx = hintPx;
+    }
+  }
+
+  let resolvedStopLoss = String(body.stopLoss ?? '').trim();
+  let resolvedTp1 = String(body.tp1 ?? '').trim();
+  if (marketType === 'SPOT' && (!resolvedStopLoss || Number(resolvedStopLoss) <= 0 || !resolvedTp1 || Number(resolvedTp1) <= 0)) {
+    if (refPx > 0) {
+      const decs = refPx >= 1000 ? 2 : refPx >= 1 ? 4 : refPx >= 0.01 ? 5 : refPx >= 0.0001 ? 7 : 10;
+      if (!resolvedStopLoss || Number(resolvedStopLoss) <= 0) resolvedStopLoss = (refPx * 0.9).toFixed(decs);
+      if (!resolvedTp1 || Number(resolvedTp1) <= 0) resolvedTp1 = (refPx * 1.15).toFixed(decs);
+    }
+  }
+
+  const slNum = Number(resolvedStopLoss);
+  const tp1Num = Number(resolvedTp1);
+  if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(tp1Num) || tp1Num <= 0) {
+    return {
+      ok: false as const,
+      status: 400 as const,
+      error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} وارد کردن حد ضرر (SL) و تارگت ۱ (TP1) معتبر و مثبت الزامی است.`,
+    };
+  }
+
+  if (refPx > 0) {
+    if (body.direction === 'LONG' && (slNum >= refPx || tp1Num <= refPx)) {
+      return {
+        ok: false as const,
+        status: 400 as const,
+        error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} LONG باید حد ضرر کمتر از قیمت ${orderType === 'LIMIT' ? 'لیمیت' : 'ورود'} (${refPx}) و TP1 بیشتر از آن باشد.`,
+      };
+    }
+    if (body.direction === 'SHORT' && (slNum <= refPx || tp1Num >= refPx)) {
+      return {
+        ok: false as const,
+        status: 400 as const,
+        error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} SHORT باید حد ضرر بیشتر از قیمت ${orderType === 'LIMIT' ? 'لیمیت' : 'ورود'} (${refPx}) و TP1 کمتر از آن باشد.`,
+      };
+    }
+    for (const [label, val] of [['TP2', body.tp2], ['TP3', body.tp3]] as const) {
+      if (val !== undefined && String(val).trim() !== '') {
+        const n = Number(val);
+        if (!Number.isFinite(n) || n <= 0) {
+          return { ok: false as const, status: 400 as const, error: `مقدار ${label} نامعتبر است.` };
+        }
+        if (body.direction === 'LONG' && n <= refPx) {
+          return { ok: false as const, status: 400 as const, error: `در LONG مقدار ${label} باید بالاتر از قیمت ورود باشد.` };
+        }
+        if (body.direction === 'SHORT' && n >= refPx) {
+          return { ok: false as const, status: 400 as const, error: `در SHORT مقدار ${label} باید پایین‌تر از قیمت ورود باشد.` };
+        }
+      }
+    }
+  }
+
+  const marginPct = body.marginPct && Number.isFinite(Number(body.marginPct))
+    ? Number(body.marginPct)
+    : Number(cfgRow?.margin_pct ?? 10);
+
+  return {
+    ok: true as const,
+    cfgRow,
+    adapter,
+    spec,
+    maxAllowedLev,
+    marketType,
+    orderType,
+    cleanSymbol,
+    effectiveMarginMode,
+    effectiveLeverage,
+    marginPct,
+    refPx,
+    resolvedStopLoss,
+    resolvedTp1,
+  };
+}
+
+tradingRoutes.post('/orders/preview', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json<ManualOrderRequestBody>();
+  const prep = await validateAndPrepareManualOrder(c.env, user.id, body);
+  if (!prep.ok) {
+    return c.json({ ok: false, error: prep.error }, prep.status);
+  }
+
+  const activeRow = await c.env.DB.prepare(
+    `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
+  ).bind(user.id).first<{ provider: ExchangeProviderId }>();
+
+  const resolvedWallet = await resolveModeAwareWalletAndBalance(
+    c.env,
+    user.id,
+    {
+      trading_mode: (prep.cfgRow?.trading_mode as 'PAPER' | 'LIVE') ?? 'PAPER',
+      market_type: prep.marketType,
+      paper_balance: prep.cfgRow?.paper_balance ?? '10000',
+    },
+    activeRow?.provider
+  );
+
+  const freeBal = Number(resolvedWallet.balance.free || resolvedWallet.balance.total || 0);
+  const totalEq = Number(resolvedWallet.balance.total || freeBal || 0);
+  const capRes = resolveEffectiveBotCapital({
+    walletBalanceUsd: freeBal,
+    budgetMode: prep.cfgRow?.bot_budget_mode ?? 'FULL_BALANCE',
+    budgetUsd: Number(prep.cfgRow?.bot_budget_usd ?? 0),
+    budgetPct: Number(prep.cfgRow?.bot_budget_pct ?? 100),
+  });
+
+  const openStats = await c.env.DB.prepare(
+    `SELECT COUNT(*) as cnt, COALESCE(SUM(CAST(margin_used AS REAL)), 0) as used_margin FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
+  ).bind(user.id, prep.cfgRow?.trading_mode ?? 'PAPER').first<{ cnt: number; used_margin: number }>();
+
+  const botConfig = prep.cfgRow
+    ? rowToBotConfig(prep.cfgRow)
+    : rowToBotConfig({
+        user_id: user.id,
+        bot_state: 'RUNNING_PAPER',
+        trading_mode: 'PAPER',
+        market_type: prep.marketType,
+        margin_pct: prep.marginPct,
+        max_leverage: prep.maxAllowedLev,
+      } as UserBotConfigRow);
+  botConfig.marketType = prep.marketType;
+  botConfig.marginPct = Math.max(0.1, Math.min(100, prep.marginPct));
+
+  const decision = evaluateRiskGates({
+    botState: 'RUNNING_PAPER',
+    config: botConfig,
+    signal: {
+      symbol: prep.cleanSymbol,
+      direction: body.direction,
+      timeframe: (body.timeframe || '15m') as Timeframe,
+      price: String(prep.refPx > 0 ? prep.refPx : (body.limitPrice || '0')),
+      stopLoss: prep.resolvedStopLoss,
+      tp1: prep.resolvedTp1,
+      tp2: body.tp2,
+      tp3: body.tp3,
+      leverage: prep.effectiveLeverage,
+    },
+    availableBalance: String(freeBal),
+    equity: String(totalEq),
+    todayRealizedPnl: '0',
+    openPositionsCount: openStats?.cnt ?? 0,
+    instrument: prep.spec,
+    effectiveCapitalUsd: capRes.effectiveCapitalUsd,
+    usedBotMarginUsd: Number(openStats?.used_margin ?? 0),
+    manualConfirmed: true,
+  });
+
+  const entryPx = prep.refPx > 0 ? prep.refPx : Number(body.limitPrice || 0);
+  const slPx = Number(prep.resolvedStopLoss);
+  const tp1Px = Number(prep.resolvedTp1);
+  const riskDist = Math.abs(entryPx - slPx);
+  const rewardDist = Math.abs(tp1Px - entryPx);
+  const rrRatio = riskDist > 0 ? Number((rewardDist / riskDist).toFixed(2)) : 0;
+  const pxDecs = entryPx >= 1000 ? 2 : entryPx >= 1 ? 4 : Math.max(4, prep.spec.quotePrecision || 4);
+  const estLiqPx =
+    prep.marketType === 'SPOT' || prep.effectiveLeverage <= 1 || entryPx <= 0
+      ? null
+      : body.direction === 'LONG'
+        ? Number((entryPx * (1 - 0.9 / prep.effectiveLeverage)).toFixed(pxDecs))
+        : Number((entryPx * (1 + 0.9 / prep.effectiveLeverage)).toFixed(pxDecs));
+
+  return c.json({
+    ok: true,
+    preview: {
+      symbol: prep.cleanSymbol,
+      marketType: prep.marketType,
+      orderType: prep.orderType,
+      direction: body.direction,
+      marginMode: prep.effectiveMarginMode,
+      referencePrice: entryPx,
+      marginPct: prep.marginPct,
+      marginUsd: Number(decision.marginUsed || 0),
+      quantity: decision.quantity,
+      leverage: decision.effectiveLeverage,
+      maxLeverage: prep.maxAllowedLev,
+      stopLoss: prep.resolvedStopLoss,
+      tp1: prep.resolvedTp1,
+      riskRewardRatio: rrRatio,
+      estimatedLiquidationPrice: estLiqPx,
+      availableBalanceUsd: Number(freeBal.toFixed(2)),
+      effectiveCapitalUsd: Number(capRes.effectiveCapitalUsd.toFixed(2)),
+      approved: decision.approved,
+      reasonMessage: decision.reasonMessage,
+    },
+  });
+});
+
 tradingRoutes.post('/orders/manual', async (c) => {
   const user = c.get('user');
   const isPrivileged = user.role === 'owner' || user.role === 'admin';
@@ -3889,86 +4171,30 @@ tradingRoutes.post('/orders/manual', async (c) => {
   if (!onboardingGate.ok) {
     return c.json({ ok: false, error: onboardingGate.error, code: onboardingGate.code }, 403);
   }
-  const body = await c.req.json<{
-    symbol: string;
-    direction: Direction;
-    orderType: 'MARKET' | 'LIMIT';
-    marketType?: MarketType;
-    marginMode?: MarginMode;
-    marginPct?: number;
-    limitPrice?: string;
-    leverage: number;
-    stopLoss: string;
-    tp1: string;
-    tp2?: string;
-    tp3?: string;
-    timeframe?: string;
-  }>();
-
-  const cfgRow = await c.env.DB.prepare(
-    'SELECT trading_mode, market_type, margin_pct, paper_balance, bot_budget_mode, bot_budget_usd, bot_budget_pct FROM bot_configs WHERE user_id = ?'
-  )
-    .bind(user.id)
-    .first<{
-      trading_mode: string;
-      market_type?: MarketType;
-      margin_pct: number;
-      paper_balance: string;
-      bot_budget_mode?: 'FULL_BALANCE' | 'FIXED_USD' | 'PERCENT_OF_BALANCE';
-      bot_budget_usd?: number;
-      bot_budget_pct?: number;
-    }>();
-  const marketType: MarketType = body.marketType ?? cfgRow?.market_type ?? 'FUTURES';
-  const effectiveMarginMode: MarginMode = body.marginMode === 'CROSS' ? 'CROSS' : 'ISOLATED';
-  const effectiveLeverage = marketType === 'SPOT' ? 1 : Math.max(1, Number(body.leverage || 1));
-  const cleanSymbol = String(body.symbol || '').trim().toUpperCase();
-  if (!cleanSymbol || (body.direction !== 'LONG' && body.direction !== 'SHORT')) {
-    return c.json({ ok: false, error: 'نماد و جهت معامله (LONG/SHORT) الزامی است.' }, 400);
-  }
-  if (body.marginPct !== undefined && (!Number.isFinite(Number(body.marginPct)) || Number(body.marginPct) <= 0 || Number(body.marginPct) > 100)) {
-    return c.json({ ok: false, error: 'درصد سرمایه درگیر باید بین ۰.۱٪ تا ۱۰۰٪ باشد.' }, 400);
+  const body = await c.req.json<ManualOrderRequestBody>();
+  const prep = await validateAndPrepareManualOrder(c.env, user.id, body);
+  if (!prep.ok) {
+    return c.json({ ok: false, error: prep.error }, prep.status);
   }
 
-  if (marketType === 'SPOT' && body.direction === 'SHORT') {
-    return c.json({ ok: false, error: 'در بازار اسپات امکان باز کردن پوزیشن Short مارجین وجود ندارد؛ فقط خرید (Buy / Long) یا بستن موجودی مجاز است.' }, 400);
-  }
-
-  let resolvedStopLoss = String(body.stopLoss ?? '').trim();
-  let resolvedTp1 = String(body.tp1 ?? '').trim();
-  if (marketType === 'SPOT' && (!resolvedStopLoss || Number(resolvedStopLoss) <= 0 || !resolvedTp1 || Number(resolvedTp1) <= 0)) {
-    let refPx = Number(body.limitPrice || 0);
-    if (!(refPx > 0)) {
-      const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, cfgRow?.trading_mode === 'PAPER' ? 'paper' : undefined);
-      refPx = await getCachedTickerPrice(adapter, cleanSymbol, 2500);
-    }
-    if (refPx > 0) {
-      const decs = refPx >= 1000 ? 2 : refPx >= 1 ? 4 : refPx >= 0.01 ? 5 : refPx >= 0.0001 ? 7 : 10;
-      if (!resolvedStopLoss || Number(resolvedStopLoss) <= 0) resolvedStopLoss = (refPx * 0.9).toFixed(decs);
-      if (!resolvedTp1 || Number(resolvedTp1) <= 0) resolvedTp1 = (refPx * 1.15).toFixed(decs);
-    }
-  }
+  const {
+    cfgRow,
+    marketType,
+    orderType,
+    cleanSymbol,
+    effectiveMarginMode,
+    effectiveLeverage,
+    marginPct,
+    resolvedStopLoss,
+    resolvedTp1,
+  } = prep;
 
   if (body.marginMode && marketType === 'FUTURES') {
     await c.env.DB.prepare(`UPDATE bot_configs SET margin_mode = ? WHERE user_id = ?`).bind(effectiveMarginMode, user.id).run().catch(() => {});
   }
 
-  if (body.orderType === 'LIMIT') {
+  if (orderType === 'LIMIT') {
     const limPxNum = Number(body.limitPrice);
-    if (!body.limitPrice || !Number.isFinite(limPxNum) || limPxNum <= 0) {
-      return c.json({ ok: false, error: 'برای سفارش لیمیت، وارد کردن قیمت ورود معتبر الزامی است.' }, 400);
-    }
-    const slNum = Number(resolvedStopLoss);
-    const tp1Num = Number(resolvedTp1);
-    if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(tp1Num) || tp1Num <= 0) {
-      return c.json({ ok: false, error: 'در سفارش لیمیت مقادیر حد ضرر (SL) و تارگت ۱ (TP1) الزامی است.' }, 400);
-    }
-    if (body.direction === 'LONG' && (slNum >= limPxNum || tp1Num <= limPxNum)) {
-      return c.json({ ok: false, error: 'در سفارش لیمیت LONG باید حد ضرر کمتر از قیمت لیمیت و TP1 بیشتر از آن باشد.' }, 400);
-    }
-    if (body.direction === 'SHORT' && (slNum <= limPxNum || tp1Num >= limPxNum)) {
-      return c.json({ ok: false, error: 'در سفارش لیمیت SHORT باید حد ضرر بیشتر از قیمت لیمیت و TP1 کمتر از آن باشد.' }, 400);
-    }
-
     const activeRow = await c.env.DB.prepare(
       `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
     ).bind(user.id).first<{ provider: ExchangeProviderId }>();
@@ -4025,8 +4251,7 @@ tradingRoutes.post('/orders/manual', async (c) => {
       return c.json({ ok: false, error: 'موجودی آزاد یا سقف سرمایه مجاز برای ثبت سفارش کافی نیست.' }, 400);
     }
 
-    const pct = body.marginPct && Number.isFinite(Number(body.marginPct)) ? Number(body.marginPct) : (cfgRow?.margin_pct ?? 10);
-    const rawQty = ((bal * (pct / 100)) * effectiveLeverage) / limPxNum;
+    const rawQty = ((bal * (marginPct / 100)) * effectiveLeverage) / limPxNum;
     const qty = rawQty >= 100 ? rawQty.toFixed(1) : rawQty >= 1 ? rawQty.toFixed(3) : rawQty.toFixed(5);
     const exProvider = cfgRow?.trading_mode === 'PAPER' ? 'paper' : resolvedWallet.provider;
     const id = randomId('ord');
@@ -4041,7 +4266,7 @@ tradingRoutes.post('/orders/manual', async (c) => {
       cleanSymbol,
       body.direction,
       marketType,
-      pct,
+      marginPct,
       effectiveMarginMode,
       String(body.limitPrice).trim(),
       qty,
@@ -4056,7 +4281,7 @@ tradingRoutes.post('/orders/manual', async (c) => {
     await c.env.TRADING_BOT_DO.get(doId).fetch('https://do/start').catch(() => {});
 
     invalidateLiveTicksCache(c.env.DB, user.id);
-    await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Queued ${marketType} LIMIT ${body.direction} ${cleanSymbol} @ ${body.limitPrice} (${pct}%)`, cleanSymbol);
+    await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Queued ${marketType} LIMIT ${body.direction} ${cleanSymbol} @ ${body.limitPrice} (${marginPct}%)`, cleanSymbol);
     return c.json({ ok: true, pendingOrderId: id });
   }
 

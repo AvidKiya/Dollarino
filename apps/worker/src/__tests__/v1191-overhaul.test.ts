@@ -12,6 +12,7 @@ import worker from '../index.js';
 import { computeUnifiedPortfolioAccounting, round2 } from '../services/portfolio-accounting.js';
 import { handleTelegramUpdate } from '../telegram/handler.js';
 import { mainMenuKeyboard, welcomeMessage } from '../telegram/formatter.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 let mf: Miniflare;
 let db: D1Database;
@@ -37,39 +38,6 @@ function makeEnv(): Env {
   };
 }
 
-function splitSqlStatements(sql: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    if (ch === '-' && sql[i + 1] === '-' && !inSingle && !inDouble) {
-      while (i < sql.length && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (sql[i + 1] === "'") {
-        cur += "''";
-        i++;
-        continue;
-      }
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-    }
-    if (ch === ';' && !inSingle && !inDouble) {
-      const trimmed = cur.trim();
-      if (trimmed) out.push(trimmed);
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  const tail = cur.trim();
-  if (tail) out.push(tail);
-  return out;
-}
 
 describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper Caps, Site Maintenance, Popups & Fee Audit', () => {
   beforeAll(async () => {
@@ -550,17 +518,17 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
     const extDir = path.join(repoRoot, 'apps/extension');
     const downloadsDir = path.join(repoRoot, 'apps/web/public/downloads');
 
-    // Chrome manifest keeps version 11.7.2 for version-guard while declaring V11.9.1 in version_name
+    // Chrome manifest keeps both version and version_name aligned to 11.7.2
     const chromeManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
     expect(chromeManifest.version).toBe('11.7.2');
-    expect(chromeManifest.version_name).toBe('11.9.1');
+    expect(chromeManifest.version_name).toBe('11.7.2');
     expect(chromeManifest.permissions).toContain('sidePanel');
     expect(chromeManifest.side_panel?.default_path).toBe('sidepanel.html');
 
     // Edge manifest
     const edgeManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifests/manifest.edge.json'), 'utf8'));
     expect(edgeManifest.version).toBe('11.7.2');
-    expect(edgeManifest.version_name).toBe('11.9.1');
+    expect(edgeManifest.version_name).toBe('11.7.2');
     expect(edgeManifest.permissions).toContain('sidePanel');
     expect(edgeManifest.side_panel?.default_path).toBe('sidepanel.html');
 
@@ -672,7 +640,7 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
     expect(kbFlat).toContain('🛡 Trust Wallet');
     expect(kbFlat).toContain('🛠 ابزارها و پشتیبانی');
     expect(kbFlat).toContain('⚡ حالت حرفه‌ای');
-    expect(welcomeMessage('سارا', 'simple', 'https://dollarino.pages.dev')).toContain('V11.9.1');
+    expect(welcomeMessage('سارا', 'simple', 'https://dollarino.pages.dev')).toContain('V11.7.2');
 
     const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -705,7 +673,7 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
         },
       });
       const textsStart = sent.filter((s) => s.method === 'sendMessage').map((s) => String(s.body.text));
-      expect(textsStart.some((t) => t.includes('پنل ساده دلارینو (V11.9.1 · همگام با سایت)'))).toBe(true);
+      expect(textsStart.some((t) => t.includes('پنل ساده دلارینو (V11.7.2 · همگام با سایت)'))).toBe(true);
       expect(textsStart.some((t) => t.includes('برد اول ۰٪ · سپس ۳٪ از سود'))).toBe(true);
 
       // Demo balance preset ($100,000) + manual execution mode via callbacks

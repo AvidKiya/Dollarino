@@ -443,6 +443,12 @@ async function executeSignalForUserLocked(
   if (options?.marginPctOverride && Number.isFinite(options.marginPctOverride)) {
     botConfig.marginPct = Math.max(0.1, Math.min(100, options.marginPctOverride));
   }
+  const isManualOrder = Boolean(
+    options?.manualConfirmed ||
+    options?.strategyKey === 'manual_terminal' ||
+    options?.strategyKey === 'manual_limit' ||
+    options?.strategyKey === 'manual_signal'
+  );
   const decision = evaluateRiskGates({
     botState: options?.forceBypassState ? 'RUNNING_PAPER' : cfgRow.bot_state,
     config: botConfig,
@@ -454,6 +460,7 @@ async function executeSignalForUserLocked(
     instrument: spec,
     effectiveCapitalUsd: capRes.effectiveCapitalUsd,
     usedBotMarginUsd,
+    manualConfirmed: isManualOrder,
   });
 
   if (!decision.approved) {
@@ -875,19 +882,31 @@ export async function reconcileOpenPositionsForUser(
       const spec = await adapter.getInstrumentSpec(t.symbol, tradeMarketType);
 
       const closeChunk = async (qtyToClose: string, reason: string, finalClose: boolean) => {
-        const q = Math.min(Number(qtyToClose), Number(t.remaining_quantity));
-        if (q <= 0) return;
-        const qStr = quantizeDown(q.toFixed(spec.basePrecision + 2), spec.basePrecision);
+        const remBefore = Number(t.remaining_quantity);
+        if (!Number.isFinite(remBefore) || remBefore <= 0) return;
+        const reqQ = Math.min(Number(qtyToClose), remBefore);
+        if (reqQ <= 0) return;
+        const qPartialStr = quantizeDown(reqQ.toFixed(spec.basePrecision + 2), spec.basePrecision);
+        const qPartial = Number(qPartialStr);
+        const minVol = Math.max(0, Number(spec.minTradeVolume || '0') || 0);
+        const isFinalClose = finalClose || qPartial <= 0 || remBefore - qPartial <= Math.max(minVol * 0.5, 1e-8);
+        const actualQ = isFinalClose ? remBefore : qPartial;
+        const qStr = isFinalClose ? t.remaining_quantity : qPartialStr;
         const cls = await adapter.closePositionPartialOrFull(t.symbol, t.direction, qStr, `dlr_cls_${Date.now()}`, tradeMarketType);
         const fill = Number(cls.filledPrice);
-        const grossPnl = isLong ? (fill - entry) * q : (entry - fill) * q;
+        const grossPnl = isLong ? (fill - entry) * actualQ : (entry - fill) * actualQ;
         const fee = Number(cls.fee);
         const newRealized = Number(t.realized_pnl) + grossPnl - fee;
         const newFees = Number(t.fees_paid) + fee;
-        const newRem = Math.max(0, Number(t.remaining_quantity) - q);
-        const marginShare = Number(t.margin_used) * (q / Math.max(1e-9, Number(t.initial_quantity)));
+        const nextRemExact = isFinalClose ? 0 : Math.max(0, remBefore - actualQ);
+        const nextRemStr = isFinalClose
+          ? '0'
+          : quantizeDown((nextRemExact + 1e-12).toFixed(spec.basePrecision + 2), spec.basePrecision);
+        const newRem = Number(nextRemStr);
+        const initQ = Math.max(1e-9, Number(t.initial_quantity || remBefore));
+        const marginShare = Number(t.margin_used) * (actualQ / initQ);
 
-        if (finalClose || newRem <= Number(spec.minTradeVolume) * 0.5) {
+        if (isFinalClose || newRem <= Math.max(minVol * 0.5, 1e-8)) {
           const closeRes = await env.DB.prepare(
             `UPDATE trades SET status = 'CLOSED', remaining_quantity = '0', exit_price = ?, realized_pnl = ?, fees_paid = ?, exit_reason = ?, closed_at = datetime('now')
              WHERE id = ? AND status = 'OPEN'`
@@ -964,7 +983,7 @@ export async function reconcileOpenPositionsForUser(
         } else {
           const partRes = await env.DB.prepare(
             `UPDATE trades SET remaining_quantity = ?, realized_pnl = ?, fees_paid = ? WHERE id = ? AND status = 'OPEN'`
-          ).bind(quantizeDown(newRem.toFixed(8), spec.basePrecision), newRealized.toFixed(4), newFees.toFixed(4), t.id).run();
+          ).bind(nextRemStr, newRealized.toFixed(4), newFees.toFixed(4), t.id).run();
           if (partRes.meta?.changes && partRes.meta.changes > 0 && t.mode === 'PAPER') {
             const creditDelta = marginShare + grossPnl - fee;
             const updatedBal = await atomicCreditPaperBalance(env.DB, userId, creditDelta);
@@ -977,7 +996,7 @@ export async function reconcileOpenPositionsForUser(
             });
           }
         }
-        t.remaining_quantity = String(newRem);
+        t.remaining_quantity = nextRemStr;
         t.realized_pnl = String(newRealized);
         t.fees_paid = String(newFees);
         lockProcessed++;

@@ -128,7 +128,7 @@ export function TrustWalletTradePlaybook({
   }, []);
 
   const readiness = data?.readiness;
-  const activeMode = data?.modes.find((m) => m.id === selectedMode) ?? data?.modes[0];
+  const activeMode = data?.modes?.find((m) => m.id === selectedMode) ?? data?.modes?.[0];
 
   return (
     <div className="panel rounded-3xl border hairline overflow-hidden">

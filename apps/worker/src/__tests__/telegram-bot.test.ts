@@ -16,6 +16,7 @@ import { publishSignalBroadcast } from '../telegram/publisher.js';
 import { saveAndConfigureTelegramBot } from '../telegram/token.js';
 import { syncTelegramBotAutoOnVersion } from '../routes/webhooks.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 interface RecordedTgCall {
   method: string;
@@ -49,39 +50,6 @@ function makeEnv(): Env {
   };
 }
 
-function splitSqlStatements(sql: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    if (ch === '-' && sql[i + 1] === '-' && !inSingle && !inDouble) {
-      while (i < sql.length && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (sql[i + 1] === "'") {
-        cur += "''";
-        i++;
-        continue;
-      }
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-    }
-    if (ch === ';' && !inSingle && !inDouble) {
-      const trimmed = cur.trim();
-      if (trimmed) out.push(trimmed);
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  const tail = cur.trim();
-  if (tail) out.push(tail);
-  return out;
-}
 
 describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extension Suite', () => {
   beforeAll(async () => {
@@ -462,7 +430,7 @@ describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extensio
     const autoMagicCall = tgCalls.find((c) => c.method === 'sendMessage' && String(c.body.text).includes('tg_login='));
     expect(autoMagicCall).toBeTruthy();
 
-    const welcomeCall = tgCalls.find((c) => c.method === 'sendMessage' && String(c.body.text).includes('به <b>دلارینو V11.9.1</b> خوش آمدید، علی!'));
+    const welcomeCall = tgCalls.find((c) => c.method === 'sendMessage' && String(c.body.text).includes('به <b>دلارینو V11.7.2</b> خوش آمدید، علی!'));
     expect(welcomeCall).toBeTruthy();
     expect(String(welcomeCall!.body.text)).not.toContain('**');
     expect(welcomeCall!.body.parse_mode).toBe('HTML');

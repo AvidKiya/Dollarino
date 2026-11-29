@@ -30,7 +30,9 @@ const versionChecks = [
   grab('Web APP_VERSION', 'apps/web/src/lib/version.ts', /APP_VERSION\s*=\s*'([^']+)'/),
   grab('PWA cache name', 'apps/web/public/sw.js', /dollarino-pwa-v([\d.]+)/),
   grab('Chrome extension manifest', 'apps/extension/manifest.json', /"version"\s*:\s*"([^"]+)"/),
+  grab('Chrome extension version_name', 'apps/extension/manifest.json', /"version_name"\s*:\s*"([^"]+)"/),
   grab('Edge extension manifest', 'apps/extension/manifests/manifest.edge.json', /"version"\s*:\s*"([^"]+)"/),
+  grab('Edge extension version_name', 'apps/extension/manifests/manifest.edge.json', /"version_name"\s*:\s*"([^"]+)"/),
   grab('Firefox extension manifest', 'apps/extension/manifests/manifest.firefox.json', /"version"\s*:\s*"([^"]+)"/),
   grab('Android app versionName', 'apps/android/app/build.gradle.kts', /DOLLARINO_VERSION"\)\.orElse\("([^"]+)"\)/),
 ];
@@ -41,6 +43,15 @@ const assertionChecks = [
   ),
   assertTrue('Web PWA cache derives from APP_VERSION', 'apps/web/src/main.tsx', (s) =>
     /dollarino-pwa-v\$\{APP_VERSION\}/.test(s)
+  ),
+  assertTrue('LandingPage derives UI versions from APP_VERSION', 'apps/web/src/pages/LandingPage.tsx', (s) =>
+    /APP_VERSION/.test(s) && !/11\.9/.test(s)
+  ),
+  assertTrue('ServicesPage derives UI versions from APP_VERSION', 'apps/web/src/pages/ServicesPage.tsx', (s) =>
+    /APP_VERSION/.test(s) && !/11\.9/.test(s)
+  ),
+  assertTrue('QuickWidgetsBar derives UI versions from APP_VERSION', 'apps/web/src/components/QuickWidgetsBar.tsx', (s) =>
+    /APP_VERSION/.test(s) && !/11\.9/.test(s)
   ),
 ];
 

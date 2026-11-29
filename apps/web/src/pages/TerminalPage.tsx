@@ -189,8 +189,24 @@ export function TerminalPage({
   const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT'>('MARKET');
   const [marginMode, setMarginMode] = useState<'ISOLATED' | 'CROSS'>(data.config.margin_mode || 'ISOLATED');
   const [limitPrice, setLimitPrice] = useState('');
+  const selectedMarket = useMemo(() => markets.find((m) => m.symbol === symbol), [markets, symbol]);
+  const maxSymbolLeverage = marketType === 'SPOT' ? 1 : Math.max(1, Number(selectedMarket?.maxLeverage || 100));
   const [lev, setLev] = useState(10);
-  const effectiveLev = marketType === 'SPOT' ? 1 : lev;
+  const effectiveLev = marketType === 'SPOT' ? 1 : Math.max(1, Math.min(maxSymbolLeverage, lev));
+  useEffect(() => {
+    setLev((prev) => Math.max(1, Math.min(maxSymbolLeverage, prev)));
+  }, [maxSymbolLeverage]);
+  const [serverPreview, setServerPreview] = useState<{
+    marginUsd: number;
+    quantity: string;
+    leverage: number;
+    maxLeverage: number;
+    riskRewardRatio: number;
+    estimatedLiquidationPrice: number | null;
+    approved: boolean;
+    reasonMessage: string;
+  } | null>(null);
+  const [previewError, setPreviewError] = useState('');
   const [marginPct, setMarginPct] = useState<number>(Math.max(1, Math.min(100, Number(data.config.margin_pct || 10))));
   const [easyUsdDraft, setEasyUsdDraft] = useState<string | null>(null);
   const [stopLoss, setStopLoss] = useState('');
@@ -653,7 +669,65 @@ export function TerminalPage({
   const lastPx = Number(snap?.market24h.lastPrice || 0);
   const chg24 = Number(snap?.market24h.changePct24h || 0);
   const freeCash = Number(data.balance.free || 0);
-  const marginEst = (freeCash * marginPct) / 100;
+  const marginEst = serverPreview ? serverPreview.marginUsd : (freeCash * marginPct) / 100;
+
+  useEffect(() => {
+    if (!stopLoss || !tp1) {
+      setServerPreview(null);
+      setPreviewError('');
+      return;
+    }
+    if (orderType === 'LIMIT' && !(Number(limitPrice) > 0)) return;
+    if (orderType === 'MARKET' && !(lastPx > 0)) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          error?: string;
+          preview?: {
+            marginUsd: number;
+            quantity: string;
+            leverage: number;
+            maxLeverage: number;
+            riskRewardRatio: number;
+            estimatedLiquidationPrice: number | null;
+            approved: boolean;
+            reasonMessage: string;
+          };
+        }>('/api/trading/orders/preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            symbol,
+            direction: effectiveSide,
+            orderType,
+            marketType,
+            marginMode,
+            marginPct,
+            limitPrice: orderType === 'LIMIT' ? limitPrice : undefined,
+            leverage: effectiveLev,
+            stopLoss,
+            tp1,
+            tp2: tp2 || undefined,
+            tp3: tp3 || undefined,
+          }),
+        });
+        if (!cancelled && res.ok && res.preview) {
+          setServerPreview(res.preview);
+          setPreviewError('');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPreviewError(err instanceof Error ? err.message : '');
+        }
+      }
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [symbol, effectiveSide, orderType, marketType, marginMode, marginPct, effectiveLev, limitPrice, stopLoss, tp1, tp2, tp3, lastPx]);
 
   const chartOverlays: ChartOverlays | undefined = useMemo(() => {
     if (!showEma || !snap?.indicators) return undefined;
@@ -1596,7 +1670,7 @@ export function TerminalPage({
               <div className="flex-1 h-2 rounded-full bg-rose-500/30 overflow-hidden flex">
                 <div
                   className="h-full bg-[#0D9455] transition-all duration-300"
-                  style={{ width: `${Math.max(8, Math.min(92, imbalanceVal))}%` }}
+                  style={{ width: `${Math.max(0, Math.min(100, imbalanceVal))}%` }}
                 />
               </div>
               <span dir="ltr" className="font-num font-black text-[10px] text-loss">{(100 - imbalanceVal).toFixed(0)}%</span>
@@ -1757,10 +1831,12 @@ export function TerminalPage({
             {marketType === 'FUTURES' && (
               <div>
                 <div className="flex justify-between mb-1">
-                  <span className="text-dim">{isFa ? 'اهرم معاملاتی' : 'Leverage'}</span>
-                  <span dir="ltr" className="font-num font-bold" style={{ color: 'var(--gold)' }}>{lev}×</span>
+                  <span className="text-dim">
+                    {isFa ? `اهرم معاملاتی (سقف ${maxSymbolLeverage}×)` : `Leverage (Max ${maxSymbolLeverage}×)`}
+                  </span>
+                  <span dir="ltr" className="font-num font-bold" style={{ color: 'var(--gold)' }}>{effectiveLev}×</span>
                 </div>
-                <SmoothSlider min={1} max={50} value={lev} onChange={setLev} dir="ltr" />
+                <SmoothSlider min={1} max={maxSymbolLeverage} value={effectiveLev} onChange={setLev} dir="ltr" />
               </div>
             )}
 
@@ -1965,13 +2041,23 @@ export function TerminalPage({
                   <Calculator className="w-3 h-3" /> {isFa ? 'نسبت ریسک به ریوارد' : 'Risk : Reward'}
                 </span>
                 <span dir="ltr" className="font-num font-bold text-jade">
-                  {rrPreview !== '—' ? `1 : ${rrPreview}` : '—'} {riskUsdEst > 0 ? `(Risk ${fmtUsd(riskUsdEst)})` : ''}
+                  {(serverPreview?.riskRewardRatio ? serverPreview.riskRewardRatio.toFixed(2) : rrPreview) !== '—'
+                    ? `1 : ${serverPreview?.riskRewardRatio ? serverPreview.riskRewardRatio.toFixed(2) : rrPreview}`
+                    : '—'}{' '}
+                  {riskUsdEst > 0 ? `(Risk ${fmtUsd(riskUsdEst)})` : ''}
                 </span>
               </div>
-              {estLiqPx > 0 && (
+              {(serverPreview?.estimatedLiquidationPrice || estLiqPx > 0) && (
                 <div className="flex justify-between">
                   <span className="text-dim">{isFa ? 'لیکویید شدن تقریبی' : 'Est. Liq Price'}</span>
-                  <span dir="ltr" className="font-num font-bold text-amber-400">${fmtPx(estLiqPx)}</span>
+                  <span dir="ltr" className="font-num font-bold text-amber-400">
+                    ${fmtPx(serverPreview?.estimatedLiquidationPrice ?? estLiqPx)}
+                  </span>
+                </div>
+              )}
+              {(previewError || (serverPreview && !serverPreview.approved && serverPreview.reasonMessage)) && (
+                <div className="pt-1 text-[10px] font-bold text-loss">
+                  {previewError || serverPreview?.reasonMessage}
                 </div>
               )}
             </div>

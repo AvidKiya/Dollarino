@@ -9,43 +9,12 @@ import type { Env } from '../env.js';
 import worker from '../index.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { handleTelegramUpdate } from '../telegram/handler.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 let mf: Miniflare;
 let rawDb: D1Database;
 const capturedTgCalls: Array<{ method: string; body: Record<string, unknown>; multipartDoc?: string }> = [];
 
-function splitSqlStatements(sql: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    if (ch === '-' && sql[i + 1] === '-' && !inSingle && !inDouble) {
-      while (i < sql.length && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (sql[i + 1] === "'") {
-        cur += "''";
-        i++;
-        continue;
-      }
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-    }
-    if (ch === ';' && !inSingle && !inDouble) {
-      const trimmed = cur.trim();
-      if (trimmed) out.push(trimmed);
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-}
 
 const TEST_JWT_SECRET = 'test-jwt-secret-key-min-32-chars-for-sec9-testing';
 const TEST_MASTER_KEY = 'test-master-key-32-chars-min-sec9-testing-key!';

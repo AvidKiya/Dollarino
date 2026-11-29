@@ -9,6 +9,10 @@ const extDir = path.join(root, 'apps', 'extension');
 const downloadsDir = path.join(root, 'apps', 'web', 'public', 'downloads');
 const exportsDir = '/home/user/exports';
 const tmpStageRoot = path.join(root, '.tmp_ext_build');
+const versionMatch = fs
+  .readFileSync(path.join(root, 'apps', 'worker', 'src', 'version.ts'), 'utf8')
+  .match(/DOLLARINO_VERSION\s*=\s*'([^']+)'/);
+const extVersion = versionMatch?.[1] || '11.7.2';
 
 const INCLUDE_ITEMS = [
   'app.js',
@@ -71,17 +75,17 @@ try {
   buildTarget('chrome', path.join(extDir, 'manifest.json'), [
     path.join(downloadsDir, 'dollarino-extension.zip'),
     path.join(downloadsDir, 'dollarino-extension-chrome.zip'),
-    path.join(exportsDir, 'dollarino-extension-chrome-v11.9.1.zip'),
+    path.join(exportsDir, `dollarino-extension-chrome-v${extVersion}.zip`),
   ]);
 
   buildTarget('edge', path.join(extDir, 'manifests', 'manifest.edge.json'), [
     path.join(downloadsDir, 'dollarino-extension-edge.zip'),
-    path.join(exportsDir, 'dollarino-extension-edge-v11.9.1.zip'),
+    path.join(exportsDir, `dollarino-extension-edge-v${extVersion}.zip`),
   ]);
 
   buildTarget('firefox', path.join(extDir, 'manifests', 'manifest.firefox.json'), [
     path.join(downloadsDir, 'dollarino-extension-firefox.zip'),
-    path.join(exportsDir, 'dollarino-extension-firefox-v11.9.1.zip'),
+    path.join(exportsDir, `dollarino-extension-firefox-v${extVersion}.zip`),
   ]);
 } finally {
   fs.rmSync(tmpStageRoot, { recursive: true, force: true });

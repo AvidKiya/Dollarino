@@ -46,6 +46,7 @@ import { apiFetch } from '../lib/api';
 import { coinDisplayName, formatTomanEq } from '../lib/format';
 import type { Lang } from '../lib/i18n';
 import type { FounderProfile } from '../lib/types';
+import { APP_VERSION } from '../lib/version';
 import { usePwaInstall } from '../lib/pwa';
 import type { LookId } from '../components/AppearanceModal';
 import { DollarinoBrandMark } from '../components/BrandGraphics';
@@ -1633,7 +1634,7 @@ export function LandingPage({
                       : ['Whale Copy V2 + GoPlus/RugCheck shield', 'Chrome / Firefox / Edge Side Panel', 'Signed 16:9 & 9:16 PNG Cards', 'Trust DApp + Google + Telegram auth'],
                   },
                   {
-                    phase: 'PHASE 03 · V11.9 (NOW)',
+                    phase: `PHASE 03 · V${APP_VERSION} (NOW)`,
                     status: isFa ? 'نسخه فعلی (فعال) ✓' : 'LIVE NOW ✓',
                     done: true,
                     title: isFa ? 'سوپرچارت، پورتفوی چندزنجیره و گزارش CSV' : 'Supercharts, Multi-Chain & CSV Reports',
@@ -1944,7 +1945,7 @@ export function LandingPage({
               </button>
               <a
                 href="/downloads/dollarino-extension.zip"
-                download="dollarino-extension-chrome-v11.9.1.zip"
+                download={`dollarino-extension-chrome-v${APP_VERSION}.zip`}
                 className="btn-cobalt px-4 py-3 rounded-2xl text-xs font-black inline-flex items-center gap-1.5"
               >
                 <PanelRight className="w-4 h-4" />
@@ -1952,7 +1953,7 @@ export function LandingPage({
               </a>
               <a
                 href="/downloads/dollarino-extension-firefox.zip"
-                download="dollarino-extension-firefox-v11.9.1.zip"
+                download={`dollarino-extension-firefox-v${APP_VERSION}.zip`}
                 className="btn-ghost px-3.5 py-3 rounded-2xl text-xs font-black inline-flex items-center gap-1.5"
               >
                 <Download className="w-4 h-4" />
@@ -1960,7 +1961,7 @@ export function LandingPage({
               </a>
               <a
                 href="/downloads/dollarino-extension-edge.zip"
-                download="dollarino-extension-edge-v11.9.1.zip"
+                download={`dollarino-extension-edge-v${APP_VERSION}.zip`}
                 className="btn-ghost px-3.5 py-3 rounded-2xl text-xs font-black inline-flex items-center gap-1.5"
               >
                 <Download className="w-4 h-4" />

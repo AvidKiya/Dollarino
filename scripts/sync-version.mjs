@@ -70,8 +70,16 @@ patch('apps/web/src/main.tsx', (s) =>
 
 patch('apps/web/public/sw.js', (s) => s.replace(/dollarino-pwa-v[\d.]+/g, pwaCache));
 
-patch('apps/extension/manifest.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
-patch('apps/extension/manifests/manifest.edge.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
+patch('apps/extension/manifest.json', (s) =>
+  s
+    .replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`)
+    .replace(/("version_name"\s*:\s*")[^"]+(")/, `$1${version}$2`)
+);
+patch('apps/extension/manifests/manifest.edge.json', (s) =>
+  s
+    .replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`)
+    .replace(/("version_name"\s*:\s*")[^"]+(")/, `$1${version}$2`)
+);
 patch('apps/extension/manifests/manifest.firefox.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
 
 const [maj, min, pat] = version.split('.').map((n) => Number(n));

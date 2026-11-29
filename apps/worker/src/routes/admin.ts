@@ -6,9 +6,15 @@ import {
   isArenaGatewayUrl,
   testAllPlatformAIEngines,
 } from '../ai/providers.js';
-import { invalidateAuthUserCache, requireSessionAuth, resetPrivilegedUserAccountToFreshState, type AppVariables } from '../auth.js';
+import {
+  createOwnerBootstrapToken,
+  invalidateAuthUserCache,
+  requireSessionAuth,
+  resetPrivilegedUserAccountToFreshState,
+  type AppVariables,
+} from '../auth.js';
 import { getRuntimeSnapshot, invalidateDbPublicCache, invalidateRuntimeSnapshot, setRuntimeSnapshot } from '../services/d1-cache.js';
-import { decryptVaultJson, encryptVaultJson, generateReferralCode, hashPassword, maskSecret, randomId } from '../crypto.js';
+import { decryptVaultJson, encryptVaultJson, maskSecret, randomId } from '../crypto.js';
 import { isSafeExternalHttpUrl, isValidSqlIdentifier } from '../security.js';
 import type { Env } from '../env.js';
 import { fetchPublicMarket24h } from '../exchanges/paper.js';
@@ -3142,6 +3148,7 @@ adminRoutes.post('/database/wipe', async (c) => {
 
   let deletedRows = 0;
   const affectedTables: string[] = [];
+  let bootstrapSetup: { token: string; expiresAt: string } | null = null;
 
   if (mode === 'OPERATIONAL_RESET') {
     for (const tbl of OPERATIONAL_RESET_TABLES) {
@@ -3202,32 +3209,6 @@ adminRoutes.post('/database/wipe', async (c) => {
       }
     }
     if (!preserve) {
-      const [pwdHash, secHash] = await Promise.all([hashPassword('admin'), hashPassword('admin123')]);
-      const freshOwnerId = 'usr_admin_bootstrap';
-      await c.env.DB.prepare(
-        `INSERT INTO users (
-           id, email, username, display_name, auth_provider, password_hash, secondary_password_hash,
-           role, profile_completed, has_custom_password, must_change_credentials, totp_enabled, referral_code
-         ) VALUES (?, 'admin@dollarino.local', 'admin', 'مدیر سیستم', 'password', ?, ?, 'owner', 1, 1, 1, 0, ?)`
-      )
-        .bind(freshOwnerId, pwdHash, secHash, generateReferralCode())
-        .run();
-      await c.env.DB.prepare(
-        `INSERT OR IGNORE INTO bot_configs (
-           user_id, bot_state, trading_mode, active_engines_json, ai_gate_enabled, sniper_enabled
-         ) VALUES (?, 'STOPPED', 'PAPER', '[]', 0, 0)`
-      )
-        .bind(freshOwnerId)
-        .run()
-        .catch(() => {});
-      await c.env.DB.prepare(
-        `INSERT OR IGNORE INTO exchange_connections (
-           id, user_id, provider, label, is_testnet, is_active, api_key_masked, encrypted_credentials, last_test_status
-         ) VALUES ('ex_admin_bootstrap_paper', ?, 'paper', 'Paper Simulator (Live Quotes)', 1, 1, 'PAPER-MODE', '{}', 'OK')`
-      )
-        .bind(freshOwnerId)
-        .run()
-        .catch(() => {});
       for (const [sk, sv] of [
         ['auth_password_login_enabled', 'true'],
         ['auth_public_signup_enabled', 'true'],
@@ -3246,6 +3227,8 @@ adminRoutes.post('/database/wipe', async (c) => {
           .run()
           .catch(() => {});
       }
+      const issuedBoot = await createOwnerBootstrapToken(c.env.DB, 60);
+      bootstrapSetup = { token: issuedBoot.token, expiresAt: issuedBoot.expiresAt };
     }
   }
 
@@ -3279,6 +3262,13 @@ adminRoutes.post('/database/wipe', async (c) => {
     deletedRows,
     affectedTablesCount: affectedTables.length,
     affectedTables,
+    ...(bootstrapSetup
+      ? {
+          bootstrapSetupToken: bootstrapSetup.token,
+          bootstrapExpiresAt: bootstrapSetup.expiresAt,
+          bootstrapEndpoint: '/api/auth/bootstrap-owner',
+        }
+      : {}),
   });
 });
 

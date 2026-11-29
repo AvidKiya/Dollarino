@@ -18,6 +18,7 @@ import { decryptVaultJson, randomId } from '../crypto.js';
 import type { Env } from '../env.js';
 import { isSafeExternalHttpUrl } from '../security.js';
 import { getCachedSystemSetting } from '../services/settings-cache.js';
+import { DOLLARINO_VERSION } from '../version.js';
 
 export type AIConsensusMode = 'SINGLE' | 'DUAL' | 'ENSEMBLE_3' | 'ENSEMBLE_AUTO';
 
@@ -194,6 +195,7 @@ export interface AITradeDecision {
   consensusMode?: AIConsensusMode;
   modelCount?: number;
   cached?: boolean;
+  isFallback?: boolean;
   action: 'LONG' | 'SHORT' | 'HOLD' | 'CLOSE';
   confidence: number;
   entry: number;
@@ -362,7 +364,7 @@ export async function getPlatformAISummary(env: Env): Promise<PlatformAISummary>
     engines.push({
       id: 'dollarino-quant-hybrid-core',
       slot_order: 1,
-      provider: 'deepseek',
+      provider: 'builtin',
       label: 'Dollarino Quant-AI Hybrid Core',
       model: 'quant-mixer-kbos-v11',
       base_url: 'internal://quant-engine',
@@ -1100,11 +1102,12 @@ function buildHybridQuantAITradeDecision(
   return {
     ok: true,
     source: 'PLATFORM',
-    provider: 'deepseek',
+    provider: 'builtin',
     model: 'dollarino-quant-ai-hybrid',
     consensusMode: 'SINGLE',
     modelCount: 1,
     cached: false,
+    isFallback: true,
     action,
     confidence,
     entry,
@@ -1119,9 +1122,9 @@ function buildHybridQuantAITradeDecision(
     modelVotes: [
       {
         slotOrder: 1,
-        provider: 'deepseek',
+        provider: 'builtin',
         model: 'dollarino-quant-ai-hybrid',
-        label: 'Dollarino Quant-AI Core',
+        label: 'Dollarino Quant-AI Core (Fallback)',
         weight: 100,
         action,
         confidence,
@@ -2017,7 +2020,7 @@ export async function generateSupportAIReply(
   if (ensemble.engines.length > 0) {
     const sysPrompt = isEn
       ? `You are Dollarino Official AI Support Concierge. Help the user clearly, warmly, and concisely using their live account context.
-Platform capabilities (V11.9):
+Platform capabilities (V${DOLLARINO_VERSION}):
 - Non-custodial Trust Wallet Web3 integration across EVM (ETH/BSC/Base/Arbitrum), Solana, TON, and TRON — NEVER ask for passwords, private keys, or 12-word seed phrases.
 - Customizable $50–$10M Demo Simulator mirroring live order books & Trust Wallet mode.
 - Choice between 1-click Manual Confirmation inside Trust Wallet or Full 24/7 Autonomous Auto-Trade via Trade-Only Hyperliquid Perp Agent Key + budgeted Copy-Vault.

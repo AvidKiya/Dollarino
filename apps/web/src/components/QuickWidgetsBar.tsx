@@ -20,6 +20,7 @@ import {
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import type { AuthUserInfo, DashboardPayload, NavTab } from '../lib/types';
+import { APP_VERSION } from '../lib/version';
 import type { UiMode } from './Layout';
 
 export type WidgetId = 'bot_toggle' | 'kill_switch' | 'live_report' | 'dex_radar' | 'mode_switch';
@@ -307,18 +308,18 @@ export function QuickWidgetsBar({
                       {isFa ? 'افزونه مرورگر دلارینو (Chrome · Firefox · Edge)' : 'Dollarino Browser Extension (Chrome · Firefox · Edge)'}
                     </p>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-white/20 text-white border border-white/25 shrink-0">
-                      V11.9.1
+                      V{APP_VERSION}
                     </span>
                   </div>
                   <p className="text-[11px] text-white/80 mt-0.5">
-                    {isFa ? 'حالت ساده V11.9.1، ثبت‌نام/ورود، ۵ موتور همزمان، تراز ۵ بخش و اسنایپر در نوار کناری' : 'V11.9.1 Simple Mode, Signup/Login, 5 Engines, 5-Mode Ledger & Sniper'}
+                    {isFa ? `حالت ساده V${APP_VERSION}، ثبت‌نام/ورود، ۵ موتور همزمان، تراز ۵ بخش و اسنایپر در نوار کناری` : `V${APP_VERSION} Simple Mode, Signup/Login, 5 Engines, 5-Mode Ledger & Sniper`}
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <a
                   href="/downloads/dollarino-extension.zip"
-                  download="dollarino-extension-chrome-v11.9.1.zip"
+                  download={`dollarino-extension-chrome-v${APP_VERSION}.zip`}
                   className="px-3 py-1.5 rounded-xl text-[11px] font-black inline-flex items-center gap-1 bg-white text-[#0b3bb8] shadow-md hover:brightness-105 active:scale-95 transition"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -326,7 +327,7 @@ export function QuickWidgetsBar({
                 </a>
                 <a
                   href="/downloads/dollarino-extension-firefox.zip"
-                  download="dollarino-extension-firefox-v11.9.1.zip"
+                  download={`dollarino-extension-firefox-v${APP_VERSION}.zip`}
                   className="px-3 py-1.5 rounded-xl text-[11px] font-black inline-flex items-center gap-1 bg-white/15 text-white border border-white/30 hover:bg-white/25 transition"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -334,7 +335,7 @@ export function QuickWidgetsBar({
                 </a>
                 <a
                   href="/downloads/dollarino-extension-edge.zip"
-                  download="dollarino-extension-edge-v11.9.1.zip"
+                  download={`dollarino-extension-edge-v${APP_VERSION}.zip`}
                   className="px-3 py-1.5 rounded-xl text-[11px] font-black inline-flex items-center gap-1 bg-white/15 text-white border border-white/30 hover:bg-white/25 transition"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -347,7 +348,7 @@ export function QuickWidgetsBar({
           <div className="flex flex-wrap items-center gap-2">
             <code
               dir="ltr"
-              className="flex-1 min-w-[200px] px-3 py-2 rounded-xl font-mono text-[11px] text-main truncate border hairline"
+              className="flex-1 min-w-0 basis-full sm:basis-auto px-3 py-2 rounded-xl font-mono text-[11px] text-main truncate border hairline"
               style={{ background: 'var(--soft)' }}
             >
               {extKey || (busy ? (isFa ? 'در حال تولید کلید امن...' : 'Generating...') : isFa ? 'هنوز کلیدی ایجاد نشده — روی دکمه ساخت کلید بزنید' : 'No key yet — click Generate Key')}

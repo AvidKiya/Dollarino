@@ -963,6 +963,107 @@ if shortCond
     expect(smcRes.boxes?.length).toBeGreaterThan(0);
     expect(smcRes.tables?.length).toBeGreaterThan(0);
   });
+
+  it('rejects invalid Pine Script & Python syntax with valid=false and non-empty errors (D08)', () => {
+    const candles = buildCandles(120);
+
+    const invalidPines = [
+      'this is not valid pine script syntax at all',
+      '//@version=5\nindicator("Broken", overlay=true\nx = ta.ema(close, 20)',
+      '//@version=5\nx = close +',
+      '//@version=5\nx = "unclosed string',
+    ];
+    for (const code of invalidPines) {
+      const res = evaluatePineStrategy(code, candles, '15m');
+      expect(res.valid, `Expected invalid Pine to fail: ${code}`).toBe(false);
+      expect(res.errors.length).toBeGreaterThan(0);
+    }
+
+    const invalidPythons = [
+      'not valid python syntax here',
+      'df["ema"] = ta.ema(close, 12',
+      'x = close +',
+      'msg = "unterminated',
+    ];
+    for (const code of invalidPythons) {
+      const res = evaluatePythonStrategy(code, candles, '15m');
+      expect(res.valid, `Expected invalid Python to fail: ${code}`).toBe(false);
+      expect(res.errors.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('honors manual leverage up to instrument maxLeverage when manualConfirmed=true while auto mode obeys config.maxLeverage (D05)', () => {
+    const baseCfg: BotConfig = {
+      tradingMode: 'PAPER',
+      executionMode: 'AUTO',
+      symbol: 'BTCUSDT',
+      strategyKey: 'dollarino_v01',
+      entryTimeframe: '15m',
+      higherTimeframe: '1h',
+      marginPct: 10,
+      useSignalLeverage: false,
+      maxLeverage: 5,
+      tp1ClosePct: 50,
+      tp2ClosePct: 25,
+      tp3ClosePct: 25,
+      autoBreakevenOnTp1: true,
+      moveSlToTp1OnTp2: true,
+      dailyMaxLossPct: 5,
+      maxOpenPositions: 5,
+      blockWeekends: false,
+      macroBlackout: false,
+      aiGateEnabled: false,
+      aiMinConfidence: 65,
+      signalChannelHandle: '@Dollarinoofficial',
+    };
+    const sig = {
+      symbol: 'BTCUSDT',
+      direction: 'LONG' as const,
+      timeframe: '15m' as const,
+      price: '100000',
+      stopLoss: '98000',
+      tp1: '103000',
+      leverage: 15,
+    };
+    const inst: InstrumentSpec = {
+      symbol: 'BTCUSDT',
+      status: 'OPEN',
+      basePrecision: 4,
+      quotePrecision: 2,
+      minTradeVolume: '0.001',
+      maxMarketVolume: '1000',
+      minNotional: '5',
+      minLeverage: 1,
+      maxLeverage: 50,
+    };
+
+    const autoDecision = evaluateRiskGates({
+      botState: 'RUNNING_PAPER',
+      config: baseCfg,
+      signal: sig,
+      availableBalance: '10000',
+      equity: '10000',
+      todayRealizedPnl: '0',
+      openPositionsCount: 0,
+      instrument: inst,
+    });
+    expect(autoDecision.approved).toBe(true);
+    expect(autoDecision.effectiveLeverage).toBe(5);
+
+    const manualDecision = evaluateRiskGates({
+      botState: 'RUNNING_PAPER',
+      config: baseCfg,
+      signal: sig,
+      availableBalance: '10000',
+      equity: '10000',
+      todayRealizedPnl: '0',
+      openPositionsCount: 0,
+      instrument: inst,
+      manualConfirmed: true,
+    });
+    expect(manualDecision.approved).toBe(true);
+    expect(manualDecision.effectiveLeverage).toBe(15);
+  });
 });
 
 

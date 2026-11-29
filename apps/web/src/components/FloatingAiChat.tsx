@@ -253,8 +253,8 @@ function SetupActionCard({
 
 const DEFAULT_FALLBACK_MODEL: SelectableAIModel = {
   id: 'dollarino-live-ai',
-  label: 'هوش مصنوعی زنده دلارینو',
-  provider: 'deepseek',
+  label: 'هوش مصنوعی زنده دلارینو (Built-in Quant AI)',
+  provider: 'builtin',
   model: 'dollarino-live-quant-v1',
   source: 'PLATFORM',
   supportsVision: false,

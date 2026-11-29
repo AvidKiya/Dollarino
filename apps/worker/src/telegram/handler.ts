@@ -33,6 +33,7 @@ import {
 import { executeSignalForUser, resolveUserCapitalSummary, type UserBotConfigRow } from '../engine/executor.js';
 import { discoverListingAndBoomCandidates, executeSniperBuyForCandidate } from '../engine/listing-sniper.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
+import { DOLLARINO_VERSION } from '../version.js';
 import type { AuthUser, Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
@@ -1349,8 +1350,8 @@ async function showExtensionWidgetsMenu(
   }
   const base = webAppUrl.startsWith('https://') ? webAppUrl : 'https://dollarino.pages.dev';
   const msg =
-    `🧩 **اکستنشن مرورگر V11.9.1 و ویجت‌های موبایل دلارینو**\n\n` +
-    `✨ نسخه V11.9.1 اکستنشن برای **Chrome**، **Firefox** و **Edge** شامل حالت ساده کامل، ثبت‌نام/ورود، ۵ موتور همزمان و تراز ۵ بخش آماده نصب است!\n\n` +
+    `🧩 **اکستنشن مرورگر V${DOLLARINO_VERSION} و ویجت‌های موبایل دلارینو**\n\n` +
+    `✨ نسخه V${DOLLARINO_VERSION} اکستنشن برای **Chrome**، **Firefox** و **Edge** شامل حالت ساده کامل، ثبت‌نام/ورود، ۵ موتور همزمان و تراز ۵ بخش آماده نصب است!\n\n` +
     `🔑 **کلید اتصال امن اکستنشن شما:**\n` +
     `\`${extKey}\`\n` +
     `(هم از طریق نام کاربری/رمز عبور و هم با کلید بالا می‌توانید مستقیم داخل اکستنشن وارد شوید.)\n\n` +
@@ -1789,7 +1790,7 @@ async function showSimpleMoreToolsSheet(
 ) {
   const uiMode = getUserUiMode(user);
   const text =
-    `🛠 **ابزارها و امکانات دلارینو V11.9.1**\n\n` +
+    `🛠 **ابزارها و امکانات دلارینو V${DOLLARINO_VERSION}**\n\n` +
     `تمام بخش‌های زیر با حساب وب و اکستنشن شما همگام هستند؛ ابزار دلخواه را انتخاب کنید:`;
   const kb: InlineKeyboardButton[][] = [
     [
