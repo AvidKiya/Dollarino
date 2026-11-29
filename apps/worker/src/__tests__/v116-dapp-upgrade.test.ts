@@ -95,7 +95,10 @@ describe('V11.6 Trust Wallet DApp Integration, ECDSA Verification & Live 24/7 Ex
     mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
-      d1Databases: ['DB'],
+      // Unique DB name + isolated (in-memory) persistence: parallel suites must never
+      // share a D1 store, otherwise seeded rows leak across files and assertions flake.
+      d1Databases: { DB: 'test-v116-dapp-upgrade' },
+      d1Persist: false,
     });
     db = await mf.getD1Database('DB');
 
