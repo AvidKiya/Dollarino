@@ -158,6 +158,16 @@
 - **وضعیت:** ⏳ شاخهٔ `arena/21fb7dd8-dollarino` (کامیت `acc3aea`).
 - **امنیت:** بستهٔ مثبت — سطح CVE صفر شد. اقدامات باز همچنان: `ADMIN_BOOTSTRAP_SECRET`، باطل‌کردن `cfut_…`، بستن `anyoneWithLink` روی `KIYA Proxy`، چرخش رمز پیش‌فرض مالک.
 
+### 2026-11-29 — رفع ناپایداری واقعی CI (اشتراک D1 بین سوئیت‌های موازی)
+- **مسئله:** run `46295657136` در CI شکست خورد: `v116-dapp-upgrade.test.ts` → `AssertionError: expected 1 to be 3` (`closedCount`)، در حالی که همان تست لوکال **۳ بار پشت‌سرهم** پاس شده بود.
+- **تشخیص:** `pine-v6-supercharts.test.ts` و `v116-dapp-upgrade.test.ts` هر دو `d1Databases: ['DB']` را **بدون نام یکتا و بدون مسیر persistence** تعریف می‌کردند. با Miniflare 5 (همراه wrangler 4) این شکل خلاصه می‌تواند همان **انبار D1 پیش‌فرض** را به دو سوئیت همزمان بدهد ⇒ ردیف‌های seed یک سوئیت (`trades`/`dex_trades`/`perp_dex_orders`) به سوئیت دیگر نشت می‌کند و شمارش batch-close غلط می‌شود. لوکال فقط به‌خاطر تفاوت زمان‌بندی پاس می‌شد.
+- **رفع:** نام دیتابیس یکتا برای هر سوئیت + `d1Persist: false` (`test-pine-v6-supercharts` و `test-v116-dapp-upgrade`). **هیچ assertion/تستی حذف یا skip نشد.**
+- **تأیید:** سه اجرای متوالی `node scripts/run-tests.mjs` → **20/20 + 7/7 + 207/207** هر بار. CI: `46296858490` ✅ و APK `46296858501` ✅.
+- **کشف جانبی مهم:** در `vitest@4` فلگ‌های `--minWorkers`/`--maxWorkers` از CLI **حذف شده‌اند** (`CACError: Unknown option`). این دقیقاً همان دلیلی است که کانفیگ‌محور بودن مرزهای worker در `vitest.config.base.mts` نجات‌بخش شد.
+- **فایل‌ها:** `apps/worker/src/__tests__/pine-v6-supercharts.test.ts`، `apps/worker/src/__tests__/v116-dapp-upgrade.test.ts`.
+- **وضعیت:** ✅ کامیت `b899619` — PR #19 سبز (`MERGEABLE`/`CLEAN`).
+- **امنیت:** بدون تغییر سطح دسترسی؛ فقط ایزوله‌سازی محیط تست.
+
 ---
 
 ## ۶) الگوی ثبت ردیف جدید (برای خودم)
