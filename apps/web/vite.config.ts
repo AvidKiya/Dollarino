@@ -6,11 +6,14 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          'react-vendor': ['react', 'react-dom'],
-          'icons-vendor': ['lucide-react'],
-          'charts-vendor': ['lightweight-charts'],
-          'crypto-vendor': ['@noble/curves', '@noble/hashes', 'qrcode'],
+        manualChunks(id) {
+          if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/') || id.includes('/node_modules/scheduler/')) {
+            return 'react-vendor';
+          }
+          if (id.includes('/node_modules/lucide-react/')) return 'icons-vendor';
+          if (id.includes('/node_modules/lightweight-charts/')) return 'charts-vendor';
+          if (id.includes('/node_modules/@noble/') || id.includes('/node_modules/qrcode/')) return 'crypto-vendor';
+          return undefined;
         },
       },
     },

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { annotateRoutesWithLivePools, buildMultiDappRoutes } from '../dex/screener.js';
 import type { Env } from '../env.js';
@@ -9,7 +9,7 @@ import worker from '../index.js';
 import { handleTelegramUpdate } from '../telegram/handler.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -36,7 +36,7 @@ function makeEnv(): Env {
 
 describe('Dollarino V11.6 Overhaul: DEX AI Verdict, Direct Buy, Live Pool Routes, Smart Copy V2 & Telegram Bot', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-v116-overhaul-db' },

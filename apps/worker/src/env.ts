@@ -40,5 +40,6 @@ export interface AuthUser {
   role: 'owner' | 'admin' | 'user';
   telegramId: string | null;
   mustChangeCredentials?: boolean;
+  totpEnabled?: boolean;
   authMethod?: 'jwt' | 'extension_key';
 }

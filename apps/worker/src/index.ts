@@ -92,6 +92,30 @@ app.use('/api/*', async (c, next) => {
   }
 });
 
+// D20: Reject malformed, null, scalar, or array JSON request bodies with 400 before handlers crash
+app.use('/api/*', async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+    const ct = (c.req.header('Content-Type') || '').toLowerCase();
+    if (ct.includes('application/json')) {
+      const rawText = await c.req.raw.clone().text().catch(() => '');
+      const trimmed = rawText.trim();
+      if (trimmed.length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          return c.json({ ok: false, error: 'فرمت بدنه JSON نامعتبر است.', code: 'INVALID_JSON_BODY' }, 400);
+        }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return c.json({ ok: false, error: 'بدنه درخواست باید یک آبجکت JSON معتبر باشد.', code: 'INVALID_JSON_BODY' }, 400);
+        }
+      }
+    }
+  }
+  await next();
+});
+
 const MAINTENANCE_OPEN_PREFIXES = [
   '/api/health',
   '/api/public/site-status',

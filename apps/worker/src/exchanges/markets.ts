@@ -603,7 +603,44 @@ export async function fetchBitunixKlinesFallback(symbol: string, tf: Timeframe, 
     }
   }
 
-  return Array.from(byTs.values())
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .slice(-target);
+  return sanitizeCandlesOHLC(Array.from(byTs.values())).slice(-target);
+}
+
+export function sanitizeCandlesOHLC(candles: Candle[]): Candle[] {
+  if (!Array.isArray(candles) || candles.length === 0) return [];
+  const byTs = new Map<number, Candle>();
+  for (const c of candles) {
+    if (!c) continue;
+    const ts = Number(c.timestamp);
+    const open = Number(c.open);
+    const rawHigh = Number(c.high);
+    const rawLow = Number(c.low);
+    const close = Number(c.close);
+    const vol = Number(c.volume ?? 0);
+    if (
+      !Number.isFinite(ts) ||
+      ts <= 0 ||
+      !Number.isFinite(open) ||
+      open <= 0 ||
+      !Number.isFinite(rawHigh) ||
+      rawHigh <= 0 ||
+      !Number.isFinite(rawLow) ||
+      rawLow <= 0 ||
+      !Number.isFinite(close) ||
+      close <= 0
+    ) {
+      continue;
+    }
+    const high = Math.max(rawHigh, rawLow, open, close);
+    const low = Math.min(rawHigh, rawLow, open, close);
+    byTs.set(ts, {
+      timestamp: ts,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+    });
+  }
+  return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
 }

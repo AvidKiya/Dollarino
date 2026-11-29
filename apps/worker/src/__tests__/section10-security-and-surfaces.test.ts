@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import {
@@ -22,7 +22,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 const TEST_JWT_SECRET = 'test-jwt-secret-key-min-32-chars-for-sec10-audit';
 const TEST_MASTER_KEY = 'test-master-key-32-chars-min-sec10-audit-key!!';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let rawDb: D1Database;
 
 
@@ -45,7 +45,7 @@ function makeEnv(): Env {
 
 describe('Section 10: Fail-Closed Crypto, Security Headers, Relay Guards, Android & Extension Surface Parity', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-sec10-db' },

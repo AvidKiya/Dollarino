@@ -10,11 +10,19 @@ import {
   fetchSolanaBalance,
   fetchTonBalance,
   fetchTronBalances,
+  getTrustWalletLiveTotalUsd,
   isValidEvm,
   isValidSolana,
   isValidTon,
   isValidTron,
 } from '../routes/trustwallet.js';
+import {
+  claimExecutionIdempotency,
+  completeExecutionIdempotency,
+  releaseExecutionIdempotency,
+  resolveUserCapitalSummary,
+  type CapitalConfigInput,
+} from '../services/capital-budget.js';
 import { TelegramBotClient } from '../telegram/client.js';
 import { publishCopyTradeSignal, shouldDeliverEngineSignalToUser } from '../telegram/publisher.js';
 import { resolveTelegramBotToken } from '../telegram/token.js';
@@ -587,7 +595,9 @@ export async function runTokenRugAndSafetyScan(
             honeypotResult?: { isHoneypot?: boolean };
             simulationResult?: { buyTax?: number; sellTax?: number };
           };
-          sourcesUsed.push('Honeypot.is');
+          if (j.honeypotResult !== undefined || j.simulationResult !== undefined) {
+            sourcesUsed.push('Honeypot.is');
+          }
           if (j.honeypotResult?.isHoneypot) {
             isHoneypot = true;
             safetyScore -= 60;
@@ -615,9 +625,17 @@ export async function runTokenRugAndSafetyScan(
           if (!rcRes.ok) return;
           const rc = (await rcRes.json()) as {
             score?: number;
+            rugged?: boolean;
             risks?: Array<{ name?: string; level?: string }>;
           };
-          sourcesUsed.push('RugCheck.xyz');
+          if (typeof rc.score === 'number' || Array.isArray(rc.risks) || typeof rc.rugged === 'boolean') {
+            sourcesUsed.push('RugCheck.xyz');
+          }
+          if (rc.rugged === true) {
+            isHoneypot = true;
+            safetyScore -= 60;
+            flags.add('RugCheck: توکن به عنوان Rug شناسایی شد');
+          }
           if (Array.isArray(rc.risks)) {
             for (const r of rc.risks.slice(0, 4)) {
               if (r.name) flags.add(`RugCheck: ${r.name}`);
@@ -2531,6 +2549,7 @@ export async function executeSmartCopySignalForRule(
     tokenName?: string;
     side?: 'BUY' | 'SELL';
     traderSizeUsd?: number;
+    idempotencyKey?: string;
   }
 ): Promise<{
   ok: boolean;
@@ -2554,6 +2573,71 @@ async function executeSmartCopySignalForRuleLocked(
     tokenName?: string;
     side?: 'BUY' | 'SELL';
     traderSizeUsd?: number;
+    idempotencyKey?: string;
+  }
+): Promise<{
+  ok: boolean;
+  status: string;
+  positionId?: string;
+  message: string;
+  routes?: MultiDappRoute[];
+}> {
+  const idemClaim = claimExecutionIdempotency(
+    ruleSnapshot.user_id,
+    `copy:${ruleSnapshot.id}`,
+    signal.idempotencyKey
+  );
+  if (idemClaim && !idemClaim.claimed) {
+    if (idemClaim.inFlight) {
+      return {
+        ok: false,
+        status: 'DUPLICATE_IN_FLIGHT',
+        message: 'درخواست تکراری کپی‌ترید هم‌اکنون در حال پردازش است.',
+      };
+    }
+    return idemClaim.cachedResult as {
+      ok: boolean;
+      status: string;
+      positionId?: string;
+      message: string;
+      routes?: MultiDappRoute[];
+    };
+  }
+  const idemKey = idemClaim?.claimed ? idemClaim.cacheKey : null;
+
+  let result: {
+    ok: boolean;
+    status: string;
+    positionId?: string;
+    message: string;
+    routes?: MultiDappRoute[];
+  };
+  try {
+    result = await executeSmartCopySignalForRuleLockedInner(env, ruleSnapshot, signal);
+  } catch (err) {
+    releaseExecutionIdempotency(idemKey);
+    throw err;
+  }
+
+  if (result.ok) {
+    completeExecutionIdempotency(idemKey, result);
+  } else {
+    releaseExecutionIdempotency(idemKey);
+  }
+  return result;
+}
+
+async function executeSmartCopySignalForRuleLockedInner(
+  env: Env,
+  ruleSnapshot: CopyFollowRuleRow,
+  signal: {
+    chainId: string;
+    tokenAddress: string;
+    tokenSymbol?: string;
+    tokenName?: string;
+    side?: 'BUY' | 'SELL';
+    traderSizeUsd?: number;
+    idempotencyKey?: string;
   }
 ): Promise<{
   ok: boolean;
@@ -2593,11 +2677,14 @@ async function executeSmartCopySignalForRuleLocked(
     };
   }
 
-  const botModeRow = await env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+  const botCfgRow = await env.DB.prepare(
+    `SELECT trading_mode, bot_budget_mode, bot_budget_usd, bot_budget_pct, paper_balance, risk_profile_json
+     FROM bot_configs WHERE user_id = ? LIMIT 1`
+  )
     .bind(rule.user_id)
-    .first<{ trading_mode: string }>()
+    .first<CapitalConfigInput>()
     .catch(() => null);
-  const userIsPaper = (botModeRow?.trading_mode || 'PAPER').toUpperCase() === 'PAPER';
+  const userIsPaper = (String(botCfgRow?.trading_mode || 'PAPER')).toUpperCase() === 'PAPER';
   const effectiveExecutionMode: CopyFollowRuleRow['execution_mode'] = userIsPaper ? 'PAPER_SIMULATOR' : rule.execution_mode;
 
   // 0. Enforce onboarding + account verification + 3% server profit-fee standing before opening LIVE copy trades
@@ -2630,7 +2717,7 @@ async function executeSmartCopySignalForRuleLocked(
     }
   }
 
-  // 1. Check daily loss limit & isolated margin availability
+  // 1. Check daily loss limit, isolated rule margin & global cross-engine capital budget cap
   if (rule.daily_loss_used_usd >= rule.daily_max_loss_usd) {
     return { ok: false, status: 'DAILY_LOSS_LIMIT', message: 'سقف ضرر روزانه این تریدر پر شده است.' };
   }
@@ -2642,10 +2729,48 @@ async function executeSmartCopySignalForRuleLocked(
   } else if (rule.sizing_mode === 'PROPORTIONAL' && signal.traderSizeUsd) {
     desiredMargin = Math.min(Number(rule.order_size_usd), Math.max(10, signal.traderSizeUsd * 0.05));
   }
-  desiredMargin = Number(Math.min(availableMargin, Math.max(5, desiredMargin)).toFixed(2));
+  const ruleCappedDesired = Number(Math.min(availableMargin, Math.max(5, desiredMargin)).toFixed(2));
 
-  if (availableMargin < 5 || desiredMargin < 5) {
+  if (availableMargin < 5 || ruleCappedDesired < 5) {
     return { ok: false, status: 'INSUFFICIENT_RULE_MARGIN', message: 'مارجین آزاد اختصاص‌یافته به این تریدر کافی نیست.' };
+  }
+
+  let liveBalanceArg: { free?: number; total?: number } | null = null;
+  if (!userIsPaper) {
+    const liveWallet = await getTrustWalletLiveTotalUsd(env.DB, rule.user_id, { useFullCache: true }).catch(() => null);
+    if (liveWallet && liveWallet.hasWallet && Number(liveWallet.totalUsd) > 0) {
+      liveBalanceArg = { free: Number(liveWallet.totalUsd), total: Number(liveWallet.totalUsd) };
+    }
+  }
+
+  const capSummary = await resolveUserCapitalSummary(
+    env.DB,
+    rule.user_id,
+    botCfgRow ?? { trading_mode: userIsPaper ? 'PAPER' : 'LIVE' },
+    liveBalanceArg
+  );
+  const enforceGlobalBudget = userIsPaper || capSummary.isCapped || liveBalanceArg !== null;
+  let globalBudgetCapNote = '';
+  desiredMargin = ruleCappedDesired;
+  if (enforceGlobalBudget) {
+    if (capSummary.remainingBudgetUsd < 5) {
+      return {
+        ok: false,
+        status: 'BOT_BUDGET_CAP_REACHED',
+        message: `سقف سرمایه سراسری ربات ($${capSummary.effectiveCapitalUsd.toFixed(2)}) پر شده است (مصرف/رزرو فعلی: $${capSummary.usedMarginUsd.toFixed(2)}، باقی‌مانده: $${capSummary.remainingBudgetUsd.toFixed(2)}).`,
+      };
+    }
+    if (desiredMargin > capSummary.remainingBudgetUsd) {
+      desiredMargin = Number(Math.min(desiredMargin, capSummary.remainingBudgetUsd).toFixed(2));
+      globalBudgetCapNote = ` | محدودشده به بودجه آزاد مجاز ($${desiredMargin.toFixed(2)} از سقف $${capSummary.effectiveCapitalUsd.toFixed(2)})`;
+    }
+    if (desiredMargin < 5) {
+      return {
+        ok: false,
+        status: 'BOT_BUDGET_CAP_REACHED',
+        message: `بودجه آزاد باقی‌مانده ($${capSummary.remainingBudgetUsd.toFixed(2)}) برای حداقل معامله کپی ($5) کافی نیست.`,
+      };
+    }
   }
 
   // 2. Check max open positions for this trader
@@ -2772,6 +2897,38 @@ async function executeSmartCopySignalForRuleLocked(
     }
   }
 
+  if (globalBudgetCapNote) {
+    aiNote = `${aiNote}${globalBudgetCapNote}`;
+  }
+
+  // Re-verify global capital cap immediately before atomic debit & insert to guard against concurrent mutations
+  if (enforceGlobalBudget) {
+    const preFillCap = await resolveUserCapitalSummary(
+      env.DB,
+      rule.user_id,
+      botCfgRow ?? { trading_mode: userIsPaper ? 'PAPER' : 'LIVE' },
+      liveBalanceArg
+    );
+    if (preFillCap.remainingBudgetUsd < 5) {
+      return {
+        ok: false,
+        status: 'BOT_BUDGET_CAP_REACHED',
+        message: `سقف سرمایه سراسری ربات ($${preFillCap.effectiveCapitalUsd.toFixed(2)}) پر شده است (باقی‌مانده: $${preFillCap.remainingBudgetUsd.toFixed(2)}).`,
+      };
+    }
+    if (desiredMargin > preFillCap.remainingBudgetUsd) {
+      desiredMargin = Number(Math.min(desiredMargin, preFillCap.remainingBudgetUsd).toFixed(2));
+      aiNote = `${aiNote} | تعدیل به سقف آزاد لحظه‌ای ($${desiredMargin.toFixed(2)})`;
+    }
+    if (desiredMargin < 5) {
+      return {
+        ok: false,
+        status: 'BOT_BUDGET_CAP_REACHED',
+        message: `بودجه آزاد باقی‌مانده ($${preFillCap.remainingBudgetUsd.toFixed(2)}) برای حداقل معامله کپی ($5) کافی نیست.`,
+      };
+    }
+  }
+
   const qtyTokens = priceUsd > 0 ? desiredMargin / priceUsd : 0;
   const isOneClickTrust = !userIsPaper && effectiveExecutionMode === 'TRUST_ONE_CLICK';
   const isPaperCopy = userIsPaper || effectiveExecutionMode === 'PAPER_SIMULATOR';
@@ -2826,45 +2983,60 @@ async function executeSmartCopySignalForRuleLocked(
       aiNote = `${aiNote} | رصد خودکار خزانه با قیمت لحظه‌ای DexScreener`;
     }
   }
-  void paperDebited;
 
   const dappUrl = routes[0]?.trustWalletDappUrl || primaryLink.trustWalletDappUrl;
 
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO copy_positions_v2 (
-         id, user_id, rule_id, trader_kind, trader_id, trader_label, execution_mode, chain_id, dex_name,
-         token_address, token_symbol, token_name, direction, margin_usd, entry_price_usd, current_price_usd,
-         qty_tokens, remaining_pct, safety_score, ai_guard_note, status, trust_dapp_url, tx_hash
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?)`
-    ).bind(
-      posId,
-      rule.user_id,
-      rule.id,
-      rule.trader_kind || 'SMART_WALLET',
-      rule.trader_id,
-      rule.trader_label || rule.trader_id || 'Smart Trader',
-      effectiveExecutionMode,
-      normalizedSignalChain,
-      primaryLink.dexName || 'DEX',
-      signal.tokenAddress,
-      tokenSym || 'TOKEN',
-      tokenName || tokenSym || 'Token',
-      rule.reverse_copy ? 'SHORT' : 'BUY',
-      desiredMargin,
-      priceUsd,
-      priceUsd,
-      qtyTokens,
-      safety.safetyScore ?? 75,
-      aiNote || '',
-      nextStatus,
-      dappUrl ?? null,
-      txHash ?? null
-    ),
-    env.DB.prepare(
-      `UPDATE copy_follow_rules SET used_margin_usd = used_margin_usd + ?, updated_at = datetime('now') WHERE id = ?`
-    ).bind(desiredMargin, rule.id),
-  ]);
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO copy_positions_v2 (
+           id, user_id, rule_id, trader_kind, trader_id, trader_label, execution_mode, chain_id, dex_name,
+           token_address, token_symbol, token_name, direction, margin_usd, entry_price_usd, current_price_usd,
+           qty_tokens, remaining_pct, safety_score, ai_guard_note, status, trust_dapp_url, tx_hash
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?)`
+      ).bind(
+        posId,
+        rule.user_id,
+        rule.id,
+        rule.trader_kind || 'SMART_WALLET',
+        rule.trader_id,
+        rule.trader_label || rule.trader_id || 'Smart Trader',
+        effectiveExecutionMode,
+        normalizedSignalChain,
+        primaryLink.dexName || 'DEX',
+        signal.tokenAddress,
+        tokenSym || 'TOKEN',
+        tokenName || tokenSym || 'Token',
+        rule.reverse_copy ? 'SHORT' : 'BUY',
+        desiredMargin,
+        priceUsd,
+        priceUsd,
+        qtyTokens,
+        safety.safetyScore ?? 75,
+        aiNote || '',
+        nextStatus,
+        dappUrl ?? null,
+        txHash ?? null
+      ),
+      env.DB.prepare(
+        `UPDATE copy_follow_rules SET used_margin_usd = used_margin_usd + ?, updated_at = datetime('now') WHERE id = ?`
+      ).bind(desiredMargin, rule.id),
+    ]);
+  } catch (batchErr) {
+    if (paperDebited) {
+      const refundedBal = await atomicCreditPaperBalance(env.DB, rule.user_id, desiredMargin).catch(() => null);
+      if (refundedBal !== null) {
+        await recordPaperWalletLedger(env.DB, {
+          userId: rule.user_id,
+          eventType: 'COPY_OPEN_ROLLBACK',
+          amountUsd: desiredMargin,
+          balanceAfter: refundedBal,
+          note: `برگشت وجه دمو به علت خطای ثبت کپی‌ترید ${tokenSym}`,
+        }).catch(() => {});
+      }
+    }
+    throw batchErr;
+  }
 
   // Send in-app notification & Telegram push if user linked Telegram
   await env.DB.prepare(

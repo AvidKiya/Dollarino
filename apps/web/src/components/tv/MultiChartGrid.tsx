@@ -1,17 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Columns2, LayoutGrid, Maximize2, RefreshCw, Square } from 'lucide-react';
 import type { Candle, Timeframe } from '@dollarino/core';
 import { apiFetch } from '../../lib/api';
 import type { Lang } from '../../lib/i18n';
+import {
+  reconcileExternalMultiChartSync,
+  restoreTerminalSessionState,
+  saveMultiPanes,
+  type MultiPaneConfig,
+} from '../../lib/multichart-state';
 import { CandlestickChart } from '../CandlestickChart';
 import { CoinIcon } from '../CoinIcon';
 import { SymbolPicker, type ExchangeMarket } from '../SymbolPickerModal';
-
-interface MultiPaneConfig {
-  id: string;
-  symbol: string;
-  timeframe: Timeframe;
-}
 
 interface PaneOverview {
   candles: Candle[];
@@ -76,6 +76,11 @@ function MultiPaneCell({
 
   return (
     <div
+      data-testid={`multichart-pane-${pane.id}`}
+      data-pane-id={pane.id}
+      data-pane-symbol={pane.symbol}
+      data-pane-tf={pane.timeframe}
+      data-pane-active={isActiveSymbol ? 'true' : 'false'}
       onClick={() => onSelectSymbol(pane.symbol)}
       className={`rounded-2xl border p-2.5 space-y-2 transition cursor-pointer ${
         isActiveSymbol
@@ -149,6 +154,7 @@ export function MultiChartGrid({
   layoutMode,
   markets,
   onSelectSymbol,
+  onSelectPane,
   onChangeLayoutMode,
 }: {
   lang: Lang;
@@ -157,21 +163,81 @@ export function MultiChartGrid({
   layoutMode: '2x1' | '2x2';
   markets: ExchangeMarket[];
   onSelectSymbol: (sym: string) => void;
+  onSelectPane?: (sym: string, tf: Timeframe) => void;
   onChangeLayoutMode: (m: '1x1' | '2x1' | '2x2') => void;
 }) {
   const isFa = lang === 'fa';
-  const [panes, setPanes] = useState<MultiPaneConfig[]>([
-    { id: 'p1', symbol: primarySymbol, timeframe: primaryTimeframe },
-    { id: 'p2', symbol: primarySymbol === 'ETHUSDT' ? 'BTCUSDT' : 'ETHUSDT', timeframe: '1h' },
-    { id: 'p3', symbol: 'SOLUSDT', timeframe: '15m' },
-    { id: 'p4', symbol: 'BNBUSDT', timeframe: '4h' },
-  ]);
+  const [activePaneId, setActivePaneId] = useState<string>(() =>
+    restoreTerminalSessionState(primarySymbol, primaryTimeframe).activePaneId
+  );
+  const [panes, setPanes] = useState<MultiPaneConfig[]>(() =>
+    restoreTerminalSessionState(primarySymbol, primaryTimeframe).panes
+  );
+  const lastExternalRef = useRef<{ symbol: string; timeframe: Timeframe }>({
+    symbol: primarySymbol,
+    timeframe: primaryTimeframe,
+  });
+  const pendingInternalSyncRef = useRef<{ symbol: string; timeframe: Timeframe } | null>(null);
+  const visibleCount = layoutMode === '2x1' ? 2 : 4;
+  const visiblePanes = panes.slice(0, visibleCount);
+  const resolvedActivePaneId = visiblePanes.some((p) => p.id === activePaneId)
+    ? activePaneId
+    : visiblePanes[0]?.id ?? 'p1';
 
   useEffect(() => {
-    setPanes((prev) => [{ ...prev[0]!, symbol: primarySymbol, timeframe: primaryTimeframe }, ...prev.slice(1)]);
-  }, [primarySymbol, primaryTimeframe]);
+    if (resolvedActivePaneId !== activePaneId) {
+      setActivePaneId(resolvedActivePaneId);
+      const nextActive = visiblePanes.find((p) => p.id === resolvedActivePaneId);
+      if (nextActive) {
+        pendingInternalSyncRef.current = { symbol: nextActive.symbol, timeframe: nextActive.timeframe };
+        if (onSelectPane) onSelectPane(nextActive.symbol, nextActive.timeframe);
+        else onSelectSymbol(nextActive.symbol);
+      }
+      return;
+    }
+    saveMultiPanes(panes, resolvedActivePaneId);
+  }, [panes, activePaneId, resolvedActivePaneId, visiblePanes, onSelectPane, onSelectSymbol]);
 
-  const visiblePanes = layoutMode === '2x1' ? panes.slice(0, 2) : panes.slice(0, 4);
+  useEffect(() => {
+    const prevExt = lastExternalRef.current;
+    const symbolChanged = prevExt.symbol !== primarySymbol;
+    const tfChanged = prevExt.timeframe !== primaryTimeframe;
+    lastExternalRef.current = { symbol: primarySymbol, timeframe: primaryTimeframe };
+    if (!symbolChanged && !tfChanged) return;
+
+    const pending = pendingInternalSyncRef.current;
+    if (pending && pending.symbol === primarySymbol && pending.timeframe === primaryTimeframe) {
+      pendingInternalSyncRef.current = null;
+      return;
+    }
+    pendingInternalSyncRef.current = null;
+
+    const reconciled = reconcileExternalMultiChartSync(panes, resolvedActivePaneId, {
+      symbolChanged,
+      tfChanged,
+      nextSymbol: primarySymbol,
+      nextTimeframe: primaryTimeframe,
+      visibleCount,
+    });
+    if (reconciled.activePaneId !== resolvedActivePaneId) {
+      setActivePaneId(reconciled.activePaneId);
+    }
+    setPanes(reconciled.panes);
+    if (reconciled.syncedTimeframe && reconciled.syncedTimeframe !== primaryTimeframe && onSelectPane) {
+      pendingInternalSyncRef.current = { symbol: primarySymbol, timeframe: reconciled.syncedTimeframe };
+      onSelectPane(primarySymbol, reconciled.syncedTimeframe);
+    }
+  }, [primarySymbol, primaryTimeframe, resolvedActivePaneId, visibleCount]);
+
+  const handleSelectCell = (pane: MultiPaneConfig) => {
+    pendingInternalSyncRef.current = { symbol: pane.symbol, timeframe: pane.timeframe };
+    setActivePaneId(pane.id);
+    if (onSelectPane) {
+      onSelectPane(pane.symbol, pane.timeframe);
+    } else {
+      onSelectSymbol(pane.symbol);
+    }
+  };
 
   return (
     <div className="space-y-3">
@@ -224,12 +290,19 @@ export function MultiChartGrid({
             lang={lang}
             pane={pane}
             markets={markets}
-            isActiveSymbol={pane.symbol === primarySymbol}
+            isActiveSymbol={pane.id === resolvedActivePaneId}
             height={layoutMode === '2x1' ? 400 : 270}
-            onSelectSymbol={onSelectSymbol}
-            onUpdatePane={(next) =>
-              setPanes((prev) => prev.map((item, i) => (i === idx ? next : item)))
-            }
+            onSelectSymbol={() => handleSelectCell(pane)}
+            onUpdatePane={(next) => {
+              const isCurrentActive = pane.id === resolvedActivePaneId;
+              setActivePaneId(pane.id);
+              setPanes((prev) => prev.map((item, i) => (i === idx ? next : item)));
+              if (isCurrentActive || next.symbol !== pane.symbol || next.timeframe !== pane.timeframe) {
+                pendingInternalSyncRef.current = { symbol: next.symbol, timeframe: next.timeframe };
+                if (onSelectPane) onSelectPane(next.symbol, next.timeframe);
+                else if (next.symbol !== pane.symbol) onSelectSymbol(next.symbol);
+              }
+            }}
           />
         ))}
       </div>

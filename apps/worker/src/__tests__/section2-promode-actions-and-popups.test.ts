@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -11,7 +11,7 @@ import worker from '../index.js';
 import { invalidateLiveTicksCache } from '../routes/trading.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let rawDb: D1Database;
 let fetchSpy: { mockRestore: () => void };
 
@@ -80,7 +80,7 @@ async function seedUser(db: D1Database, id: string, paperBalance = 10000): Promi
 beforeAll(async () => {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const migrationsDir = path.resolve(__dirname, '../../../../migrations');
-  mf = new Miniflare({
+  mf = createTestMiniflare({
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } }',
     d1Databases: { DB: 'test-sec2-db' },

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { fetchPublicKlines } from '../exchanges/paper.js';
@@ -14,7 +14,7 @@ import { encryptVaultJson } from '../crypto.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -37,7 +37,7 @@ function makeEnv(): Env {
 
 describe('V11.9.3 End-to-End Verification: Auth Origin, No Synthetic Candles, Hyperliquid k-Prefix & Reduce-Only Close, Sniper Trailing SL', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-v1193-db' },

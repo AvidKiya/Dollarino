@@ -19,6 +19,11 @@ interface TrainedAIRules {
   style: string;
   timeframe: string;
   directionMode: string;
+  riskMode?: 'PERCENT' | 'ATR';
+  slAtrMult?: number;
+  tp1ClosePct?: number;
+  tp2ClosePct?: number;
+  tp3ClosePct?: number;
   symbols: string[];
   indicators: string[];
   rsiOversold: number;
@@ -28,6 +33,15 @@ interface TrainedAIRules {
   stopLossPct: number;
   takeProfitPct: number;
   maxLeverage: number;
+  needsClarification?: boolean;
+  clarificationQuestion?: string | null;
+  ambiguityCode?: string | null;
+}
+
+function formatInlineDirectionLabel(mode: string | undefined, isFa: boolean): string {
+  if (mode === 'LONG_ONLY') return isFa ? 'فقط خرید (LONG_ONLY)' : 'Long Only (LONG_ONLY)';
+  if (mode === 'SHORT_ONLY') return isFa ? 'فقط فروش (SHORT_ONLY)' : 'Short Only (SHORT_ONLY)';
+  return isFa ? 'دوطرفه (BOTH)' : 'Both (BOTH)';
 }
 
 interface MyAiMessage {
@@ -113,7 +127,14 @@ export function InlineMyAiHub({
       setChartImg(null);
     }
     try {
-      const res = await apiFetch<{ ok: boolean; isTrained?: boolean; reply: string; rules: TrainedAIRules }>('/api/my-ai/chat', {
+      const res = await apiFetch<{
+        ok: boolean;
+        isTrained?: boolean;
+        needsClarification?: boolean;
+        clarificationQuestion?: string | null;
+        reply: string;
+        rules: TrainedAIRules;
+      }>('/api/my-ai/chat', {
         method: 'POST',
         body: JSON.stringify({
           message: txt,
@@ -122,9 +143,18 @@ export function InlineMyAiHub({
         }),
       });
       setRules(res.rules);
-      setIsTrained(res.isTrained ?? true);
+      setIsTrained(res.isTrained ?? !res.needsClarification);
       await load();
-      onMsg(isFa ? 'قوانین جدید به هوش مصنوعی شخصی شما آموزش داده شد.' : 'Personal AI trained with your new rules.');
+      if (res.needsClarification) {
+        setIsActive(false);
+        onMsg(
+          res.clarificationQuestion ||
+            (isFa ? 'دستور مبهم است؛ لطفاً جهت معامله را دقیق مشخص کنید.' : 'Clarification required before activation.'),
+          true
+        );
+      } else {
+        onMsg(isFa ? 'قوانین جدید به هوش مصنوعی شخصی شما آموزش داده شد.' : 'Personal AI trained with your new rules.');
+      }
     } catch (e) {
       onMsg(e instanceof Error ? e.message : 'Error teaching AI', true);
     } finally {
@@ -157,6 +187,14 @@ export function InlineMyAiHub({
   };
 
   const activateMyAi = async (targetActive = true) => {
+    if (targetActive && rules?.needsClarification) {
+      onMsg(
+        rules.clarificationQuestion ||
+          (isFa ? 'ابتدا دستور مبهم را شفاف‌سازی کنید، سپس فعال کنید.' : 'Please clarify the direction rule before activating.'),
+        true
+      );
+      return;
+    }
     if (targetActive && !isTrained) {
       onMsg(
         isFa
@@ -284,17 +322,25 @@ export function InlineMyAiHub({
           )}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || Boolean(rules?.needsClarification)}
             onClick={() => void activateMyAi(true)}
             className={`px-4 py-2 rounded-xl text-[11px] font-black inline-flex items-center gap-1.5 ${
-              isActive ? 'btn-emerald' : isTrained ? 'btn-lime' : 'btn-ghost border hairline opacity-80'
+              rules?.needsClarification
+                ? 'btn-ghost border border-amber-500/40 text-amber-300 opacity-75 cursor-not-allowed'
+                : isActive
+                  ? 'btn-emerald'
+                  : isTrained
+                    ? 'btn-lime'
+                    : 'btn-ghost border hairline opacity-80'
             }`}
           >
             <Zap className="w-3.5 h-3.5" />
             <span>
-              {isActive
-                ? isFa ? 'فعال و در حال ترید' : 'Active & Live'
-                : isFa ? 'فعال‌سازی و شروع خودکار' : 'Activate & Start'}
+              {rules?.needsClarification
+                ? isFa ? 'نیازمند شفاف‌سازی' : 'Needs Clarification'
+                : isActive
+                  ? isFa ? 'فعال و در حال ترید' : 'Active & Live'
+                  : isFa ? 'فعال‌سازی و شروع خودکار' : 'Activate & Start'}
             </span>
           </button>
         </div>
@@ -316,12 +362,32 @@ export function InlineMyAiHub({
         ))}
       </div>
 
-      {/* Extracted Rules Summary Pills */}
+      {/* Extracted Rules Summary Pills + Clarification Guard */}
+      {rules?.needsClarification && (
+        <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 space-y-1">
+          <p className="font-black">
+            {isFa ? '⚠️ پیش از فعال‌سازی نیاز به شفاف‌سازی جهت دارید' : '⚠️ Direction clarification required'}
+          </p>
+          <p className="text-[11px] opacity-90">{rules.clarificationQuestion}</p>
+        </div>
+      )}
+
       {rules && (
         <div className="panel-soft rounded-2xl p-3 flex flex-wrap items-center gap-2 text-[11px]">
           <span className="text-dim font-bold">{isFa ? 'قوانین یادگرفته‌شده:' : 'Learned Rules:'}</span>
           <span className="px-2.5 py-1 rounded-lg bg-violet-500/15 text-violet-200 font-black">
             {rules.style} · {rules.timeframe}
+          </span>
+          <span
+            className={`px-2.5 py-1 rounded-lg font-black ${
+              rules.directionMode === 'LONG_ONLY'
+                ? 'bg-emerald-500/15 text-jade'
+                : rules.directionMode === 'SHORT_ONLY'
+                  ? 'bg-rose-500/15 text-loss'
+                  : 'bg-slate-500/15 text-main'
+            }`}
+          >
+            {formatInlineDirectionLabel(rules.directionMode, isFa)}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-jade font-mono font-bold" dir="ltr">
             {rules.symbols.slice(0, 3).join(', ')}
@@ -330,7 +396,9 @@ export function InlineMyAiHub({
             {rules.indicators.slice(0, 3).join(' + ') || 'EMA + RSI'}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-goldsoft font-mono font-bold" dir="ltr">
-            SL {rules.stopLossPct}% / TP {rules.takeProfitPct}% · {rules.maxLeverage}x
+            {rules.riskMode === 'ATR'
+              ? `ATR ${rules.slAtrMult ?? 1.8}× (Variable) · ${rules.maxLeverage}x`
+              : `PERCENT SL ${rules.stopLossPct}% / TP1 ${rules.takeProfitPct}% (${rules.tp1ClosePct ?? 50}/${rules.tp2ClosePct ?? 30}/${rules.tp3ClosePct ?? 20}) · ${rules.maxLeverage}x`}
           </span>
         </div>
       )}

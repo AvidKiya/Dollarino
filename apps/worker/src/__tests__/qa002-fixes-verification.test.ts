@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { listSelectableAIModels } from '../ai/assistant.js';
 import { runAutonomousAITrader } from '../ai/providers.js';
@@ -12,7 +12,7 @@ import worker from '../index.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -42,7 +42,7 @@ function makeEnv(): Env {
 
 describe('QA-002 Security, Order Validation, Accounting & Builtin AI Verification', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-qa002-db' },
@@ -413,5 +413,256 @@ describe('QA-002 Security, Order Validation, Accounting & Builtin AI Verificatio
 
     await db.prepare(`DELETE FROM system_settings WHERE key = 'site_maintenance_mode'`).run();
     invalidateSettingsCache();
+  });
+
+  it('QA-002 D01/D02/D15/D17/D20/FTU-03: enforces strict bootstrap-owner, manual/limit validation, sanitized OHLC candles, Persian My-AI parsing & JSON body guards', async () => {
+    const env = makeEnv();
+
+    // D20: null / scalar / array / malformed JSON bodies MUST return 400 (never 500)
+    for (const rawBody of ['null', '123', '"hello"', '[1,2]', '{bad-json']) {
+      const badJsonRes = await worker.fetch(
+        new Request('https://dollarino.test/api/support/message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: rawBody,
+        }),
+        env
+      );
+      expect(badJsonRes.status).toBe(400);
+    }
+
+    // D01: bootstrap-owner rejects JWT/MASTER secrets, rejects 8-char password, and requires 2FA before admin routes
+    await db.prepare(`DELETE FROM users`).run();
+    await db.prepare(`DELETE FROM system_settings WHERE key = 'bootstrap_locked'`).run();
+    invalidateSettingsCache(db);
+
+    const jwtSecretReject = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner@dollarino.test',
+          username: 'qa_boot_owner',
+          password: 'StrongPassword#2026',
+          bootstrapSecret: env.SESSION_JWT_SECRET,
+        }),
+      }),
+      env
+    );
+    expect(jwtSecretReject.status).toBe(403);
+
+    const weakPwdReject = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner@dollarino.test',
+          username: 'qa_boot_owner',
+          password: 'Short8!!',
+          bootstrapSecret: env.ADMIN_BOOTSTRAP_SECRET,
+        }),
+      }),
+      env
+    );
+    expect(weakPwdReject.status).toBe(400);
+
+    const bootOk = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner@dollarino.test',
+          username: 'qa_boot_owner',
+          password: 'StrongOwner#2026',
+          bootstrapSecret: env.ADMIN_BOOTSTRAP_SECRET,
+        }),
+      }),
+      env
+    );
+    expect(bootOk.status).toBe(201);
+    const bootData = (await bootOk.json()) as { token: string };
+
+    const adminBlocked = await worker.fetch(
+      new Request('https://dollarino.test/api/admin/overview', {
+        headers: { Authorization: `Bearer ${bootData.token}` },
+      }),
+      env
+    );
+    expect(adminBlocked.status).toBe(403);
+
+    // Register normal trader for D02, D15, D17, FTU-03 checks
+    const reg = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'qa002_edge_user',
+          email: 'qa002_edge@example.com',
+          password: 'StrongPassword#2026',
+        }),
+      }),
+      env
+    );
+    expect(reg.status).toBe(201);
+    const { token, user } = (await reg.json()) as { token: string; user: { id: string } };
+    await worker.fetch(
+      new Request('https://dollarino.test/api/trading/accept-risk-terms', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tradingMode: 'PAPER' }),
+      }),
+      env
+    );
+
+    // D02 edge cases:
+    const badMarginPct = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/manual', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: 'BTCUSDT',
+          direction: 'LONG',
+          orderType: 'MARKET',
+          marginPct: 0.000001,
+          stopLoss: '88000',
+          tp1: '95000',
+        }),
+      }),
+      env
+    );
+    expect(badMarginPct.status).toBe(400);
+
+    const bogusMarginMode = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/manual', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: 'BTCUSDT',
+          direction: 'LONG',
+          orderType: 'MARKET',
+          marginMode: 'BOGUS',
+          marginPct: 5,
+          stopLoss: '88000',
+          tp1: '95000',
+        }),
+      }),
+      env
+    );
+    expect(bogusMarginMode.status).toBe(400);
+
+    const fakeSymbolLimit = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/manual', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: 'NOTAREALCOINUSDT',
+          direction: 'LONG',
+          orderType: 'LIMIT',
+          limitPrice: '10',
+          stopLoss: '8',
+          tp1: '15',
+        }),
+      }),
+      env
+    );
+    expect(fakeSymbolLimit.status).toBe(400);
+
+    const disorderedTp = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/manual', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: 'BTCUSDT',
+          direction: 'LONG',
+          orderType: 'MARKET',
+          marginPct: 5,
+          stopLoss: '88000',
+          tp1: '92000',
+          tp2: '94000',
+          tp3: '93000',
+        }),
+      }),
+      env
+    );
+    expect(disorderedTp.status).toBe(400);
+
+    const microLimitPrice = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/manual', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: 'BTCUSDT',
+          direction: 'LONG',
+          orderType: 'LIMIT',
+          limitPrice: '1e-9',
+          stopLoss: '5e-10',
+          tp1: '2e-9',
+        }),
+      }),
+      env
+    );
+    expect(microLimitPrice.status).toBe(400);
+
+    // D15: invalid timeframe -> 400; nonexistent symbol -> 404; valid symbol returns valid OHLC invariant
+    const badTfRes = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/market/klines?symbol=BTCUSDT&timeframe=INVALID', {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      env
+    );
+    expect(badTfRes.status).toBe(400);
+
+    const fakeKlineRes = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/market/klines?symbol=NOTAREALCOINUSDT&timeframe=15m', {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      env
+    );
+    expect(fakeKlineRes.status).toBe(404);
+
+    // D15 sanitizeCandlesOHLC invariant on corrupted upstream values
+    const { sanitizeCandlesOHLC } = await import('../exchanges/markets.js');
+    const fixedCandles = sanitizeCandlesOHLC([
+      { timestamp: 1_700_000_000_000, open: 105, high: 100, low: 102, close: 98, volume: 50 },
+      { timestamp: 1_700_000_900_000, open: 0, high: 100, low: 90, close: 95, volume: 10 },
+    ]);
+    expect(fixedCandles).toHaveLength(1);
+    expect(fixedCandles[0]!.high).toBe(105);
+    expect(fixedCandles[0]!.low).toBe(98);
+
+    // D17: My-AI Persian multi-word "فقط معاملات لانگ" direction parsing
+    const chatRes = await worker.fetch(
+      new Request('https://dollarino.test/api/my-ai/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'فقط معاملات لانگ باز کن روی بیت‌کوین در تایم‌فریم ۱۵ دقیقه و به هیچ وجه شورت نگیر' }),
+      }),
+      env
+    );
+    expect(chatRes.status).toBe(200);
+    const chatJson = (await chatRes.json()) as { rules: { directionMode: string; timeframe: string } };
+    expect(chatJson.rules.directionMode).toBe('LONG_ONLY');
+
+    // FTU-03: PATCH /config merges risk_profile_json without wiping seenEngineGuides
+    await worker.fetch(
+      new Request('https://dollarino.test/api/trading/engines/guide-seen', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine: 'CENTRAL_AI' }),
+      }),
+      env
+    );
+    await worker.fetch(
+      new Request('https://dollarino.test/api/trading/config', {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ risk_profile_json: { preset: 'SAFE_CALM' } }),
+      }),
+      env
+    );
+    const cfgRow = await db.prepare(`SELECT risk_profile_json FROM bot_configs WHERE user_id = ?`).bind(user.id).first<{ risk_profile_json: string }>();
+    const rp = JSON.parse(cfgRow!.risk_profile_json) as { preset?: string; seenEngineGuides?: string[] };
+    expect(rp.preset).toBe('SAFE_CALM');
+    expect(rp.seenEngineGuides).toContain('CENTRAL_AI');
   });
 });

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   SAMPLE_CUSTOM_STRATEGIES,
   evaluateCustomStrategy,
@@ -39,6 +39,7 @@ function makeSyntheticCandles(count = 240, stepMs = 900_000): Candle[] {
   }
   return out;
 }
+
 
 /**
  * V11.9.3 removed the synthetic Math.sin candle fallback from
@@ -232,7 +233,7 @@ strategy.entry("S", strategy.short, when=ta.crossunder(mLine, sLine))
 });
 
 describe('Worker Trading Routes for Pine v6 & 1w Timeframe', () => {
-  let mf: Miniflare;
+  let mf: MiniflareInstance;
   let db: D1Database;
   let token = '';
 
@@ -253,7 +254,7 @@ describe('Worker Trading Routes for Pine v6 & 1w Timeframe', () => {
 
   beforeAll(async () => {
     installExchangeFetchStub();
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: ['DB'],

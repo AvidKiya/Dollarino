@@ -23,6 +23,7 @@ import type { ExchangeMarket } from './components/SymbolPickerModal';
 import { apiFetch, ApiError, setStoredToken } from './lib/api';
 import { setLiveUsdtIrt } from './lib/format';
 import type { Lang } from './lib/i18n';
+import { restoreTerminalSessionState } from './lib/multichart-state';
 import { pushFloatingToast } from './lib/toast';
 import { APP_VERSION } from './lib/version';
 import { getTelegramWebApp, initTelegramMiniApp, isInsideTelegramMiniApp } from './lib/telegram';
@@ -149,7 +150,9 @@ export function App() {
     return q === 'bot-toggle' || q === 'kill-switch' ? q : null;
   });
   const [marketType, setMarketType] = useState<'SPOT' | 'FUTURES'>('FUTURES');
-  const [terminalSymbol, setTerminalSymbol] = useState('BTCUSDT');
+  const [terminalSymbol, setTerminalSymbol] = useState<string>(
+    () => restoreTerminalSessionState('BTCUSDT', '15m').symbol
+  );
   const [terminalTradeOverlay, setTerminalTradeOverlay] = useState<import('./lib/types').TerminalTradeOverlay | null>(null);
   const [marketFocusSymbol, setMarketFocusSymbol] = useState<string | null>(null);
   const [marketFocusNonce, setMarketFocusNonce] = useState(0);
@@ -681,17 +684,32 @@ export function App() {
                       },
                     }
                   : prev.portfolioBreakdown;
+              const pendingReservedKeep = Math.max(
+                0,
+                Number(prev.capitalSummary?.pendingReservedUsd ?? prev.portfolioBreakdown?.pendingReservedUsd ?? 0)
+              );
               const nextCapital =
                 prev.capitalSummary && la
-                  ? {
-                      ...prev.capitalSummary,
-                      walletFreeUsd: la.freeBalanceUsd,
-                      walletTotalUsd: Number((la.freeBalanceUsd + la.lockedMarginUsd).toFixed(2)),
-                      usedMarginUsd: la.lockedMarginUsd,
-                      remainingBudgetUsd: Number(
-                        Math.max(0, prev.capitalSummary.effectiveCapitalUsd - la.lockedMarginUsd).toFixed(2)
-                      ),
-                    }
+                  ? (() => {
+                      const nextUsedMargin = Number((la.lockedMarginUsd + pendingReservedKeep).toFixed(2));
+                      return {
+                        ...prev.capitalSummary,
+                        walletFreeUsd: la.freeBalanceUsd,
+                        walletTotalUsd: Number((la.freeBalanceUsd + la.lockedMarginUsd).toFixed(2)),
+                        lockedMarginUsd: la.lockedMarginUsd,
+                        pendingReservedUsd: pendingReservedKeep,
+                        usedMarginUsd: nextUsedMargin,
+                        remainingBudgetUsd: Number(
+                          Math.max(
+                            0,
+                            Math.min(
+                              la.freeBalanceUsd - pendingReservedKeep,
+                              prev.capitalSummary.effectiveCapitalUsd - nextUsedMargin
+                            )
+                          ).toFixed(2)
+                        ),
+                      };
+                    })()
                   : prev.capitalSummary;
               const nextWallet =
                 prev.walletSummary && la && t.tradingMode === 'PAPER'
@@ -1375,7 +1393,27 @@ export function App() {
       )}
       {activeTab === 'faq' && <FaqPage lang={lang} />}
       {activeTab === 'admin' && (user.role.toUpperCase() === 'ADMIN' || user.role.toUpperCase() === 'OWNER') && (
-        <AdminPage lang={lang} currentUser={user} onUserUpdated={() => void loadSessionAndDashboard()} />
+        Boolean(user.totp_enabled) ? (
+          <AdminPage lang={lang} currentUser={user} onUserUpdated={() => void loadSessionAndDashboard()} />
+        ) : (
+          <div className="panel rounded-3xl p-6 max-w-xl mx-auto text-center space-y-4">
+            <h2 className="text-lg font-black text-main">
+              {lang === 'fa' ? 'فعال‌سازی الزامی تایید دوعاملی (2FA) ادمین' : 'Mandatory Admin 2FA Required'}
+            </h2>
+            <p className="text-xs text-sub leading-relaxed">
+              {lang === 'fa'
+                ? 'برای حفاظت دائمی از پنل مدیریت و خزانه، دسترسی ادمین فقط با فعال بودن Google Authenticator (2FA) مجاز است.'
+                : 'To protect admin controls and treasury operations, Google Authenticator 2FA must remain enabled for Admin/Owner accounts.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveTab('services')}
+              className="btn-gold px-5 py-2.5 rounded-xl text-xs font-black"
+            >
+              {lang === 'fa' ? 'تنظیم و فعال‌سازی 2FA در حساب کاربری' : 'Configure 2FA in Account Security'}
+            </button>
+          </div>
+        )
       )}
       </Suspense>
     </Layout>

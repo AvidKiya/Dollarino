@@ -39,11 +39,12 @@
 |---|---|
 | CI روی `main` | ✅ هر دو ورک‌فلو سبز |
 | مهاجرت‌های D1 | ⏳ ۵۹/۵۹ تا `0059` **محلی** — روی پروداکشن تا مرج PR #18 روی `0058` است |
-| تست‌ها | ✅ 19/19 core · 182/182 worker (۳۸ سوئیت) |
+| تست‌ها | ✅ 20/20 core · 7/7 web · 207/207 worker = **۲۳۴ تست** (۴۶ فایل) |
 | Typecheck | ✅ ۰ خطا |
 | گارد نسخه | ✅ `11.7.2` روی **۱۴** سطح |
+| زنجیرهٔ ابزار | ✅ Node 22.12+ · wrangler 4.169.1 · vitest 4.1.12 · vite 8.4.0 · miniflare 5 |
 | آسیب‌پذیری Production | ✅ `npm audit --omit=dev` → **۰** |
-| آسیب‌پذیری devDependencies | ⚠️ ۱۳ مورد (۲ critical) — همه در `devDependencies`، نیازمند ارتقای major (`vitest 4`/`vite 8`/`wrangler 4`) |
+| آسیب‌پذیری devDependencies | ✅ **۰ مورد** — ارتقای major انجام شد و `npm audit` کامل پاک شد |
 | APK اندروید | ✅ ساخته می‌شود (unsigned release) |
 | Secret لو‌رفته در کد | ✅ هیچ‌کدام |
 | توکن `cfut_…` که در چت گذاشته شد | ⚠️ **هنوز باطل نشده — اقدام کاربر لازم است** |
@@ -142,6 +143,20 @@
 - **اعتبارسنجی:** ریپوی GitHub (`AvidKiya/Dollarino`) از قبل **public** است (`private=false`) ⇒ ریسک افشای کد، ریسکِ **قبلی** است و از این اشتراک‌گذاری درایو ناشی نمی‌شود.
 - **وضعیت:** ✅ حسابرسی کامل — بدون تغییر فایل در مخزن.
 - **امنیت:** اقدامات پیشنهادی: (۱) بستن `anyoneWithLink` روی `KIYA Proxy` و پوشهٔ `Dollarino Workspace Backup`/`Workspace Archive` اگر لازم نیست عمومی باشند؛ (۲) چرخش رمز مالک + ۲FA؛ (۳) باطل‌کردن توکن `cfut_…`.
+
+### 2026-11-29 — همگام‌سازی بستهٔ QA-004 (Node 22 / wrangler 4 / vitest 4)
+- **منبع:** `Dollarino-V11.7.2-QA004-Complete-Final.zip` (۲۰۲۶-۱۱-۲۹ ۱۷:۴۸ UTC، ۱۰.۸ MB) + `QA-004-RESPONSE.md` (۲۹ KB) + `RELEASE-MANIFEST-QA004.json`.
+- **یافته‌های رفع‌شده در بسته:** `D19` (قفل ۱۶فیلدی setup + `staleConsentAccepted`)، `D16` (بازیابی اتمیک کاشی فعال پس از reload)، `D13` (ارتقای زنجیرهٔ ابزار)، `D12` (۲ نقص واقعی چیدمان + ماتریس ۳۵ ردیفه)، `D14` (مانیفست تفکیک سورس از خروجی بیلد).
+- **دستاورد امنیتی اصلی:** `npm audit` **کامل** (نه فقط production) → **`found 0 vulnerabilities`**؛ قبلاً ۱۳ مورد (۲ critical). ارتقا: `wrangler 4.169.1`، `vitest 4.1.12`، `vite 8.4.0`، `miniflare 5.20261127.1-beta`، `undici 7.30.2`، `ws 8.21.0`، `sharp 0.35.5`، `esbuild 0.28.2` + `.nvmrc`/`engines` روی Node `>=22.12.0`.
+- **شکاف واقعی CI که خودم پیدا و رفع کردم:** بسته ۷ تست جدید `apps/web` اضافه کرده بود (`qa003-web-logic`، `qa004-d16-d19-react`) ولی `scripts/run-tests.mjs` فقط `packages/core` و `apps/worker` را اجرا می‌کرد ⇒ **آن ۷ تست هرگز در CI اجرا نمی‌شدند**. `apps/web` اضافه شد؛ مجموع ۱۸۹ → **۲۳۴ تست**.
+- **باگ تکراری بسته (سومین بار):** stub شبکه دوباره از `pine-v6-supercharts.test.ts` حذف شده بود؛ نسخهٔ hermetic با همان assertionها برگردانده و روی ساختار جدید بسته (`helpers/miniflare.ts` + `helpers/split-sql.ts`) پورت شد.
+- **فایل حفظ‌شده از مخزن:** `wrangler.toml` (بسته متغیرهای `OWNER_TELEGRAM_ID`/`DEFAULT_SIGNAL_CHANNEL`/`HILINKUP_*` را ندارد).
+- **تأیید مثبت:** بسته **نسخهٔ اصلاح‌شدهٔ ورک‌فلوهای ما** را دارد (`cf-step.sh`، PR trigger، schedule) و فیکس‌های اندروید (`PublicAssetsPathHandler`، `KeysDownloader`) هم در آن هست ⇒ این بار نیازی به بازگردانی ورک‌فلو نبود، فقط `node-version: 22`.
+- **بررسی‌های لوکال (Node v22.22.3):** `npm ci` ✅ · `npm audit` کامل **۰** · typecheck **۰ خطا** · `run-tests.mjs` **20/20 + 7/7 + 207/207 = ۲۳۴** · بیلد + گارد **۱۴/۱۴** · `wrangler 4.169.1 --dry-run` ✅ · مهاجرت **۵۹/۵۹**.
+- **ریسک ارتقا که بررسی شد:** دستورات `wrangler d1 migrations apply` / `deploy` / `pages deploy` بدون تغییر با wrangler 4 کار می‌کنند (dry-run با D1 binding تأیید کرد).
+- **حادثهٔ ثبت‌شده:** در جریان همگام‌سازی، `WORKLOG.md` (که بسته ندارد) حذف شد؛ از `origin/arena/21fb7dd8` (`1b88c1e`) بازیابی شد — هیچ ردیفی گم نشد.
+- **وضعیت:** ⏳ شاخهٔ `arena/21fb7dd8-dollarino` (کامیت `acc3aea`).
+- **امنیت:** بستهٔ مثبت — سطح CVE صفر شد. اقدامات باز همچنان: `ADMIN_BOOTSTRAP_SECRET`، باطل‌کردن `cfut_…`، بستن `anyoneWithLink` روی `KIYA Proxy`، چرخش رمز پیش‌فرض مالک.
 
 ---
 

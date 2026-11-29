@@ -32,6 +32,7 @@ import {
 import type { AuthUser, Env } from '../env.js';
 import { enforceRateLimit } from '../security.js';
 import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
+import { resolveUserCapitalSummary } from '../services/capital-budget.js';
 import { atomicCreditPaperBalance, atomicDebitPaperBalance, recordPaperWalletLedger, runWithUserExecutionLock } from '../services/paper-wallet.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { invalidateLiveTicksCache } from './trading.js';
@@ -334,10 +335,14 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
 
   const [botCfg, uRow] = await Promise.all([
     c.env.DB.prepare(
-      `SELECT trading_mode, paper_balance, margin_pct, sniper_budget_usd, sniper_tp_pct, sniper_sl_pct, sniper_min_safety_score
+      `SELECT trading_mode, bot_budget_mode, bot_budget_usd, bot_budget_pct, risk_profile_json, paper_balance, margin_pct, sniper_budget_usd, sniper_tp_pct, sniper_sl_pct, sniper_min_safety_score
        FROM bot_configs WHERE user_id = ? LIMIT 1`
     ).bind(user.id).first<{
       trading_mode: 'PAPER' | 'LIVE';
+      bot_budget_mode: string;
+      bot_budget_usd: number;
+      bot_budget_pct: number;
+      risk_profile_json: string | null;
       paper_balance: number;
       margin_pct: number;
       sniper_budget_usd: number;
@@ -391,10 +396,19 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
 
   if (mode === 'PAPER') {
     const paperRes = await runWithUserExecutionLock(user.id, async () => {
+      const capSummary = await resolveUserCapitalSummary(c.env.DB, user.id, botCfg);
+      if (amountUsd > capSummary.remainingBudgetUsd + 0.01) {
+        return {
+          ok: false as const,
+          code: 'BOT_BUDGET_CAP_REACHED' as const,
+          error: `سقف بودجه آزاد مجاز ($${capSummary.remainingBudgetUsd.toFixed(2)} از سقف $${capSummary.effectiveCapitalUsd.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.`,
+        };
+      }
       const debit = await atomicDebitPaperBalance(c.env.DB, user.id, amountUsd);
       if (!debit.ok) {
         return {
           ok: false as const,
+          code: 'INSUFFICIENT_PAPER_BALANCE' as const,
           error: `موجودی کیف‌پول دمو ($${debit.balanceAfter.toFixed(2)}) برای خرید $${amountUsd.toFixed(2)} کافی نیست.`,
         };
       }
@@ -437,7 +451,7 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
       }
     });
     if (!paperRes.ok) {
-      return c.json({ error: paperRes.error }, 400);
+      return c.json({ error: paperRes.error, code: paperRes.code }, 400);
     }
 
     return c.json({
@@ -494,30 +508,43 @@ dexRoutes.post('/direct-buy', requireAuth, async (c) => {
   }
 
   if (body.txHash?.trim()) {
-    await c.env.DB.prepare(
-      `INSERT INTO dex_trades (
-        id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
-        direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
-    ).bind(
-      id,
-      user.id,
-      chainLower,
-      dexId,
-      pairAddr,
-      body.tokenAddress,
-      resolvedSymbol.toUpperCase(),
-      body.quoteSymbol || 'USDT',
-      amountUsd,
-      tokenQty,
-      entryPx,
-      entryPx,
-      slUsd,
-      tp1Usd,
-      walletAddr || null,
-      body.txHash.trim(),
-      `خرید مستقیم آن‌چین با تنظیمات سایت (TP +${tpPct}% / SL -${slPct}%)`
-    ).run();
+    const liveInsertRes = await runWithUserExecutionLock(user.id, async () => {
+      const capSummary = await resolveUserCapitalSummary(c.env.DB, user.id, botCfg);
+      if (capSummary.isCapped && amountUsd > capSummary.remainingBudgetUsd + 0.01) {
+        return {
+          ok: false as const,
+          error: `سقف سرمایه سراسری ربات ($${capSummary.effectiveCapitalUsd.toFixed(2)}) اجازه ثبت سفارش $${amountUsd.toFixed(2)} را نمی‌دهد (بودجه آزاد مجاز: $${capSummary.remainingBudgetUsd.toFixed(2)}).`,
+        };
+      }
+      await c.env.DB.prepare(
+        `INSERT INTO dex_trades (
+          id, user_id, chain_id, dex_id, pair_address, token_address, token_symbol, quote_symbol,
+          direction, amount_usd, token_qty, entry_price_usd, peak_price_usd, stop_loss_usd, tp1_usd, wallet_address, tx_hash, status, note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+      ).bind(
+        id,
+        user.id,
+        chainLower,
+        dexId,
+        pairAddr,
+        body.tokenAddress,
+        resolvedSymbol.toUpperCase(),
+        body.quoteSymbol || 'USDT',
+        amountUsd,
+        tokenQty,
+        entryPx,
+        entryPx,
+        slUsd,
+        tp1Usd,
+        walletAddr || null,
+        body.txHash!.trim(),
+        `خرید مستقیم آن‌چین با تنظیمات سایت (TP +${tpPct}% / SL -${slPct}%)`
+      ).run();
+      return { ok: true as const };
+    });
+    if (!liveInsertRes.ok) {
+      return c.json({ error: liveInsertRes.error, code: 'BOT_BUDGET_CAP_REACHED' }, 400);
+    }
 
     invalidateLiveTicksCache(c.env.DB, user.id);
 
@@ -660,9 +687,19 @@ dexRoutes.post('/perp-connect', requireAuth, async (c) => {
 
 dexRoutes.post('/perp-order', requireAuth, async (c) => {
   const user = c.get('user');
-  const modeRow = await c.env.DB.prepare(`SELECT trading_mode FROM bot_configs WHERE user_id = ? LIMIT 1`)
+  const modeRow = await c.env.DB.prepare(
+    `SELECT trading_mode, bot_budget_mode, bot_budget_usd, bot_budget_pct, paper_balance, risk_profile_json
+     FROM bot_configs WHERE user_id = ? LIMIT 1`
+  )
     .bind(user.id)
-    .first<{ trading_mode: string }>()
+    .first<{
+      trading_mode: string;
+      bot_budget_mode: string;
+      bot_budget_usd: number;
+      bot_budget_pct: number;
+      paper_balance: string;
+      risk_profile_json: string | null;
+    }>()
     .catch(() => null);
   if (modeRow?.trading_mode === 'LIVE') {
     const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
@@ -693,21 +730,39 @@ dexRoutes.post('/perp-order', requireAuth, async (c) => {
   if (!body.symbol) return c.json({ error: 'نماد ارز الزامی است.' }, 400);
   const venue = normalizePerpVenue(body.venue || body.provider);
   const cleanSym = body.symbol.toUpperCase().replace(/USDT$|USD$/i, '') || 'BTC';
+  const requestedMarginUsd = Math.max(5, Number(body.marginUsd ?? body.sizeUsd ?? 25));
   let entryPx = Number(body.entryPrice || 0);
   if (!Number.isFinite(entryPx) || entryPx <= 0) {
     const mk = await fetchHyperliquidLivePerpMarkets().catch(() => []);
     entryPx = mk.find((m) => m.symbol.toUpperCase() === cleanSym)?.markPrice || 0;
   }
-  const res = await recordPerpDexOrder(c.env, user.id, {
-    venue,
-    symbol: cleanSym,
-    side: body.side === 'SHORT' ? 'SHORT' : 'LONG',
-    leverage: Number(body.leverage || 5),
-    marginUsd: Number(body.marginUsd ?? body.sizeUsd ?? 25),
-    entryPrice: entryPx,
-    tpPrice: body.tpPrice,
-    slPrice: body.slPrice,
+
+  const perpOutcome = await runWithUserExecutionLock(user.id, async () => {
+    const capSummary = await resolveUserCapitalSummary(c.env.DB, user.id, modeRow);
+    const shouldEnforceCap = (modeRow?.trading_mode !== 'LIVE') || capSummary.isCapped;
+    if (shouldEnforceCap && requestedMarginUsd > capSummary.remainingBudgetUsd + 0.01) {
+      return {
+        ok: false as const,
+        error: `مارجین درخواستی Perp ($${requestedMarginUsd.toFixed(2)}) از بودجه آزاد مجاز ($${capSummary.remainingBudgetUsd.toFixed(2)} از سقف $${capSummary.effectiveCapitalUsd.toFixed(2)}) بیشتر است.`,
+      };
+    }
+    const orderRes = await recordPerpDexOrder(c.env, user.id, {
+      venue,
+      symbol: cleanSym,
+      side: body.side === 'SHORT' ? 'SHORT' : 'LONG',
+      leverage: Number(body.leverage || 5),
+      marginUsd: requestedMarginUsd,
+      entryPrice: entryPx,
+      tpPrice: body.tpPrice,
+      slPrice: body.slPrice,
+    });
+    return { ok: true as const, orderRes };
   });
+
+  if (!perpOutcome.ok) {
+    return c.json({ ok: false, code: 'BOT_BUDGET_CAP_REACHED', error: perpOutcome.error }, 400);
+  }
+  const res = perpOutcome.orderRes;
   invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json({
     ...res,

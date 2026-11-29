@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../env.js';
 import { buildMultiDappRoutes } from '../dex/screener.js';
@@ -15,7 +15,7 @@ import {
   type SmartWalletTraderRow,
 } from '../dex/smart-copy.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 
 function createTestEnv(): Env {
@@ -34,7 +34,7 @@ describe('Smart On-Chain & Multi-Chain Copy-Trading V2', () => {
   beforeAll(async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const mig0027 = fs.readFileSync(path.resolve(here, '../../../../migrations/0027_smart_copy_trading_v2.sql'), 'utf8');
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-smart-copy-v2' },

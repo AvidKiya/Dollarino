@@ -32,6 +32,8 @@ export interface DollarinoSignal {
   tp1Pct?: string;
   tp2Pct?: string;
   tp3Pct?: string;
+  riskMode?: 'PERCENT' | 'ATR';
+  tpClosePcts?: [number, number, number];
   channelHandle?: string;
   engineKey?: string;
   engineLabel?: string;
@@ -189,6 +191,12 @@ export interface StrategySignalOutput {
   tp1?: number;
   tp2?: number;
   tp3?: number;
+  riskMode?: 'PERCENT' | 'ATR';
+  stopLossPct?: number;
+  tp1Pct?: number;
+  tp2Pct?: number;
+  tp3Pct?: number;
+  tpClosePcts?: [number, number, number];
   entryLegs?: Array<{ label: string; price: number; weight: number }>;
 }
 

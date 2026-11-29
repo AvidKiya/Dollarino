@@ -55,7 +55,9 @@ import {
 import {
   discoverListingAndBoomCandidates,
   executeSniperBuyForCandidate,
+  registerSignedSniperCandidates,
   runNewListingAndMemeSniperForUser,
+  verifyAndResolveSniperCandidateForExecution,
   type SniperAdvancedFilters,
   type SniperCandidate,
   type SniperTargetType,
@@ -72,7 +74,7 @@ import {
 } from '../engine/executor.js';
 import type { Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
-import { getExchangeMarkets, MAJOR_LIQUID_COINS, normalizeCanonicalSymbol } from '../exchanges/markets.js';
+import { findMarketSpec, getExchangeMarkets, MAJOR_LIQUID_COINS, normalizeCanonicalSymbol, sanitizeCandlesOHLC } from '../exchanges/markets.js';
 import { TRUST_WALLET_ASSET_MAP } from '../services/trustwallet-universe.js';
 import { publishProfitCardToTelegram, publishSignalClosedCard, publishSystemLogEvent } from '../telegram/publisher.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
@@ -94,7 +96,91 @@ import {
   runWithUserExecutionLock,
 } from '../services/paper-wallet.js';
 import { buildComprehensiveTradeReport, tradeReportToCsv, type ReportEngineFilter, type ReportModeFilter, type ReportPeriod, type ReportStatusFilter } from '../services/trade-reports.js';
+import { fetchPublicMarket24h } from '../exchanges/paper.js';
+import { DOLLARINO_VERSION } from '../version.js';
 import type { ExchangeProviderId } from '@dollarino/core';
+
+const PAPER_EXCHANGE_EXEC_FEE_RATE = 0.0005; // 0.05% per side (0.10% roundtrip) simulated exchange fee; Dollarino platform fee = 0%
+
+function round4(n: number): number {
+  return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
+}
+
+function buildClosedTradeFeeBreakdown(row: {
+  entry_price?: string | number | null;
+  initial_quantity?: string | number | null;
+  fees_paid?: string | number | null;
+  realized_pnl?: string | number | null;
+  mode?: string | null;
+}) {
+  const feesPaid = round4(Math.max(0, Number(row.fees_paid || 0)));
+  const entryNotional = Math.max(0, Number(row.entry_price || 0) * Number(row.initial_quantity || 0));
+  const estEntry = entryNotional > 0 ? round4(entryNotional * PAPER_EXCHANGE_EXEC_FEE_RATE) : round4(feesPaid / 2);
+  const entryFee = round4(Math.min(feesPaid, estEntry));
+  const exitFee = round4(Math.max(0, feesPaid - entryFee));
+  const net = round4(Number(row.realized_pnl || 0));
+  const serviceFee = 0; // Platform service fee is 0% in PAPER and tracked in server_fee_ledger for LIVE
+  const gross = round4(net + feesPaid + serviceFee);
+  return {
+    gross,
+    entryFee,
+    exitFee,
+    serviceFee,
+    totalExecutionFee: feesPaid,
+    net,
+    exchangeFeeRatePctPerSide: 0.05,
+    serviceFeeRatePct: 0,
+  };
+}
+
+async function computeLockedSetupHash(
+  sig: {
+    symbol: string;
+    direction: string;
+    timeframe: string;
+    price: string;
+    stopLoss: string;
+    tp1: string;
+    tp2?: string | null;
+    tp3?: string | null;
+    leverage: number;
+    tradingMode?: 'PAPER' | 'LIVE' | string | null;
+    marketType?: 'SPOT' | 'FUTURES' | string | null;
+    marginPct?: number | null;
+    marginUsd?: number | null;
+    estimatedFeesUsd?: number | null;
+    scannerVersion?: string | null;
+  },
+  setupTimestamp?: number | null
+): Promise<string> {
+  const normOptNumStr = (v?: string | null) => {
+    const s = String(v ?? '').trim();
+    if (!s) return '';
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? String(n) : s;
+  };
+  const normNum = (v?: number | null) =>
+    v !== undefined && v !== null && Number.isFinite(Number(v)) ? String(round4(Number(v))) : '';
+  const raw = [
+    String(sig.symbol || '').toUpperCase(),
+    String(sig.direction || '').toUpperCase(),
+    String(sig.timeframe || '15m'),
+    normOptNumStr(sig.price),
+    normOptNumStr(sig.stopLoss),
+    normOptNumStr(sig.tp1),
+    normOptNumStr(sig.tp2),
+    normOptNumStr(sig.tp3),
+    String(Math.max(1, Math.round(Number(sig.leverage || 1)))),
+    setupTimestamp !== undefined && setupTimestamp !== null ? String(setupTimestamp) : '',
+    String(sig.tradingMode || '').toUpperCase(),
+    String(sig.marketType || '').toUpperCase(),
+    normNum(sig.marginPct),
+    normNum(sig.marginUsd),
+    normNum(sig.estimatedFeesUsd),
+    String(sig.scannerVersion ?? ''),
+  ].join('|');
+  return (await sha256Hex(raw)).slice(0, 24);
+}
 
 export const tradingRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 tradingRoutes.use('*', requireAuth);
@@ -1156,12 +1242,60 @@ tradingRoutes.get('/dashboard', async (c) => {
 
   const hasAnyLiveOpenPosition =
     openTrades.length > 0 ||
-    dexTrades.some((d) => String((d as { status?: string }).status || '') === 'OPEN') ||
-    smartCopyPositions.some((p) => String((p as { status?: string }).status || '') === 'OPEN') ||
+    pendingOrders.results.length > 0 ||
+    dexTrades.some((d) => {
+      const st = String((d as { status?: string }).status || '');
+      return st === 'OPEN' || st === 'PENDING_SIGN';
+    }) ||
+    smartCopyPositions.some((p) => {
+      const st = String((p as { status?: string }).status || '');
+      return st === 'OPEN' || st === 'PENDING_TRUST_SIGN';
+    }) ||
     perpOrders.some((o) => {
       const st = String((o as { status?: string }).status || '');
       return st !== 'CLOSED' && st !== 'CANCELLED';
     });
+
+  let prefetchedPerpUsd: number | undefined;
+  let prefetchedPendingUsd: number | undefined;
+  if (!positionsSnap.prefetchedTruncated) {
+    let pPerp = 0;
+    for (const po of perpOrders as Array<{ margin_usd?: number; execution_kind?: string; status?: string }>) {
+      const isPaperPerp = po.execution_kind === 'PAPER' || po.execution_kind === 'PAPER_SIMULATOR';
+      if (((effectiveMode === 'PAPER' && isPaperPerp) || (effectiveMode === 'LIVE' && !isPaperPerp)) &&
+          (po.status === 'OPEN' || po.status === 'FILLED')) {
+        pPerp += Math.max(0, Number(po.margin_usd || 0));
+      }
+    }
+    let pPend = 0;
+    for (const po of pendingOrders.results as Array<{ price?: string | number; quantity?: string | number; leverage?: number; market_type?: string | null }>) {
+      const px = Number(po.price || 0);
+      const qty = Number(po.quantity || 0);
+      const lev = String(po.market_type || '').toUpperCase() === 'SPOT' ? 1 : Math.max(1, Number(po.leverage || 1));
+      if (Number.isFinite(px) && px > 0 && Number.isFinite(qty) && qty > 0) pPend += (px * qty) / lev;
+    }
+    for (const d of dexTrades as Array<{ amount_usd?: number; tx_hash?: string | null; note?: string | null; status?: string }>) {
+      if (d.status === 'PENDING_SIGN' && isPaperDexTradeRow(d) === (effectiveMode === 'PAPER')) {
+        pPend += Math.max(0, Number(d.amount_usd || 0));
+      }
+    }
+    for (const cp of smartCopyPositions as Array<{ margin_usd?: number; remaining_pct?: number; execution_mode?: string | null; tx_hash?: string | null; status?: string }>) {
+      if (cp.status === 'PENDING_TRUST_SIGN' && isPaperCopyPositionRow(cp) === (effectiveMode === 'PAPER')) {
+        pPend += Math.max(0, Number(cp.margin_usd || 0)) * (Math.max(0, Math.min(100, Number(cp.remaining_pct ?? 100))) / 100);
+      }
+    }
+    prefetchedPerpUsd = round2(pPerp);
+    prefetchedPendingUsd = round2(pPend);
+  } else if (useCachedDashMeta && !hasAnyLiveOpenPosition && cachedDashMeta?.portfolioBreakdown) {
+    prefetchedPerpUsd = 0;
+    prefetchedPendingUsd = cachedDashMeta.portfolioBreakdown.pendingReservedUsd ?? 0;
+  }
+
+  const resolvedPrefetchedCapital = {
+    ...prefetchedCapital,
+    ...(prefetchedPerpUsd !== undefined ? { usedPerpUsd: prefetchedPerpUsd } : {}),
+    ...(prefetchedPendingUsd !== undefined ? { pendingReservedUsd: prefetchedPendingUsd } : {}),
+  };
 
   const [iranRate, serverFeeSummary, uRiskRow, sniperEventsRows, capitalSummary, portfolioBreakdown, pendingPopupsRows, myAiRow] = await Promise.all([
     fetchIranUsdtRate().catch(() => null),
@@ -1174,7 +1308,7 @@ tradingRoutes.get('/dashboard', async (c) => {
     useCachedDashMeta
       ? Promise.resolve({ results: cachedDashMeta!.sniperEvents })
       : c.env.DB.prepare(`SELECT * FROM new_listing_events ORDER BY created_at DESC LIMIT 12`).all().catch(() => ({ results: [] })),
-    resolveUserCapitalSummary(c.env.DB, user.id, cfg ?? null, balance, prefetchedCapital).catch(() => null),
+    resolveUserCapitalSummary(c.env.DB, user.id, cfg ?? null, balance, resolvedPrefetchedCapital).catch(() => null),
     useCachedDashMeta && !hasAnyLiveOpenPosition && cachedDashMeta!.portfolioBreakdown
       ? Promise.resolve(cachedDashMeta!.portfolioBreakdown)
       : computeUnifiedPortfolioAccounting(c.env, user.id, {
@@ -1186,6 +1320,7 @@ tradingRoutes.get('/dashboard', async (c) => {
           botBudgetUsd: cfg?.bot_budget_usd,
           botBudgetPct: cfg?.bot_budget_pct,
           walletStartingUsd: totalDeposited,
+          useCashflowAdjustedPaperBaseline: effectiveMode === 'PAPER',
           reportedUsedBalanceUsd: round2(Number(balance.used || 0)),
           prefetched:
             !isLitePoll &&
@@ -1199,6 +1334,7 @@ tradingRoutes.get('/dashboard', async (c) => {
                   dexTrades: dexTrades as any[],
                   copyPositions: smartCopyPositions as any[],
                   perpOrders: perpOrders as any[],
+                  pendingOrders: pendingOrders.results as any[],
                 }
               : undefined,
         }).catch(() => null),
@@ -1285,7 +1421,9 @@ tradingRoutes.get('/dashboard', async (c) => {
     ? {
         ...capitalSummary,
         walletFreeUsd: portfolioBreakdown.freeBalanceUsd,
-        usedMarginUsd: portfolioBreakdown.lockedMarginUsd,
+        lockedMarginUsd: portfolioBreakdown.lockedMarginUsd,
+        pendingReservedUsd: portfolioBreakdown.pendingReservedUsd,
+        usedMarginUsd: round2(portfolioBreakdown.lockedMarginUsd + portfolioBreakdown.pendingReservedUsd),
         walletTotalUsd: round2(portfolioBreakdown.freeBalanceUsd + portfolioBreakdown.lockedMarginUsd),
         effectiveCapitalUsd: portfolioBreakdown.botBudgetAllocatedUsd,
         remainingBudgetUsd: portfolioBreakdown.botBudgetAvailableUsd,
@@ -1312,6 +1450,29 @@ tradingRoutes.get('/dashboard', async (c) => {
   const myAiTrained = useCachedDashMeta
     ? cachedDashMeta!.myAiTrained
     : Boolean(myAiRow && (myAiRow.last_trained_at || String(myAiRow.training_notes || '').trim().length > 0));
+
+  const effectiveTotalDeposited =
+    effectiveMode === 'PAPER' && portfolioBreakdown
+      ? portfolioBreakdown.walletStartingUsd
+      : totalDeposited;
+  const effectiveAllTimePct =
+    effectiveMode === 'PAPER' && portfolioBreakdown
+      ? portfolioBreakdown.allTimeReturnPct
+      : effectiveTotalDeposited > 0
+        ? Number(((unifiedTotalPnl / effectiveTotalDeposited) * 100).toFixed(2))
+        : 0;
+  const closedTradesWithBreakdown = (closedTrades.results as Array<Record<string, unknown>>).map((row) => ({
+    ...row,
+    feeBreakdown: buildClosedTradeFeeBreakdown(
+      row as {
+        entry_price?: string | number | null;
+        initial_quantity?: string | number | null;
+        fees_paid?: string | number | null;
+        realized_pnl?: string | number | null;
+        mode?: string | null;
+      }
+    ),
+  }));
 
   return c.json({
     lite: isLitePoll,
@@ -1352,7 +1513,7 @@ tradingRoutes.get('/dashboard', async (c) => {
     smartCopyPositions,
     perpOrders,
     pendingOrders: pendingOrders.results,
-    closedTrades: closedTrades.results,
+    closedTrades: closedTradesWithBreakdown,
     recentSignals: recentSignals.results,
     recentAiDecisions: recentAiDecisions.results,
     walletLedger: ledgerRows.results,
@@ -1365,8 +1526,8 @@ tradingRoutes.get('/dashboard', async (c) => {
       last24hPnl: !isLitePoll && closedAsc.length > 0 ? round2(unified24hPnl) : (stats?.last_24h_pnl ?? 0),
       last7dPnl: !isLitePoll && closedAsc.length > 0 ? round2(unified7dPnl) : (stats?.last_7d_pnl ?? 0),
       unrealizedPnl: unifiedUnrealizedPnl,
-      allTimePct: totalDeposited > 0 ? Number(((unifiedTotalPnl / totalDeposited) * 100).toFixed(2)) : 0,
-      totalDeposited,
+      allTimePct: effectiveAllTimePct,
+      totalDeposited: effectiveTotalDeposited,
       profitFactor,
     },
     charts: isLitePoll
@@ -1586,7 +1747,7 @@ tradingRoutes.get('/sniper', async (c) => {
     c.env.DB.prepare(`SELECT * FROM dex_trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 15`).bind(user.id).all().catch(() => ({ results: [] })),
   ]);
   const settings = parseSniperRow(cfg);
-  const candidates = await discoverListingAndBoomCandidates({
+  const discovered = await discoverListingAndBoomCandidates({
     allowedChains: settings.networks,
     minSafetyScore: Math.min(85, settings.minSafetyScore),
     minLiquidityUsd: Math.min(50_000, settings.minLiquidityUsd),
@@ -1595,6 +1756,7 @@ tradingRoutes.get('/sniper', async (c) => {
     targetType: settings.targetType,
     advancedFilters: settings.advancedFilters,
   }).catch(() => []);
+  const candidates = await registerSignedSniperCandidates(c.env, discovered, user.id, 'SNIPER_GET_STATE');
   return c.json({
     ok: true,
     settings,
@@ -1810,7 +1972,7 @@ tradingRoutes.post('/sniper/scan-now', async (c) => {
   const scanTarget = body.targetType ?? settings.targetType;
   const scanAdv = body.advancedFilters ? { ...settings.advancedFilters, ...body.advancedFilters } : settings.advancedFilters;
 
-  const candidates = await discoverListingAndBoomCandidates({
+  const discovered = await discoverListingAndBoomCandidates({
     allowedChains: scanChains.length ? scanChains : settings.networks,
     minSafetyScore: Math.max(30, scanSafety),
     minLiquidityUsd: scanLiq,
@@ -1819,6 +1981,7 @@ tradingRoutes.post('/sniper/scan-now', async (c) => {
     targetType: scanTarget,
     advancedFilters: scanAdv,
   }).catch(() => []);
+  const candidates = await registerSignedSniperCandidates(c.env, discovered, user.id, 'SNIPER_MANUAL_SCAN');
 
   for (const cand of candidates.slice(0, 5)) {
     await c.env.DB.prepare(
@@ -1860,18 +2023,68 @@ tradingRoutes.post('/sniper/buy-candidate', async (c) => {
     return c.json({ error: gate.error, code: gate.code }, 403);
   }
 
-  const body = await c.req.json<{ candidate?: SniperCandidate }>().catch(() => ({} as { candidate?: SniperCandidate }));
-  if (!body.candidate || !body.candidate.tokenAddress || !body.candidate.symbol || !(Number(body.candidate.priceUsd) > 0)) {
-    return c.json({ error: 'اطلاعات توکن نامعتبر است.' }, 400);
+  const body = await c.req
+    .json<{ candidateId?: string; candidate?: Partial<SniperCandidate> | null }>()
+    .catch(() => ({} as { candidateId?: string; candidate?: Partial<SniperCandidate> | null }));
+
+  const candidateId = typeof body.candidateId === 'string' ? body.candidateId.trim() : '';
+  const clientCandidate = body.candidate && typeof body.candidate === 'object' ? body.candidate : null;
+  if (!candidateId && (!clientCandidate || !clientCandidate.tokenAddress || !clientCandidate.chainId)) {
+    return c.json({ ok: false, error: 'شناسه کاندیدا یا آدرس توکن و شبکه معتبر الزامی است.', code: 'INVALID_CANDIDATE_PAYLOAD' }, 400);
   }
+
   const cfg = await c.env.DB.prepare(`SELECT * FROM bot_configs WHERE user_id = ?`).bind(user.id).first<UserBotConfigRow>();
   if (!cfg) return c.json({ error: 'Bot config not found' }, 404);
+
+  if (cfg.trading_mode === 'LIVE') {
+    const liveVer = await enforceLiveVerificationOrFail(c.env, user.id);
+    if (!liveVer.ok) {
+      return c.json(
+        {
+          error: 'برای خرید واقعی (LIVE)، ابتدا تایید ایمیل/احراز هویت پایه را تکمیل کنید.',
+          code: liveVer.code || 'LIVE_VERIFICATION_REQUIRED',
+        },
+        403
+      );
+    }
+    const feeCheck = await checkLiveFeeEnforcement(c.env.DB, user.id);
+    if (!feeCheck.allowed) {
+      return c.json(
+        {
+          error: 'برای ادامه معاملات واقعی (LIVE)، ابتدا کارمزد ۳٪ معوق را تسویه کنید.',
+          code: 'FEE_SETTLEMENT_REQUIRED',
+        },
+        402
+      );
+    }
+  }
+
+  const verified = await verifyAndResolveSniperCandidateForExecution({
+    env: c.env,
+    userId: user.id,
+    cfg,
+    candidateId: candidateId || undefined,
+    clientCandidate,
+    strictSafetySourceRequired: true,
+    strictPairAddress: true,
+  });
+
+  if (!verified.ok || !verified.candidate) {
+    return c.json(
+      {
+        ok: false,
+        error: verified.error || 'کاندیدای ارسالی از اعتبارسنجی سرور عبور نکرد.',
+        code: verified.code || 'SNIPER_CANDIDATE_REJECTED',
+      },
+      400
+    );
+  }
 
   const res = await executeSniperBuyForCandidate({
     env: c.env,
     userId: user.id,
     cfg,
-    pick: body.candidate,
+    pick: verified.candidate,
     bypassDedupe: true,
   });
   if (!res.ok) {
@@ -1893,7 +2106,7 @@ tradingRoutes.post('/sniper/buy-candidate', async (c) => {
         402
       );
     }
-    return c.json({ error: res.reason || 'Snipe failed' }, 400);
+    return c.json({ ok: false, error: res.reason || 'Snipe failed', code: res.reason || 'SNIPE_FAILED' }, 400);
   }
   invalidateLiveTicksCache(c.env.DB, user.id);
   return c.json(res);
@@ -1913,7 +2126,14 @@ tradingRoutes.post('/wallet/reset', async (c) => {
   targetBal = Math.max(50, Math.min(10_000_000, Math.round(targetBal * 100) / 100));
 
   let closedPaperCount = 0;
+  let deltaUsd = 0;
+  const resetEventType = body.closeOpenPaper ? 'DEMO_RESET' : 'DEMO_BALANCE_SET';
   await runWithUserExecutionLock(user.id, async () => {
+    const prevBalRow = await c.env.DB.prepare(
+      `SELECT COALESCE(paper_balance, 10000) AS bal FROM bot_configs WHERE user_id = ?`
+    ).bind(user.id).first<{ bal: string | number }>().catch(() => null);
+    const prevFreeBal = Number(prevBalRow?.bal ?? 10000);
+
     if (body.closeOpenPaper) {
       const r1 = await c.env.DB.prepare(
         `UPDATE trades
@@ -1953,14 +2173,15 @@ tradingRoutes.post('/wallet/reset', async (c) => {
         Number(r1.meta?.changes || 0) + Number(r2.meta?.changes || 0) + Number(r3.meta?.changes || 0);
     }
 
+    deltaUsd = round2(targetBal - prevFreeBal);
     await c.env.DB.prepare(
       `UPDATE bot_configs SET paper_balance = ?, custom_paper_balance = ?, updated_at = datetime('now') WHERE user_id = ?`
     )
       .bind(targetBal.toFixed(2), targetBal, user.id).run();
     await recordPaperWalletLedger(c.env.DB, {
       userId: user.id,
-      eventType: 'TOPUP',
-      amountUsd: targetBal,
+      eventType: resetEventType,
+      amountUsd: deltaUsd,
       balanceAfter: targetBal,
       note: closedPaperCount > 0
         ? `Reset Demo Wallet to $${targetBal.toLocaleString('en-US')} (closed ${closedPaperCount} open demo positions)`
@@ -1976,6 +2197,8 @@ tradingRoutes.post('/wallet/reset', async (c) => {
     balanceAfter: targetBal,
     customPaperBalance: targetBal,
     closedPaperCount,
+    deltaUsd,
+    eventType: resetEventType,
   });
 });
 
@@ -2161,6 +2384,28 @@ tradingRoutes.on(['PATCH', 'PUT'], '/config', async (c) => {
       if (k === 'bot_budget_usd') {
         const num = Number(body[k] ?? 0);
         val = num > 0 ? Math.max(10, Math.min(10_000_000, Math.round(num * 100) / 100)) : 0;
+      }
+      if (k === 'risk_profile_json') {
+        const curRow = await c.env.DB.prepare(`SELECT risk_profile_json FROM bot_configs WHERE user_id = ?`)
+          .bind(user.id)
+          .first<{ risk_profile_json?: string | null }>()
+          .catch(() => null);
+        let existingRp: Record<string, unknown> = {};
+        try {
+          if (curRow?.risk_profile_json) existingRp = JSON.parse(curRow.risk_profile_json) as Record<string, unknown>;
+        } catch { /* default */ }
+        let incomingRp: Record<string, unknown> = {};
+        if (typeof body[k] === 'object' && body[k] !== null && !Array.isArray(body[k])) {
+          incomingRp = body[k] as Record<string, unknown>;
+        } else if (typeof body[k] === 'string') {
+          try {
+            const parsed = JSON.parse(body[k] as string);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              incomingRp = parsed as Record<string, unknown>;
+            }
+          } catch { /* default */ }
+        }
+        val = JSON.stringify({ ...existingRp, ...incomingRp });
       }
       if (k === 'bot_budget_pct') {
         val = Math.max(5, Math.min(100, Math.round((Number(body[k]) || 100) * 10) / 10));
@@ -3897,6 +4142,22 @@ interface ManualOrderRequestBody {
   tp2?: string;
   tp3?: string;
   timeframe?: string;
+  setupTimestamp?: number | null;
+  scannerVersion?: string | null;
+  lockedEntryPrice?: string | null;
+}
+
+function countSignificantDecimals(raw: string): number {
+  const s = raw.trim().toLowerCase();
+  if (!s) return 0;
+  const sci = s.match(/^(-?\d+(?:\.\d+)?)e(-?\d+)$/);
+  if (sci) {
+    const mant = sci[1]!.includes('.') ? sci[1]!.split('.')[1]!.replace(/0+$/, '').length : 0;
+    const exp = parseInt(sci[2]!, 10);
+    return Math.max(0, mant - exp);
+  }
+  if (!s.includes('.')) return 0;
+  return s.split('.')[1]!.replace(/0+$/, '').length;
 }
 
 async function validateAndPrepareManualOrder(
@@ -3918,13 +4179,25 @@ async function validateAndPrepareManualOrder(
     return { ok: false as const, status: 400 as const, error: 'نوع سفارش باید MARKET یا LIMIT باشد.' };
   }
   const orderType: 'MARKET' | 'LIMIT' = rawOrderType;
-  const effectiveMarginMode: MarginMode = body.marginMode === 'CROSS' ? 'CROSS' : 'ISOLATED';
-  const cleanSymbol = String(body.symbol || '').trim().toUpperCase();
-  if (!cleanSymbol || (body.direction !== 'LONG' && body.direction !== 'SHORT')) {
-    return { ok: false as const, status: 400 as const, error: 'نماد و جهت معامله (LONG/SHORT) الزامی است.' };
+
+  let effectiveMarginMode: MarginMode = 'ISOLATED';
+  if (body.marginMode !== undefined && body.marginMode !== null && String(body.marginMode).trim() !== '') {
+    const mm = String(body.marginMode).trim().toUpperCase();
+    if (mm !== 'ISOLATED' && mm !== 'CROSS') {
+      return { ok: false as const, status: 400 as const, error: 'حالت مارجین باید ISOLATED یا CROSS باشد.' };
+    }
+    effectiveMarginMode = mm;
   }
-  if (body.marginPct !== undefined && (!Number.isFinite(Number(body.marginPct)) || Number(body.marginPct) <= 0 || Number(body.marginPct) > 100)) {
-    return { ok: false as const, status: 400 as const, error: 'درصد سرمایه درگیر باید بین ۰.۱٪ تا ۱۰۰٪ باشد.' };
+
+  const cleanSymbol = String(body.symbol || '').trim().toUpperCase();
+  if (!cleanSymbol || !/^[A-Z0-9_-]{3,24}$/.test(cleanSymbol) || (body.direction !== 'LONG' && body.direction !== 'SHORT')) {
+    return { ok: false as const, status: 400 as const, error: 'نماد معتبر و جهت معامله (LONG/SHORT) الزامی است.' };
+  }
+  if (body.marginPct !== undefined && body.marginPct !== null) {
+    const mp = Number(body.marginPct);
+    if (!Number.isFinite(mp) || mp < 0.1 || mp > 100) {
+      return { ok: false as const, status: 400 as const, error: 'درصد سرمایه درگیر باید بین ۰.۱٪ تا ۱۰۰٪ باشد.' };
+    }
   }
   if (marketType === 'SPOT' && body.direction === 'SHORT') {
     return {
@@ -3935,7 +4208,20 @@ async function validateAndPrepareManualOrder(
   }
 
   const { adapter } = await resolveUserExchangeAdapter(env, userId, cfgRow?.trading_mode === 'PAPER' ? 'paper' : undefined);
-  const spec = await adapter.getInstrumentSpec(cleanSymbol, marketType);
+  const [liveMarketRow, liveMarketPrice, spec] = await Promise.all([
+    findMarketSpec('paper', cleanSymbol, undefined, marketType).catch(() => undefined),
+    getCachedTickerPrice(adapter, cleanSymbol, 2500),
+    adapter.getInstrumentSpec(cleanSymbol, marketType),
+  ]);
+
+  if (!liveMarketRow && !(liveMarketPrice > 0)) {
+    return {
+      ok: false as const,
+      status: 400 as const,
+      error: `نماد معاملاتی ${cleanSymbol} یافت نشد یا در حال حاضر غیرفعال است.`,
+    };
+  }
+
   const maxAllowedLev = marketType === 'SPOT' ? 1 : Math.max(1, Number(spec.maxLeverage || 100));
 
   let effectiveLeverage = 1;
@@ -3965,9 +4251,19 @@ async function validateAndPrepareManualOrder(
     if (!body.limitPrice || !Number.isFinite(limPxNum) || limPxNum <= 0) {
       return { ok: false as const, status: 400 as const, error: 'برای سفارش لیمیت، وارد کردن قیمت ورود معتبر الزامی است.' };
     }
+    if (liveMarketPrice > 0) {
+      const ratio = limPxNum / liveMarketPrice;
+      if (ratio < 0.1 || ratio > 10) {
+        return {
+          ok: false as const,
+          status: 400 as const,
+          error: `قیمت سفارش لیمیت (${limPxNum}) فاصله غیرمنطقی با قیمت فعلی بازار (${liveMarketPrice}) دارد.`,
+        };
+      }
+    }
     refPx = limPxNum;
   } else {
-    refPx = await getCachedTickerPrice(adapter, cleanSymbol, 2500);
+    refPx = liveMarketPrice;
     if (!(refPx > 0)) {
       const hintPx = Number(body.limitPrice || 0);
       if (Number.isFinite(hintPx) && hintPx > 0) refPx = hintPx;
@@ -3994,6 +4290,31 @@ async function validateAndPrepareManualOrder(
     };
   }
 
+  // Validate price decimal precision / minimum tick size against instrument precision & anchor price
+  const anchorPrice = liveMarketPrice > 0 ? liveMarketPrice : refPx;
+  const maxAllowedDecimals =
+    anchorPrice >= 1000
+      ? Math.max(spec.quotePrecision || 2, 4)
+      : anchorPrice >= 1
+        ? Math.max(spec.quotePrecision || 4, 6)
+        : Math.max(spec.quotePrecision || 6, 10);
+  const minPriceStep = Math.pow(10, -maxAllowedDecimals);
+  for (const [label, rawPrice, numPrice] of [
+    ...(orderType === 'LIMIT' ? [['قیمت لیمیت', String(body.limitPrice ?? ''), refPx] as const] : []),
+    ['حد ضرر (SL)', resolvedStopLoss, slNum] as const,
+    ['تارگت ۱ (TP1)', resolvedTp1, tp1Num] as const,
+    ...(body.tp2 && String(body.tp2).trim() ? [['TP2', String(body.tp2), Number(body.tp2)] as const] : []),
+    ...(body.tp3 && String(body.tp3).trim() ? [['TP3', String(body.tp3), Number(body.tp3)] as const] : []),
+  ]) {
+    if (!Number.isFinite(numPrice) || numPrice < minPriceStep || countSignificantDecimals(rawPrice) > maxAllowedDecimals) {
+      return {
+        ok: false as const,
+        status: 400 as const,
+        error: `دقت اعشار ${label} (${rawPrice}) از حداقل تیک مجاز نماد ${cleanSymbol} (حداکثر ${maxAllowedDecimals} رقم اعشار) بیشتر یا غیرمنطقی است.`,
+      };
+    }
+  }
+
   if (refPx > 0) {
     if (body.direction === 'LONG' && (slNum >= refPx || tp1Num <= refPx)) {
       return {
@@ -4009,25 +4330,36 @@ async function validateAndPrepareManualOrder(
         error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} SHORT باید حد ضرر بیشتر از قیمت ${orderType === 'LIMIT' ? 'لیمیت' : 'ورود'} (${refPx}) و TP1 کمتر از آن باشد.`,
       };
     }
+    let prevTp = tp1Num;
     for (const [label, val] of [['TP2', body.tp2], ['TP3', body.tp3]] as const) {
       if (val !== undefined && String(val).trim() !== '') {
         const n = Number(val);
         if (!Number.isFinite(n) || n <= 0) {
           return { ok: false as const, status: 400 as const, error: `مقدار ${label} نامعتبر است.` };
         }
-        if (body.direction === 'LONG' && n <= refPx) {
-          return { ok: false as const, status: 400 as const, error: `در LONG مقدار ${label} باید بالاتر از قیمت ورود باشد.` };
+        if (body.direction === 'LONG' && (n <= refPx || n <= prevTp)) {
+          return {
+            ok: false as const,
+            status: 400 as const,
+            error: `در LONG مقدار ${label} باید بالاتر از قیمت ورود و تارگت قبلی (${prevTp}) باشد.`,
+          };
         }
-        if (body.direction === 'SHORT' && n >= refPx) {
-          return { ok: false as const, status: 400 as const, error: `در SHORT مقدار ${label} باید پایین‌تر از قیمت ورود باشد.` };
+        if (body.direction === 'SHORT' && (n >= refPx || n >= prevTp)) {
+          return {
+            ok: false as const,
+            status: 400 as const,
+            error: `در SHORT مقدار ${label} باید پایین‌تر از قیمت ورود و تارگت قبلی (${prevTp}) باشد.`,
+          };
         }
+        prevTp = n;
       }
     }
   }
 
-  const marginPct = body.marginPct && Number.isFinite(Number(body.marginPct))
-    ? Number(body.marginPct)
-    : Number(cfgRow?.margin_pct ?? 10);
+  const marginPct =
+    body.marginPct !== undefined && body.marginPct !== null && Number.isFinite(Number(body.marginPct))
+      ? Number(body.marginPct)
+      : Number(cfgRow?.margin_pct ?? 10);
 
   return {
     ok: true as const,
@@ -4071,17 +4403,28 @@ tradingRoutes.post('/orders/preview', async (c) => {
   );
 
   const freeBal = Number(resolvedWallet.balance.free || resolvedWallet.balance.total || 0);
-  const totalEq = Number(resolvedWallet.balance.total || freeBal || 0);
-  const capRes = resolveEffectiveBotCapital({
-    walletBalanceUsd: freeBal,
-    budgetMode: prep.cfgRow?.bot_budget_mode ?? 'FULL_BALANCE',
-    budgetUsd: Number(prep.cfgRow?.bot_budget_usd ?? 0),
-    budgetPct: Number(prep.cfgRow?.bot_budget_pct ?? 100),
-  });
-
-  const openStats = await c.env.DB.prepare(
-    `SELECT COUNT(*) as cnt, COALESCE(SUM(CAST(margin_used AS REAL)), 0) as used_margin FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
-  ).bind(user.id, prep.cfgRow?.trading_mode ?? 'PAPER').first<{ cnt: number; used_margin: number }>();
+  const effectiveModePreview = (prep.cfgRow?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER') as 'PAPER' | 'LIVE';
+  const [capSummary, openStats] = await Promise.all([
+    resolveUserCapitalSummary(
+      c.env.DB,
+      user.id,
+      prep.cfgRow
+        ? {
+            trading_mode: effectiveModePreview,
+            bot_budget_mode: prep.cfgRow.bot_budget_mode,
+            bot_budget_usd: prep.cfgRow.bot_budget_usd,
+            bot_budget_pct: prep.cfgRow.bot_budget_pct,
+            paper_balance: prep.cfgRow.paper_balance,
+            risk_profile_json: prep.cfgRow.risk_profile_json,
+          }
+        : { trading_mode: effectiveModePreview },
+      resolvedWallet.balance
+    ),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as cnt FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
+    ).bind(user.id, effectiveModePreview).first<{ cnt: number }>(),
+  ]);
+  const unreservedFree = Math.max(0, freeBal - capSummary.pendingReservedUsd);
 
   const botConfig = prep.cfgRow
     ? rowToBotConfig(prep.cfgRow)
@@ -4094,7 +4437,7 @@ tradingRoutes.post('/orders/preview', async (c) => {
         max_leverage: prep.maxAllowedLev,
       } as UserBotConfigRow);
   botConfig.marketType = prep.marketType;
-  botConfig.marginPct = Math.max(0.1, Math.min(100, prep.marginPct));
+  botConfig.marginPct = prep.marginPct;
 
   const decision = evaluateRiskGates({
     botState: 'RUNNING_PAPER',
@@ -4110,13 +4453,13 @@ tradingRoutes.post('/orders/preview', async (c) => {
       tp3: body.tp3,
       leverage: prep.effectiveLeverage,
     },
-    availableBalance: String(freeBal),
-    equity: String(totalEq),
+    availableBalance: String(unreservedFree),
+    equity: String(capSummary.walletTotalUsd),
     todayRealizedPnl: '0',
     openPositionsCount: openStats?.cnt ?? 0,
     instrument: prep.spec,
-    effectiveCapitalUsd: capRes.effectiveCapitalUsd,
-    usedBotMarginUsd: Number(openStats?.used_margin ?? 0),
+    effectiveCapitalUsd: capSummary.effectiveCapitalUsd,
+    usedBotMarginUsd: capSummary.usedMarginUsd,
     manualConfirmed: true,
   });
 
@@ -4134,28 +4477,79 @@ tradingRoutes.post('/orders/preview', async (c) => {
         ? Number((entryPx * (1 - 0.9 / prep.effectiveLeverage)).toFixed(pxDecs))
         : Number((entryPx * (1 + 0.9 / prep.effectiveLeverage)).toFixed(pxDecs));
 
+  const notionalUsd = round4(entryPx * Number(decision.quantity || 0));
+  const estimatedEntryFeeUsd = round4(notionalUsd * PAPER_EXCHANGE_EXEC_FEE_RATE);
+  const estimatedExitFeeUsd = round4(notionalUsd * PAPER_EXCHANGE_EXEC_FEE_RATE);
+  const estimatedFeesUsd = round4(estimatedEntryFeeUsd + estimatedExitFeeUsd);
+  const feeNoticeFa =
+    effectiveModePreview === 'PAPER'
+      ? 'کارمزد سرویس دلارینو: ۰٪ (رایگان) · کارمزد شبیه‌سازی‌شده اجرای صرافی: ۰.۰۵٪ ورود + ۰.۰۵٪ خروج'
+      : 'کارمزد سرویس دلارینو: ۳ سود اول ۰٪ (سپس ۳٪ از سود خالص) + کارمزد استاندارد صرافی';
+  const feeNoticeEn =
+    effectiveModePreview === 'PAPER'
+      ? 'Dollarino Service Fee: 0% · Simulated Exchange Execution Fee: 0.05% entry + 0.05% exit'
+      : 'Dollarino Service Fee: First 3 wins 0% (then 3% net profit) + standard exchange fee';
+
+  const previewVersion = `pv_${Date.now()}`;
+  const previewMarginUsd = Number(decision.marginUsed || 0);
+  const setupHash = await computeLockedSetupHash(
+    {
+      symbol: prep.cleanSymbol,
+      direction: body.direction,
+      timeframe: String(body.timeframe || '15m'),
+      price: body.lockedEntryPrice ? String(body.lockedEntryPrice) : String(entryPx),
+      stopLoss: prep.resolvedStopLoss,
+      tp1: prep.resolvedTp1,
+      tp2: body.tp2 ? String(body.tp2) : null,
+      tp3: body.tp3 ? String(body.tp3) : null,
+      leverage: decision.effectiveLeverage,
+      tradingMode: effectiveModePreview,
+      marketType: prep.marketType,
+      marginPct: prep.marginPct,
+      marginUsd: previewMarginUsd,
+      estimatedFeesUsd,
+      scannerVersion: body.scannerVersion ?? DOLLARINO_VERSION,
+    },
+    body.setupTimestamp ?? null
+  );
+
   return c.json({
     ok: true,
     preview: {
       symbol: prep.cleanSymbol,
+      tradingMode: effectiveModePreview,
       marketType: prep.marketType,
       orderType: prep.orderType,
       direction: body.direction,
       marginMode: prep.effectiveMarginMode,
       referencePrice: entryPx,
       marginPct: prep.marginPct,
-      marginUsd: Number(decision.marginUsed || 0),
+      marginUsd: previewMarginUsd,
+      notionalUsd,
       quantity: decision.quantity,
       leverage: decision.effectiveLeverage,
       maxLeverage: prep.maxAllowedLev,
       stopLoss: prep.resolvedStopLoss,
       tp1: prep.resolvedTp1,
+      tp2: body.tp2 ? String(body.tp2) : null,
+      tp3: body.tp3 ? String(body.tp3) : null,
       riskRewardRatio: rrRatio,
       estimatedLiquidationPrice: estLiqPx,
-      availableBalanceUsd: Number(freeBal.toFixed(2)),
-      effectiveCapitalUsd: Number(capRes.effectiveCapitalUsd.toFixed(2)),
+      serviceFeeRatePct: 0,
+      serviceFeeUsd: 0,
+      exchangeFeeRatePctPerSide: 0.05,
+      exchangeFeeRoundtripPct: 0.1,
+      estimatedEntryFeeUsd,
+      estimatedExitFeeUsd,
+      estimatedFeesUsd,
+      feeNoticeFa,
+      feeNoticeEn,
+      availableBalanceUsd: Number(unreservedFree.toFixed(2)),
+      effectiveCapitalUsd: Number(capSummary.effectiveCapitalUsd.toFixed(2)),
       approved: decision.approved,
       reasonMessage: decision.reasonMessage,
+      previewVersion,
+      setupHash,
     },
   });
 });
@@ -4217,72 +4611,162 @@ tradingRoutes.post('/orders/manual', async (c) => {
       }
     }
 
-    const resolvedWallet = await resolveModeAwareWalletAndBalance(
-      c.env,
-      user.id,
-      {
-        trading_mode: (cfgRow?.trading_mode as 'PAPER' | 'LIVE') ?? 'PAPER',
-        market_type: marketType,
-        paper_balance: cfgRow?.paper_balance ?? '10000',
-      },
-      activeRow?.provider
-    );
+    const limitOutcome = await runWithUserExecutionLock(user.id, async () => {
+      const freshCfg =
+        (await c.env.DB.prepare('SELECT * FROM bot_configs WHERE user_id = ?').bind(user.id).first<UserBotConfigRow>().catch(() => null)) ??
+        cfgRow;
+      const effectiveModeLimit = (freshCfg?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER') as 'PAPER' | 'LIVE';
 
-    if (cfgRow?.trading_mode === 'LIVE' && resolvedWallet.provider === 'trustwallet') {
-      return c.json(
+      const resolvedWallet = await resolveModeAwareWalletAndBalance(
+        c.env,
+        user.id,
         {
-          ok: false,
-          code: 'AGENT_KEY_REQUIRED',
-          error:
-            'برای ثبت سفارش لیمیت خودکار روی حساب واقعی (LIVE)، ابتدا در تب DEX / Trust Wallet دکمه «⚡ تایید ۱-کلیکی Hyperliquid (ApproveAgent)» را تایید کنید یا حساب صرافی متصل نمایید.',
+          trading_mode: effectiveModeLimit,
+          market_type: marketType,
+          paper_balance: freshCfg?.paper_balance ?? '10000',
         },
-        400
+        activeRow?.provider
       );
-    }
 
-    const rawFree = Number(resolvedWallet.balance.free || resolvedWallet.balance.total || 0);
-    const bal = resolveEffectiveBotCapital({
-      walletBalanceUsd: rawFree,
-      budgetMode: cfgRow?.bot_budget_mode ?? 'FULL_BALANCE',
-      budgetUsd: Number(cfgRow?.bot_budget_usd ?? 0),
-      budgetPct: Number(cfgRow?.bot_budget_pct ?? 100),
-    }).effectiveCapitalUsd;
-    if (!Number.isFinite(bal) || bal <= 0) {
-      return c.json({ ok: false, error: 'موجودی آزاد یا سقف سرمایه مجاز برای ثبت سفارش کافی نیست.' }, 400);
-    }
+      if (effectiveModeLimit === 'LIVE' && resolvedWallet.provider === 'trustwallet') {
+        return {
+          status: 400 as const,
+          body: {
+            ok: false,
+            code: 'AGENT_KEY_REQUIRED',
+            error:
+              'برای ثبت سفارش لیمیت خودکار روی حساب واقعی (LIVE)، ابتدا در تب DEX / Trust Wallet دکمه «⚡ تایید ۱-کلیکی Hyperliquid (ApproveAgent)» را تایید کنید یا حساب صرافی متصل نمایید.',
+          },
+        };
+      }
 
-    const rawQty = ((bal * (marginPct / 100)) * effectiveLeverage) / limPxNum;
-    const qty = rawQty >= 100 ? rawQty.toFixed(1) : rawQty >= 1 ? rawQty.toFixed(3) : rawQty.toFixed(5);
-    const exProvider = cfgRow?.trading_mode === 'PAPER' ? 'paper' : resolvedWallet.provider;
-    const id = randomId('ord');
-    await c.env.DB.prepare(
-      `INSERT INTO pending_orders (id, user_id, mode, exchange_provider, symbol, strategy_key, direction, order_type, market_type, margin_pct, margin_mode, price, quantity, leverage, stop_loss, tp1, tp2, tp3)
-       VALUES (?, ?, ?, ?, ?, 'manual_limit', ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      id,
-      user.id,
-      cfgRow?.trading_mode ?? 'PAPER',
-      exProvider,
-      cleanSymbol,
-      body.direction,
-      marketType,
-      marginPct,
-      effectiveMarginMode,
-      String(body.limitPrice).trim(),
-      qty,
-      effectiveLeverage,
-      resolvedStopLoss,
-      resolvedTp1,
-      body.tp2 ?? null,
-      body.tp3 ?? null
-    ).run();
+      const [capSummary, openStats] = await Promise.all([
+        resolveUserCapitalSummary(
+          c.env.DB,
+          user.id,
+          freshCfg
+            ? {
+                trading_mode: effectiveModeLimit,
+                bot_budget_mode: freshCfg.bot_budget_mode,
+                bot_budget_usd: freshCfg.bot_budget_usd,
+                bot_budget_pct: freshCfg.bot_budget_pct,
+                paper_balance: freshCfg.paper_balance,
+                risk_profile_json: freshCfg.risk_profile_json,
+              }
+            : { trading_mode: effectiveModeLimit },
+          resolvedWallet.balance
+        ),
+        c.env.DB.prepare(
+          `SELECT COUNT(*) as cnt FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
+        ).bind(user.id, effectiveModeLimit).first<{ cnt: number }>(),
+      ]);
 
-    const doId = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
-    await c.env.TRADING_BOT_DO.get(doId).fetch('https://do/start').catch(() => {});
+      const rawFree = Number(resolvedWallet.balance.free || resolvedWallet.balance.total || 0);
+      const unreservedFree = Math.max(0, rawFree - capSummary.pendingReservedUsd);
+      if (!Number.isFinite(capSummary.remainingBudgetUsd) || capSummary.remainingBudgetUsd <= 0) {
+        return {
+          status: 400 as const,
+          body: {
+            ok: false,
+            code: 'BOT_BUDGET_CAP_REACHED',
+            error: `سقف سرمایه سراسری ربات ($${capSummary.effectiveCapitalUsd.toFixed(2)}) با مارجین قفل/رزروشده ($${capSummary.usedMarginUsd.toFixed(2)}) پر شده است و بودجه آزادی برای سفارش لیمیت باقی نمانده.`,
+          },
+        };
+      }
 
-    invalidateLiveTicksCache(c.env.DB, user.id);
-    await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Queued ${marketType} LIMIT ${body.direction} ${cleanSymbol} @ ${body.limitPrice} (${marginPct}%)`, cleanSymbol);
-    return c.json({ ok: true, pendingOrderId: id });
+      const botConfig = freshCfg
+        ? rowToBotConfig(freshCfg)
+        : rowToBotConfig({
+            user_id: user.id,
+            bot_state: 'RUNNING_PAPER',
+            trading_mode: 'PAPER',
+            market_type: marketType,
+            margin_pct: marginPct,
+            max_leverage: prep.maxAllowedLev,
+          } as UserBotConfigRow);
+      botConfig.marketType = marketType;
+      botConfig.marginPct = marginPct;
+
+      const decision = evaluateRiskGates({
+        botState: 'RUNNING_PAPER',
+        config: botConfig,
+        signal: {
+          symbol: cleanSymbol,
+          direction: body.direction,
+          timeframe: (body.timeframe || '15m') as Timeframe,
+          price: String(limPxNum),
+          stopLoss: resolvedStopLoss,
+          tp1: resolvedTp1,
+          tp2: body.tp2,
+          tp3: body.tp3,
+          leverage: effectiveLeverage,
+        },
+        availableBalance: String(unreservedFree),
+        equity: String(capSummary.walletTotalUsd),
+        todayRealizedPnl: '0',
+        openPositionsCount: openStats?.cnt ?? 0,
+        instrument: prep.spec,
+        effectiveCapitalUsd: capSummary.effectiveCapitalUsd,
+        usedBotMarginUsd: capSummary.usedMarginUsd,
+        manualConfirmed: true,
+      });
+
+      if (!decision.approved || Number(decision.quantity || 0) <= 0) {
+        return {
+          status: 400 as const,
+          body: {
+            ok: false,
+            error: decision.reasonMessage || 'سفارش لیمیت با قوانین مدیریت ریسک یا حداقل حجم صرافی هم‌خوانی ندارد.',
+          },
+        };
+      }
+
+      const requiredReserve = Number(decision.marginUsed || 0);
+      if (requiredReserve > capSummary.remainingBudgetUsd + 0.01) {
+        return {
+          status: 400 as const,
+          body: {
+            ok: false,
+            code: 'BOT_BUDGET_CAP_REACHED',
+            error: `مارجین موردنیاز سفارش لیمیت ($${requiredReserve.toFixed(2)}) از بودجه آزاد باقی‌مانده ($${capSummary.remainingBudgetUsd.toFixed(2)}) بیشتر است.`,
+          },
+        };
+      }
+
+      const qty = decision.quantity;
+      const exProvider = effectiveModeLimit === 'PAPER' ? 'paper' : resolvedWallet.provider;
+      const id = randomId('ord');
+      await c.env.DB.prepare(
+        `INSERT INTO pending_orders (id, user_id, mode, exchange_provider, symbol, strategy_key, direction, order_type, market_type, margin_pct, margin_mode, price, quantity, leverage, stop_loss, tp1, tp2, tp3)
+         VALUES (?, ?, ?, ?, ?, 'manual_limit', ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        user.id,
+        effectiveModeLimit,
+        exProvider,
+        cleanSymbol,
+        body.direction,
+        marketType,
+        marginPct,
+        effectiveMarginMode,
+        String(body.limitPrice).trim(),
+        qty,
+        decision.effectiveLeverage,
+        resolvedStopLoss,
+        resolvedTp1,
+        body.tp2 ?? null,
+        body.tp3 ?? null
+      ).run();
+
+      const doId = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
+      await c.env.TRADING_BOT_DO.get(doId).fetch('https://do/start').catch(() => {});
+
+      invalidateLiveTicksCache(c.env.DB, user.id);
+      await logAudit(c.env.DB, user.id, 'ORDER', 'INFO', `Queued ${marketType} LIMIT ${body.direction} ${cleanSymbol} @ ${body.limitPrice} (${marginPct}%)`, cleanSymbol);
+      return { status: 200 as const, body: { ok: true, pendingOrderId: id } };
+    });
+
+    return c.json(limitOutcome.body, limitOutcome.status);
   }
 
   const execRes = await executeSignalForUser(
@@ -4305,7 +4789,7 @@ tradingRoutes.post('/orders/manual', async (c) => {
       strategyKey: 'manual_terminal',
       marketType,
       orderType: 'MARKET',
-      marginPctOverride: body.marginPct,
+      marginPctOverride: marginPct,
     }
   );
   if (!execRes.ok) {
@@ -4318,10 +4802,13 @@ tradingRoutes.post('/orders/manual', async (c) => {
 tradingRoutes.delete('/pending/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
-  const res = await c.env.DB.prepare(
-    `UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ? AND user_id = ? AND status = 'PENDING'`
-  ).bind(id, user.id).run();
-  if (!res.meta?.changes || res.meta.changes < 1) {
+  const changes = await runWithUserExecutionLock(user.id, async () => {
+    const res = await c.env.DB.prepare(
+      `UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ? AND user_id = ? AND status = 'PENDING'`
+    ).bind(id, user.id).run();
+    return Number(res.meta?.changes ?? 0);
+  });
+  if (changes < 1) {
     return c.json({ error: 'Pending order not found or already processed' }, 404);
   }
   invalidateLiveTicksCache(c.env.DB, user.id);
@@ -4335,9 +4822,258 @@ tradingRoutes.post('/signals/execute', async (c) => {
   if (!onboardingGate.ok) {
     return c.json({ error: onboardingGate.error, code: onboardingGate.code }, 403);
   }
-  const body = await c.req.json<{ rawText?: string; signal?: Record<string, unknown>; executeNow?: boolean; source?: 'copytrade' | 'scanner' }>();
+  const body = await c.req.json<{
+    rawText?: string;
+    signal?: Record<string, unknown>;
+    executeNow?: boolean;
+    source?: 'copytrade' | 'scanner';
+    lockedSetup?: {
+      setupTimestamp?: number | null;
+      barsAgo?: number | null;
+      setupHash?: string | null;
+      allowStale?: boolean;
+      staleConsentAccepted?: boolean;
+      maxAgeSec?: number;
+      expectedEntryPrice?: string | null;
+      expectedStopLoss?: string | null;
+      expectedTp1?: string | null;
+      expectedTp2?: string | null;
+      expectedTp3?: string | null;
+      expectedLeverage?: number | null;
+      tradingMode?: 'PAPER' | 'LIVE' | null;
+      marketType?: 'SPOT' | 'FUTURES' | null;
+      marginPct?: number | null;
+      marginUsd?: number | null;
+      estimatedFeesUsd?: number | null;
+      previewVersion?: string | null;
+      scannerVersion?: string | null;
+    } | null;
+  }>();
   const parsed = parseDollarinoSignal(body.signal ?? body.rawText ?? '');
   if (!parsed) return c.json({ error: 'Could not parse valid Dollarino signal' }, 400);
+
+  const cfgRow = await c.env.DB.prepare(
+    `SELECT * FROM bot_configs WHERE user_id = ?`
+  )
+    .bind(user.id)
+    .first<UserBotConfigRow>();
+
+  const liveMode: 'PAPER' | 'LIVE' = cfgRow?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
+  const liveMarketType: 'SPOT' | 'FUTURES' = cfgRow?.market_type === 'SPOT' ? 'SPOT' : 'FUTURES';
+  const liveMarginPct = Math.max(0.1, Math.min(100, Number(cfgRow?.margin_pct ?? 50)));
+
+  if (body.lockedSetup) {
+    const ls = body.lockedSetup;
+    const sameOptNum = (a?: string | number | null, b?: string | number | null) => {
+      const sa = String(a ?? '').trim();
+      const sb = String(b ?? '').trim();
+      if (!sa && !sb) return true;
+      if (!sa || !sb) return false;
+      const na = Number(sa);
+      const nb = Number(sb);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return Math.abs(na - nb) <= 1e-8;
+      return sa === sb;
+    };
+
+    const modeMismatch = Boolean(ls.tradingMode && String(ls.tradingMode).toUpperCase() !== liveMode);
+    const marketMismatch = Boolean(ls.marketType && String(ls.marketType).toUpperCase() !== liveMarketType);
+    const marginPctMismatch =
+      ls.marginPct !== undefined &&
+      ls.marginPct !== null &&
+      Math.abs(Number(ls.marginPct) - liveMarginPct) > 0.05;
+
+    // Live account capital snapshot to ensure balance/budget changes invalidate stale previews
+    const activeConn = await c.env.DB.prepare(
+      `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
+    )
+      .bind(user.id)
+      .first<{ provider: ExchangeProviderId }>();
+    const resolvedWallet = await resolveModeAwareWalletAndBalance(
+      c.env,
+      user.id,
+      {
+        trading_mode: liveMode,
+        market_type: liveMarketType,
+        paper_balance: cfgRow?.paper_balance ?? '10000',
+      },
+      activeConn?.provider
+    );
+    const [capSummary, openStats] = await Promise.all([
+      resolveUserCapitalSummary(
+        c.env.DB,
+        user.id,
+        cfgRow
+          ? {
+              trading_mode: liveMode,
+              bot_budget_mode: cfgRow.bot_budget_mode,
+              bot_budget_usd: cfgRow.bot_budget_usd,
+              bot_budget_pct: cfgRow.bot_budget_pct,
+              paper_balance: cfgRow.paper_balance,
+              risk_profile_json: cfgRow.risk_profile_json,
+            }
+          : { trading_mode: liveMode },
+        resolvedWallet.balance
+      ),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) as cnt FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
+      )
+        .bind(user.id, liveMode)
+        .first<{ cnt: number }>(),
+    ]);
+    const freeBal = Number(resolvedWallet.balance.free || resolvedWallet.balance.total || 0);
+    const unreservedFree = Math.max(0, freeBal - capSummary.pendingReservedUsd);
+    const botCfgForCheck = cfgRow
+      ? rowToBotConfig(cfgRow)
+      : rowToBotConfig({
+          user_id: user.id,
+          bot_state: 'RUNNING_PAPER',
+          trading_mode: liveMode,
+          market_type: liveMarketType,
+          margin_pct: liveMarginPct,
+          max_leverage: 5,
+        } as UserBotConfigRow);
+    const entryNum = Number(parsed.price || 0);
+    const pxDec = entryNum >= 1000 ? 2 : entryNum >= 1 ? 4 : 6;
+    const liveEval = evaluateRiskGates({
+      botState: 'RUNNING_PAPER',
+      config: botCfgForCheck,
+      signal: parsed,
+      availableBalance: String(unreservedFree),
+      equity: String(capSummary.walletTotalUsd),
+      todayRealizedPnl: '0',
+      openPositionsCount: openStats?.cnt ?? 0,
+      instrument: {
+        symbol: parsed.symbol,
+        basePrecision: 4,
+        quotePrecision: pxDec,
+        minTradeVolume: '0.0001',
+        maxMarketVolume: '1000000',
+        minLeverage: 1,
+        maxLeverage: Math.max(1, Number(cfgRow?.max_leverage ?? 50)),
+        status: 'OPEN',
+      },
+      effectiveCapitalUsd: capSummary.effectiveCapitalUsd,
+      usedBotMarginUsd: capSummary.usedMarginUsd,
+      manualConfirmed: true,
+    });
+    const liveMarginUsd = Number(liveEval.marginUsed || 0);
+    const liveEstNotional = round4(entryNum * Number(liveEval.quantity || 0));
+    const liveEstFees = round4(liveEstNotional * PAPER_EXCHANGE_EXEC_FEE_RATE * 2);
+
+    const marginUsdMismatch =
+      ls.marginUsd !== undefined &&
+      ls.marginUsd !== null &&
+      Math.abs(liveMarginUsd - Number(ls.marginUsd)) > Math.max(0.5, Number(ls.marginUsd) * 0.02);
+    const feesMismatch =
+      ls.estimatedFeesUsd !== undefined &&
+      ls.estimatedFeesUsd !== null &&
+      Math.abs(liveEstFees - Number(ls.estimatedFeesUsd)) > Math.max(0.25, Number(ls.estimatedFeesUsd) * 0.05);
+
+    const currentHash = await computeLockedSetupHash(
+      {
+        ...parsed,
+        tradingMode: ls.tradingMode ?? liveMode,
+        marketType: ls.marketType ?? liveMarketType,
+        marginPct: ls.marginPct ?? liveMarginPct,
+        marginUsd: ls.marginUsd ?? liveMarginUsd,
+        estimatedFeesUsd: ls.estimatedFeesUsd ?? liveEstFees,
+        scannerVersion: ls.scannerVersion ?? DOLLARINO_VERSION,
+      },
+      ls.setupTimestamp ?? null
+    );
+    const fieldMismatch =
+      (ls.setupHash && ls.setupHash !== currentHash) ||
+      (ls.expectedStopLoss && !sameOptNum(ls.expectedStopLoss, parsed.stopLoss)) ||
+      (ls.expectedEntryPrice && !sameOptNum(ls.expectedEntryPrice, parsed.price)) ||
+      (ls.expectedTp1 !== undefined && ls.expectedTp1 !== null && !sameOptNum(ls.expectedTp1, parsed.tp1)) ||
+      (ls.expectedTp2 !== undefined && !sameOptNum(ls.expectedTp2, parsed.tp2)) ||
+      (ls.expectedTp3 !== undefined && !sameOptNum(ls.expectedTp3, parsed.tp3)) ||
+      (ls.expectedLeverage !== undefined &&
+        ls.expectedLeverage !== null &&
+        Math.round(Number(ls.expectedLeverage)) !== Math.round(Number(parsed.leverage)));
+
+    if (modeMismatch || marketMismatch || marginPctMismatch || marginUsdMismatch || feesMismatch || fieldMismatch) {
+      return c.json(
+        {
+          ok: false,
+          code: 'SETUP_CHANGED_CONFIRM_REQUIRED',
+          error: 'جزئیات ستاپ یا تنظیمات حساب پس از بازبینی تغییر کرده است؛ لطفاً قبل از اجرا مجدداً بازبینی و تایید کنید.',
+          currentHash,
+          changed: {
+            modeMismatch,
+            marketMismatch,
+            marginPctMismatch,
+            marginUsdMismatch,
+            feesMismatch,
+            fieldMismatch,
+          },
+        },
+        409
+      );
+    }
+  }
+
+  if (body.source === 'scanner' && body.executeNow !== false) {
+    const tfSecMap: Record<string, number> = {
+      '1m': 60,
+      '3m': 180,
+      '5m': 300,
+      '15m': 900,
+      '30m': 1800,
+      '1h': 3600,
+      '2h': 7200,
+      '4h': 14400,
+      '1d': 86400,
+      '1w': 604800,
+    };
+    const tfSec = tfSecMap[parsed.timeframe] ?? 900;
+    const maxAgeSec = Math.max(60, Number(body.lockedSetup?.maxAgeSec || Math.max(900, tfSec * 3)));
+    const setupTs = Number(body.lockedSetup?.setupTimestamp || 0);
+    const ageSec = setupTs > 0 ? Math.max(0, Math.floor((Date.now() - setupTs) / 1000)) : 0;
+    const barsAgo = Number(body.lockedSetup?.barsAgo ?? 0);
+
+    const m24 = await fetchPublicMarket24h(parsed.symbol).catch(() => null);
+    const livePx = Number(m24?.lastPrice || 0);
+    const entryPx = Number(parsed.price || 0);
+    const slPx = Number(parsed.stopLoss || 0);
+
+    if (livePx > 0 && slPx > 0) {
+      const slBroken = parsed.direction === 'LONG' ? livePx <= slPx : livePx >= slPx;
+      if (slBroken) {
+        return c.json(
+          {
+            ok: false,
+            code: 'STALE_SIGNAL_INVALIDATED',
+            error: `حد ضرر ستاپ (${slPx}) در قیمت زنده بازار (${livePx}) نقض شده و قابل اجرا نیست.`,
+            details: { livePrice: livePx, stopLoss: slPx, ageSec, barsAgo },
+          },
+          409
+        );
+      }
+    }
+
+    const driftPct = livePx > 0 && entryPx > 0 ? Math.abs(livePx - entryPx) / entryPx : 0;
+    const isStale = (setupTs > 0 && ageSec > maxAgeSec) || barsAgo > 2 || driftPct > 0.015;
+    const hasExplicitStaleConsent = Boolean(body.lockedSetup?.allowStale && body.lockedSetup?.staleConsentAccepted === true);
+    if (isStale && !hasExplicitStaleConsent) {
+      return c.json(
+        {
+          ok: false,
+          code: 'STALE_SIGNAL_REVALIDATION_REQUIRED',
+          error: 'این ستاپ اسکنر قدیمی شده یا قیمت بازار فاصله گرفته است؛ پیش از اجرا بازبینی مجدد و تایید صریح لازم است.',
+          details: {
+            ageSec,
+            maxAgeSec,
+            barsAgo,
+            livePrice: livePx > 0 ? livePx : null,
+            entryPrice: entryPx,
+            driftPct: round4(driftPct * 100),
+          },
+        },
+        409
+      );
+    }
+  }
 
   const formatted = formatDollarinoSignal(parsed);
   const sigId = randomId('sig');
@@ -4374,6 +5110,7 @@ tradingRoutes.post('/signals/execute', async (c) => {
     forceBypassState: true,
     manualConfirmed: true,
     strategyKey: body.source === 'scanner' ? 'scanner_signal' : 'manual_signal',
+    marginPctOverride: body.lockedSetup?.marginPct ?? undefined,
   });
 
   if (execRes.ok) {
@@ -4432,45 +5169,37 @@ tradingRoutes.post('/signals/:id/confirm', async (c) => {
     if (!cfg) {
       return c.json({ ok: false, error: 'تنظیمات ربات یافت نشد.' }, 404);
     }
+    const chainId = normalizeDexChainId(chainRaw || 'solana');
+    const tokenAddress = (tokenAddrRaw || '').trim();
+    const verified = await verifyAndResolveSniperCandidateForExecution({
+      env: c.env,
+      userId: user.id,
+      cfg,
+      clientCandidate: {
+        chainId,
+        tokenAddress,
+        symbol: sig.symbol,
+        priceUsd: Number(sig.price),
+      },
+      strictSafetySourceRequired: true,
+      strictPairAddress: false,
+    });
+    if (!verified.ok || !verified.candidate) {
+      await c.env.DB.prepare(`UPDATE signals SET status = 'FAILED' WHERE id = ? AND user_id = ?`).bind(sig.id, user.id).run().catch(() => {});
+      return c.json({ ok: false, error: verified.error || 'توکن از اعتبارسنجی سرور عبور نکرد.', code: verified.code, signalId: sig.id }, 400);
+    }
     const claim = await c.env.DB.prepare(
       `UPDATE signals SET status = 'CONFIRMING' WHERE id = ? AND user_id = ? AND status IN ('PENDING_CONFIRM', 'NEW')`
     ).bind(sig.id, user.id).run();
     if (!claim.meta?.changes || claim.meta.changes < 1) {
       return c.json({ ok: false, error: 'سیگنال قبلاً پردازش شده است.' }, 409);
     }
-    const chainId = normalizeDexChainId(chainRaw || 'solana');
-    const tokenAddress = tokenAddrRaw || sig.symbol;
-    const twLinks = buildTrustWalletSwapLinks(chainId, tokenAddress);
-    const { executeSniperBuyForCandidate } = await import('../engine/listing-sniper');
     const sniperRes = await executeSniperBuyForCandidate({
       env: c.env,
       userId: user.id,
       cfg,
       bypassDedupe: true,
-      pick: {
-        symbol: sig.symbol,
-        name: sig.symbol,
-        chainId,
-        tokenAddress,
-        pairAddress: tokenAddress,
-        dexId: 'dex',
-        source: 'DEX_BOOM_MEME',
-        safetyScore: 75,
-        liquidityUsd: 0,
-        priceUsd: Number(sig.price),
-        change5mPct: 0,
-        change1hPct: 0,
-        change24hPct: 0,
-        volume24hUsd: 0,
-        buys1h: 0,
-        sells1h: 0,
-        ageHours: 1,
-        mcapUsd: null,
-        isOnCentralizedHint: false,
-        riskFlags: [],
-        trustWalletSwapUrl: twLinks.trustWalletDappUrl,
-        dexScreenerUrl: twLinks.dexScreenerUrl,
-      },
+      pick: verified.candidate,
     });
     await c.env.DB.prepare(`UPDATE signals SET status = ? WHERE id = ?`)
       .bind(sniperRes.ok ? 'EXECUTED' : 'FAILED', sig.id)
@@ -4538,29 +5267,46 @@ tradingRoutes.post('/signals/:id/dismiss', async (c) => {
   return c.json({ ok: true, signalId: sigId, status: 'DISMISSED' });
 });
 
+const ALLOWED_KLINE_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w']);
+
 tradingRoutes.get('/market/klines', async (c) => {
   const user = c.get('user');
-  const symbol = (c.req.query('symbol') || 'BTCUSDT').toUpperCase();
-  const timeframe = (c.req.query('timeframe') || '15m') as Timeframe;
+  const symbol = normalizeCanonicalSymbol(c.req.query('symbol') || 'BTCUSDT');
+  const rawTf = (c.req.query('timeframe') || '15m').trim();
+  if (!ALLOWED_KLINE_TIMEFRAMES.has(rawTf)) {
+    return c.json({ ok: false, error: 'تایم‌فریم نامعتبر است. مقادیر مجاز: 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w' }, 400);
+  }
+  if (!/^[A-Z0-9_-]{3,24}$/.test(symbol)) {
+    return c.json({ ok: false, error: 'فرمت نماد معاملاتی نامعتبر است.' }, 400);
+  }
+  const timeframe = rawTf as Timeframe;
   const limit = Math.min(1200, Math.max(30, Number(c.req.query('limit') || 200)));
   const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
-  const [candles, ticker, orderBook] = await Promise.all([
+  const [rawCandles, ticker, orderBook] = await Promise.all([
     adapter.getKlines(symbol, timeframe, limit),
     adapter.getTickerPrice(symbol),
     adapter.getOrderBook(symbol, 15),
   ]);
+  const candles = sanitizeCandlesOHLC(rawCandles);
+  if (candles.length === 0 && !(Number(ticker) > 0)) {
+    return c.json({ ok: false, error: `نماد معاملاتی ${symbol} یافت نشد.` }, 404);
+  }
   return c.json({ symbol, timeframe, ticker, candles, orderBook });
 });
 
 tradingRoutes.get('/market/overview', async (c) => {
   const user = c.get('user');
-  const symbol = (c.req.query('symbol') || 'BTCUSDT').toUpperCase();
-  const timeframe = (c.req.query('timeframe') || '15m') as Timeframe;
+  const symbol = normalizeCanonicalSymbol(c.req.query('symbol') || 'BTCUSDT');
+  const rawTf = (c.req.query('timeframe') || '15m').trim();
+  if (!ALLOWED_KLINE_TIMEFRAMES.has(rawTf)) {
+    return c.json({ ok: false, error: 'تایم‌فریم نامعتبر است.' }, 400);
+  }
+  const timeframe = rawTf as Timeframe;
   const htfMap: Record<string, Timeframe> = { '1m': '15m', '3m': '15m', '5m': '15m', '15m': '1h', '30m': '4h', '1h': '4h', '2h': '4h', '4h': '1d', '1d': '1w', '1w': '1w' };
   const htfTf = htfMap[timeframe] ?? '4h';
   const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
 
-  const [candles, candles4h, market24h, orderBook, cfg] = await Promise.all([
+  const [rawCandles, rawCandles4h, market24h, orderBook, cfg] = await Promise.all([
     adapter.getKlines(symbol, timeframe, 500),
     adapter.getKlines(symbol, htfTf, 200),
     adapter.getMarket24h(symbol),
@@ -4568,6 +5314,11 @@ tradingRoutes.get('/market/overview', async (c) => {
     c.env.DB.prepare('SELECT mixer_weights_json, mixer_threshold, kbos_params_json, strategy_key, active_custom_strategy_id FROM bot_configs WHERE user_id = ?')
       .bind(user.id).first<{ mixer_weights_json?: string; mixer_threshold?: number; kbos_params_json?: string; strategy_key?: string; active_custom_strategy_id?: string | null }>(),
   ]);
+  const candles = sanitizeCandlesOHLC(rawCandles);
+  const candles4h = sanitizeCandlesOHLC(rawCandles4h);
+  if (candles.length === 0 && !(Number(market24h?.lastPrice || 0) > 0)) {
+    return c.json({ ok: false, error: `نماد معاملاتی ${symbol} یافت نشد.` }, 404);
+  }
 
   let customOverlays: {
     id: string;
@@ -4788,8 +5539,11 @@ tradingRoutes.post('/scanner', async (c) => {
     c.env.DB.prepare(
       `SELECT provider FROM exchange_connections WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`
     ).bind(user.id).first<{ provider: ExchangeProviderId }>(),
-    c.env.DB.prepare('SELECT kbos_params_json, mixer_weights_json, mixer_threshold, max_leverage FROM bot_configs WHERE user_id = ?')
-      .bind(user.id).first<{ kbos_params_json?: string; mixer_weights_json?: string; mixer_threshold?: number; max_leverage?: number }>(),
+    c.env.DB.prepare(
+      'SELECT * FROM bot_configs WHERE user_id = ?'
+    )
+      .bind(user.id)
+      .first<UserBotConfigRow>(),
   ]);
   const provider = activeRow?.provider || 'paper';
 
@@ -4842,6 +5596,53 @@ tradingRoutes.post('/scanner', async (c) => {
 
   const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
   const now = Date.now();
+  const scannerMarginPct = Math.max(0.1, Math.min(100, Number(cfgRow?.margin_pct ?? 50)));
+  const scannerTradingMode: 'PAPER' | 'LIVE' = cfgRow?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
+  const scannerMarketType: 'SPOT' | 'FUTURES' = cfgRow?.market_type === 'SPOT' ? 'SPOT' : 'FUTURES';
+  const [scannerWallet, scannerOpenStats] = await Promise.all([
+    resolveModeAwareWalletAndBalance(
+      c.env,
+      user.id,
+      {
+        trading_mode: scannerTradingMode,
+        market_type: scannerMarketType,
+        paper_balance: cfgRow?.paper_balance ?? '10000',
+      },
+      activeRow?.provider
+    ),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as cnt FROM trades WHERE user_id = ? AND status = 'OPEN' AND mode = ?`
+    )
+      .bind(user.id, scannerTradingMode)
+      .first<{ cnt: number }>(),
+  ]);
+  const scannerCapSummary = await resolveUserCapitalSummary(
+    c.env.DB,
+    user.id,
+    cfgRow
+      ? {
+          trading_mode: scannerTradingMode,
+          bot_budget_mode: cfgRow.bot_budget_mode,
+          bot_budget_usd: cfgRow.bot_budget_usd,
+          bot_budget_pct: cfgRow.bot_budget_pct,
+          paper_balance: cfgRow.paper_balance,
+          risk_profile_json: cfgRow.risk_profile_json,
+        }
+      : { trading_mode: scannerTradingMode },
+    scannerWallet.balance
+  );
+  const scannerFreeBal = Number(scannerWallet.balance.free || scannerWallet.balance.total || 0);
+  const scannerUnreservedFree = Math.max(0, scannerFreeBal - scannerCapSummary.pendingReservedUsd);
+  const scannerBotCfg = cfgRow
+    ? rowToBotConfig(cfgRow)
+    : rowToBotConfig({
+        user_id: user.id,
+        bot_state: 'RUNNING_PAPER',
+        trading_mode: scannerTradingMode,
+        market_type: scannerMarketType,
+        margin_pct: scannerMarginPct,
+        max_leverage: 5,
+      } as UserBotConfigRow);
 
   const results = await Promise.all(
     symbols.map(async (sym) => {
@@ -4864,6 +5665,7 @@ tradingRoutes.post('/scanner', async (c) => {
       );
       const currentClose = evalLtf[evalLtf.length - 1]?.close ?? Number(marketBySymbol.get(sym)?.lastPrice || 0);
       let chosen = outputs[outputs.length - 1];
+      let chosenIndex = Math.max(0, evalLtf.length - 1);
       let barsAgo = 0;
 
       if ((!chosen || chosen.signal === 'NONE') && outputs.length >= 6) {
@@ -4875,6 +5677,7 @@ tradingRoutes.post('/scanner', async (c) => {
             const tp1NotHit = cand.signal === 'LONG' ? currentClose < cand.tp1 : currentClose > cand.tp1;
             if (driftPct <= 0.015 && slValid && tp1NotHit) {
               chosen = cand;
+              chosenIndex = Math.max(0, evalLtf.length - lb);
               barsAgo = lb - 1;
               break;
             }
@@ -4897,6 +5700,51 @@ tradingRoutes.post('/scanner', async (c) => {
       const signalCard = chosen && chosen.signal !== 'NONE'
         ? strategyOutputToDollarinoSignal(sym, tf, Math.max(1, cfgRow?.max_leverage ?? 5), chosen)
         : null;
+      const setupTimestamp = signalCard ? (evalLtf[chosenIndex]?.timestamp ?? now) : null;
+      const signalAgeSec = setupTimestamp ? Math.max(0, Math.floor((now - setupTimestamp) / 1000)) : null;
+      const sigEval = signalCard
+        ? evaluateRiskGates({
+            botState: 'RUNNING_PAPER',
+            config: scannerBotCfg,
+            signal: signalCard,
+            availableBalance: String(scannerUnreservedFree),
+            equity: String(scannerCapSummary.walletTotalUsd),
+            todayRealizedPnl: '0',
+            openPositionsCount: scannerOpenStats?.cnt ?? 0,
+            instrument: {
+              symbol: sym,
+              basePrecision: marketBySymbol.get(sym)?.basePrecision ?? 4,
+              quotePrecision: marketBySymbol.get(sym)?.quotePrecision ?? 2,
+              minTradeVolume: marketBySymbol.get(sym)?.minTradeVolume ?? '0.0001',
+              maxMarketVolume: '1000000',
+              minLeverage: 1,
+              maxLeverage: marketBySymbol.get(sym)?.maxLeverage ?? 50,
+              status: 'OPEN',
+            },
+            effectiveCapitalUsd: scannerCapSummary.effectiveCapitalUsd,
+            usedBotMarginUsd: scannerCapSummary.usedMarginUsd,
+            manualConfirmed: true,
+          })
+        : null;
+      const estMarginUsd = sigEval ? Number(sigEval.marginUsed || 0) : 0;
+      const estNotional = signalCard && sigEval
+        ? round4(Number(signalCard.price || 0) * Number(sigEval.quantity || 0))
+        : 0;
+      const estFees = signalCard ? round4(estNotional * PAPER_EXCHANGE_EXEC_FEE_RATE * 2) : 0;
+      const setupHash = signalCard
+        ? await computeLockedSetupHash(
+            {
+              ...signalCard,
+              tradingMode: scannerTradingMode,
+              marketType: scannerMarketType,
+              marginPct: scannerMarginPct,
+              marginUsd: estMarginUsd,
+              estimatedFeesUsd: estFees,
+              scannerVersion: DOLLARINO_VERSION,
+            },
+            setupTimestamp
+          )
+        : null;
       const mInfo = marketBySymbol.get(sym);
       const base = sym.replace(/USDT$/, '');
       const tw = TRUST_WALLET_ASSET_MAP.get(base);
@@ -4915,7 +5763,27 @@ tradingRoutes.post('/scanner', async (c) => {
         rsi: Number((chosen?.rsi ?? 50).toFixed(1)),
         mixerConfidence: mix.confidence,
         mixerDirection: mix.direction,
+        signalDirection: signalCard ? signalCard.direction : null,
+        signalLeverage: signalCard ? signalCard.leverage : null,
+        signalConfidence: signalCard ? (barsAgo === 0 ? Math.max(mix.confidence, 65) : mix.confidence) : null,
+        isStaleSetup: Boolean(signalCard && barsAgo > 0),
         barsAgo: signalCard ? barsAgo : null,
+        setupTimestamp,
+        signalAgeSec,
+        setupHash,
+        scannerVersion: DOLLARINO_VERSION,
+        setupPreview: signalCard
+          ? {
+              tradingMode: scannerTradingMode,
+              marketType: scannerMarketType,
+              marginPct: scannerMarginPct,
+              marginUsd: estMarginUsd,
+              notionalUsd: estNotional,
+              estimatedFeesUsd: estFees,
+              serviceFeeRatePct: 0,
+              exchangeFeeRoundtripPct: 0.1,
+            }
+          : null,
         signal: signalCard,
         formatted: signalCard ? formatDollarinoSignal(signalCard) : null,
       };
@@ -4927,6 +5795,7 @@ tradingRoutes.post('/scanner', async (c) => {
     provider,
     strategyKey,
     timeframe: tf,
+    scannerVersion: DOLLARINO_VERSION,
     totalMarkets,
     offset: reqOffset,
     limit: reqLimit,

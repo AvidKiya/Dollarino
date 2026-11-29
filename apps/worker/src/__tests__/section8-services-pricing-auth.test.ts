@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -12,7 +12,7 @@ import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { reconcilePendingFeeAndTreasuryTransactions } from '../services/treasury.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let rawDb: D1Database;
 let fetchSpy: { mockRestore: () => void };
 
@@ -38,10 +38,10 @@ function buildMockEnv(db: D1Database): Env {
 async function seedUser(db: D1Database, id: string, role: 'user' | 'owner' = 'user'): Promise<string> {
   await db
     .prepare(
-      `INSERT INTO users (id, email, username, password_hash, role, auth_provider, profile_completed, has_custom_password, email_verified, phone_verified, risk_terms_accepted_at, referral_code, wallet_balance_usdt)
-       VALUES (?, ?, ?, 'hash', ?, 'email', 1, 1, 1, 1, datetime('now'), ?, 0)`
+      `INSERT INTO users (id, email, username, password_hash, role, auth_provider, profile_completed, has_custom_password, email_verified, phone_verified, risk_terms_accepted_at, referral_code, wallet_balance_usdt, totp_enabled)
+       VALUES (?, ?, ?, 'hash', ?, 'email', 1, 1, 1, 1, datetime('now'), ?, 0, ?)`
     )
-    .bind(id, `${id}@dollarino.test`, id, role, `DLR${id.slice(-5).toUpperCase()}`)
+    .bind(id, `${id}@dollarino.test`, id, role, `DLR${id.slice(-5).toUpperCase()}`, role === 'user' ? 0 : 1)
     .run();
   await ensureUserDefaults(db, id);
   return signJwt({ sub: id, email: `${id}@dollarino.test`, role }, TEST_JWT_SECRET);
@@ -55,7 +55,7 @@ beforeAll(async () => {
     });
   });
 
-  mf = new Miniflare({
+  mf = createTestMiniflare({
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } };',
     d1Databases: { DB: 'test-sec8-db' },

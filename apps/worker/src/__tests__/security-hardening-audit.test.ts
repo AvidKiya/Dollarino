@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import type { Env } from '../env.js';
@@ -11,7 +11,7 @@ import { tryVerifyEvmReceiptOnchain } from '../services/server-fee.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -40,7 +40,7 @@ function makeEnv(): Env {
 
 describe('Dollarino Security Hardening Audit Suite', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'sec-hardening-audit-db' },
@@ -179,8 +179,8 @@ describe('Dollarino Security Hardening Audit Suite', () => {
     const extKey = 'dlr_ext_testauditkey123456';
     await db
       .prepare(
-        `INSERT OR REPLACE INTO users (id, email, username, password_hash, role, has_custom_password, extension_api_key, referral_code)
-         VALUES ('usr_sec_owner', 'sec@example.com', 'secowner', ?, 'owner', 1, ?, 'DLRSEC1')`
+        `INSERT OR REPLACE INTO users (id, email, username, password_hash, role, has_custom_password, extension_api_key, referral_code, totp_enabled)
+         VALUES ('usr_sec_owner', 'sec@example.com', 'secowner', ?, 'owner', 1, ?, 'DLRSEC1', 1)`
       )
       .bind(pwdHash, extKey)
       .run();

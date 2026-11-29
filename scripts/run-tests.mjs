@@ -9,7 +9,7 @@
  *   *annotations* are always readable through the REST API.
  *
  * What it does:
- *   - runs every workspace that has a `test` script (packages/core, apps/worker)
+ *   - runs every workspace that has a `test` script (packages/core, apps/web, apps/worker)
  *   - streams the normal human-readable vitest output to the job log
  *   - parses vitest's JSON report and emits, for each failed test, an annotation with
  *     the suite name, the test name and the full assertion message (deduplicated,
@@ -25,7 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const WORKSPACES = ['packages/core', 'apps/worker'];
+const WORKSPACES = ['packages/core', 'apps/web', 'apps/worker'];
 const MAX_ANNOTATIONS = 40;
 const MAX_MESSAGE = 3500;
 

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -14,7 +14,7 @@ import { recordProfitShareServerFee } from '../services/server-fee.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -52,7 +52,7 @@ function signEip191(message: string, privBytes: Uint8Array): { address: string; 
 
 describe('Dollarino V11.9.5 LIVE Verification, Anti-Sybil, Email OTP & Password Reset', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-db-v1195' },
@@ -101,8 +101,8 @@ describe('Dollarino V11.9.5 LIVE Verification, Anti-Sybil, Email OTP & Password 
     // Seed an admin so auto-referral works seamlessly
     await db
       .prepare(
-        `INSERT OR IGNORE INTO users (id, email, username, password_hash, role, referral_code, email_verified)
-         VALUES ('usr_v1195_admin', 'owner@dollarino.app', 'admin', 'x', 'owner', 'ADM95', 1)`
+        `INSERT OR IGNORE INTO users (id, email, username, password_hash, role, referral_code, email_verified, totp_enabled)
+         VALUES ('usr_v1195_admin', 'owner@dollarino.app', 'admin', 'x', 'owner', 'ADM95', 1, 1)`
       )
       .run();
     await ensureUserDefaults(db, 'usr_v1195_admin');

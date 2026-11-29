@@ -412,6 +412,20 @@ export function TrustWalletConnectInline({
         </div>
       )}
 
+      {/* Beginner / Desktop Clarity Strip (FTU-05) */}
+      <div className="rounded-2xl border border-sky-500/30 bg-sky-500/8 px-4 py-3 text-xs text-sub leading-relaxed space-y-1">
+        <p className="font-black text-main">
+          {isFa
+            ? '💡 راهنمای سریع اتصال روی دسکتاپ و موبایل:'
+            : '💡 Quick Connection Tip (Desktop & Mobile):'}
+        </p>
+        <p className="text-[11px]">
+          {isFa
+            ? 'برای تمرین در حساب دمو ($10,000 مجازی) اصلاً نیازی به اتصال کیف‌پول نیست. اگر در مرورگر دسکتاپ هستید و افزونه Trust Wallet نصب ندارید، با زدن «اتصال فوری QR / اپ موبایل» کد QR را با دوربین اپلیکیشن Trust Wallet اسکن کنید، یا آدرس عمومی (0x...) را مستقیماً در بخش پایین وارد کنید.'
+            : 'No wallet is needed for the free $10,000 Demo simulator. On desktop browsers without the Trust Wallet extension, use QR / Mobile Deep Link or paste your public address (0x...) below for instant balance sync.'}
+        </p>
+      </div>
+
       {/* Dual Selector: 1) Account Mode (Simulator vs Live Trust Wallet) + 2) Execution Mode (Manual vs 24/7 Full Auto) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="panel-soft rounded-2xl p-4 space-y-2.5 border border-sky-500/20">

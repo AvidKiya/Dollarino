@@ -1,14 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../env.js';
 import worker from '../index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 
 function makeEnv(): Env {
@@ -38,7 +38,7 @@ function makeEnv(): Env {
  */
 describe('Deploy parity: UI version == Worker version (no stale-Worker 404s)', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-version-parity-db' },

@@ -7,7 +7,7 @@ import {
   validateSignalDirectionLevels,
   type Candle,
 } from '@dollarino/core';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -19,7 +19,7 @@ import worker from '../index.js';
 import { invalidateLiveTicksCache } from '../routes/trading.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let rawDb: D1Database;
 let fetchSpy: { mockRestore: () => void };
 
@@ -151,7 +151,7 @@ describe('Section 1 Regression Suite: Atomic Demo Accounting, MY_AI Guard, MANUA
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
     });
 
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-sec1-db' },

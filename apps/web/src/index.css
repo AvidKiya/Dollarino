@@ -560,6 +560,7 @@ html[data-theme='cosmic'] .panel {
 .tabular {
   font-family: 'Space Grotesk', 'JetBrains Mono', 'Vazirmatn', monospace;
   font-variant-numeric: tabular-nums;
+  unicode-bidi: isolate;
 }
 
 .hairline { border-color: var(--line); }
@@ -808,6 +809,14 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
 .liquid-shell * {
   pointer-events: auto;
 }
+@media (max-height: 500px) {
+  .liquid-shell {
+    display: none !important;
+  }
+  .app-main-pad {
+    padding-bottom: 1.5rem !important;
+  }
+}
 
 .dock-glass-body {
   position: absolute;
@@ -1036,6 +1045,12 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
   .dz-orb {
     --size: 44px;
     --dock: 27px;
+  }
+}
+@media (max-height: 500px) {
+  .dz-orb {
+    --size: 38px;
+    --dock: 22px;
   }
 }
 .dz-orb.drag {

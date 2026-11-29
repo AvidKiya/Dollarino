@@ -27,6 +27,7 @@ export interface UnifiedPortfolioAccounting {
   tradingMode: TradingAccountMode;
   freeBalanceUsd: number;
   lockedMarginUsd: number;
+  pendingReservedUsd: number;
   unrealizedPnlUsd: number;
   realizedPnlUsd: number;
   todayRealizedPnlUsd: number;
@@ -159,6 +160,15 @@ export interface PerpOrderLiteAcct {
   closed_at?: string | null;
 }
 
+export interface PendingOrderLiteAcct {
+  id: string;
+  price: string | number;
+  quantity: string | number;
+  leverage: number;
+  market_type?: string | null;
+  status?: string;
+}
+
 export async function computeUnifiedPortfolioAccounting(
   env: Env,
   userId: string,
@@ -171,12 +181,14 @@ export async function computeUnifiedPortfolioAccounting(
     botBudgetUsd?: number;
     botBudgetPct?: number;
     walletStartingUsd?: number;
+    useCashflowAdjustedPaperBaseline?: boolean;
     reportedUsedBalanceUsd?: number;
     prefetched?: {
       trades?: TradeLiteAcct[];
       dexTrades?: DexTradeLiteAcct[];
       copyPositions?: CopyPosV2LiteAcct[];
       perpOrders?: PerpOrderLiteAcct[];
+      pendingOrders?: PendingOrderLiteAcct[];
     };
   }
 ): Promise<UnifiedPortfolioAccounting> {
@@ -194,7 +206,7 @@ export async function computeUnifiedPortfolioAccounting(
   };
 
   const pre = options.prefetched;
-  const [cexRes, dexRes, copyRes, perpRes] = await Promise.all([
+  const [cexRes, dexRes, copyRes, perpRes, pendingOrdersRes] = await Promise.all([
     pre?.trades
       ? Promise.resolve({ results: pre.trades })
       : env.DB.prepare(
@@ -234,6 +246,15 @@ export async function computeUnifiedPortfolioAccounting(
           .bind(userId)
           .all<PerpOrderLiteAcct>()
           .catch(() => ({ results: [] as PerpOrderLiteAcct[] })),
+    pre?.pendingOrders
+      ? Promise.resolve({ results: pre.pendingOrders })
+      : env.DB.prepare(
+          `SELECT id, price, quantity, leverage, market_type, status
+           FROM pending_orders WHERE user_id = ? AND status = 'PENDING' AND mode = ?`
+        )
+          .bind(userId, tradingMode)
+          .all<PendingOrderLiteAcct>()
+          .catch(() => ({ results: [] as PendingOrderLiteAcct[] })),
   ]);
 
   // 1) CEX / Simulator Trades -> classified into copy | spot | futures (strictly disjoint)
@@ -278,6 +299,7 @@ export async function computeUnifiedPortfolioAccounting(
   }
 
   // 2) Non-Custodial / Demo DEX & Sniper Trades -> classified into sniper | dex
+  let pendingDexReservedUsd = 0;
   for (const d of dexRes.results || []) {
     const isPaperRow = isPaperDexTradeRow(d);
     if ((tradingMode === 'PAPER' && !isPaperRow) || (tradingMode === 'LIVE' && isPaperRow)) {
@@ -289,6 +311,7 @@ export async function computeUnifiedPortfolioAccounting(
 
     if (d.status === 'PENDING_SIGN') {
       b.pendingCount += 1;
+      pendingDexReservedUsd += amt;
     } else if (d.status === 'OPEN') {
       b.openCount += 1;
       b.lockedMarginUsd += amt;
@@ -314,6 +337,7 @@ export async function computeUnifiedPortfolioAccounting(
   }
 
   // 3) Smart Copy V2 Positions -> classified into copy
+  let pendingCopyReservedUsd = 0;
   for (const cp of copyRes.results || []) {
     const isPaperRow = isPaperCopyPositionRow(cp);
     if ((tradingMode === 'PAPER' && !isPaperRow) || (tradingMode === 'LIVE' && isPaperRow)) {
@@ -325,6 +349,7 @@ export async function computeUnifiedPortfolioAccounting(
 
     if (cp.status === 'PENDING_TRUST_SIGN') {
       b.pendingCount += 1;
+      pendingCopyReservedUsd += margin * (remPct / 100);
     } else if (cp.status === 'OPEN') {
       b.openCount += 1;
       const remMargin = margin * (remPct / 100);
@@ -392,6 +417,19 @@ export async function computeUnifiedPortfolioAccounting(
     }
   }
 
+  let pendingLimitReservedUsd = 0;
+  for (const po of pendingOrdersRes.results || []) {
+    if (po.status && po.status !== 'PENDING') continue;
+    const px = Number(po.price || 0);
+    const qty = Number(po.quantity || 0);
+    const isSpot = String(po.market_type || '').toUpperCase() === 'SPOT';
+    const lev = isSpot ? 1 : Math.max(1, Number(po.leverage || 1));
+    if (Number.isFinite(px) && px > 0 && Number.isFinite(qty) && qty > 0) {
+      pendingLimitReservedUsd += (px * qty) / lev;
+    }
+  }
+  const pendingReservedUsd = round2(pendingLimitReservedUsd + pendingDexReservedUsd + pendingCopyReservedUsd);
+
   // Finalize and round every bucket cleanly so sums match component display to the exact cent
   const modeOrder: PortfolioEngineMode[] = ['futures', 'spot', 'dex', 'sniper', 'copy'];
   const modeList: ModePortfolioBucket[] = [];
@@ -454,17 +492,25 @@ export async function computeUnifiedPortfolioAccounting(
   } else if (budgetMode === 'PERCENT_OF_BALANCE') {
     botBudgetAllocatedUsd = round2(totalEquityUsd * (rawPct / 100));
   }
-  const botBudgetAvailableUsd = round2(Math.max(0, Math.min(freeBalanceUsd, botBudgetAllocatedUsd - lockedMarginUsd)));
+  const availableFreeAfterPending = Math.max(0, freeBalanceUsd - pendingReservedUsd);
+  const botBudgetAvailableUsd = round2(
+    Math.max(0, Math.min(availableFreeAfterPending, botBudgetAllocatedUsd - lockedMarginUsd - pendingReservedUsd))
+  );
 
   const decidedTotal = modeList.reduce((s, m) => s + m.winsCount + m.lossesCount, 0);
   const winRatePct = decidedTotal > 0 ? round2((totalWins / decidedTotal) * 100) : 0;
-  const startCap = round2(Math.max(0, options.walletStartingUsd || (tradingMode === 'PAPER' ? 10000 : 0)));
+  const rawStartCap = round2(Math.max(0, options.walletStartingUsd || (tradingMode === 'PAPER' ? 10000 : 0)));
+  const startCap =
+    tradingMode === 'PAPER' && options.useCashflowAdjustedPaperBaseline
+      ? round2(Math.max(50, totalEquityUsd - (realizedPnlUsd + unrealizedPnlUsd)))
+      : rawStartCap;
   const allTimeReturnPct = startCap > 0 ? round2(((totalEquityUsd - startCap) / startCap) * 100) : 0;
 
   return {
     tradingMode,
     freeBalanceUsd,
     lockedMarginUsd,
+    pendingReservedUsd,
     unrealizedPnlUsd,
     realizedPnlUsd,
     todayRealizedPnlUsd,

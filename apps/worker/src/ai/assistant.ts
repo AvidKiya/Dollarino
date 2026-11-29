@@ -728,11 +728,68 @@ function toEnglishDigits(input: string): string {
 async function buildBuiltInLiveAIResponse(
   env: Env,
   userText: string,
-  opts: { hasImage: boolean; isEn: boolean }
+  opts: { hasImage: boolean; isEn: boolean; activeTab?: string | null; userId?: string }
 ): Promise<string> {
-  const { hasImage, isEn } = opts;
+  const { hasImage, isEn, activeTab, userId } = opts;
   const normalized = toEnglishDigits(userText);
   const lower = normalized.toLowerCase();
+
+  // 0) First-time / Context-aware Page & First-Trade Guidance (FTU-04)
+  if (
+    /(?:از\s*کجا\s*شروع|اولین\s*معامله|چطور\s*(?:شروع|معامله|ترید|کار)|راهنمای?\s*(?:این\s*صفحه|شروع|تازه‌کار|مبتدی)|این\s*صفحه\s*(?:چیست|چیه|چیکار)|توضیح\s*(?:این\s*صفحه|دکمه‌ها)|how\s*to\s*(?:start|trade)|first\s*trade|guide\s*me|what\s*(?:is|does)\s*this\s*page)/i.test(
+      lower
+    )
+  ) {
+    let paperBal = '10000';
+    let mode = 'PAPER';
+    let activeCount = 0;
+    if (userId) {
+      const cfg = await env.DB.prepare(
+        `SELECT paper_balance, trading_mode, active_engines_json FROM bot_configs WHERE user_id = ? LIMIT 1`
+      )
+        .bind(userId)
+        .first<{ paper_balance?: string; trading_mode?: string; active_engines_json?: string }>()
+        .catch(() => null);
+      if (cfg?.paper_balance) paperBal = Number(cfg.paper_balance).toLocaleString('en-US', { maximumFractionDigits: 2 });
+      if (cfg?.trading_mode) mode = cfg.trading_mode;
+      try {
+        const arr = JSON.parse(cfg?.active_engines_json || '[]');
+        if (Array.isArray(arr)) activeCount = arr.length;
+      } catch { /* ignore */ }
+    }
+    const tabGuideFa: Record<string, string> = {
+      overview:
+        `📌 **راهنمای همین صفحه (پیشخوان):**\n` +
+        `• موجودی فعلی شما در حالت **${mode === 'LIVE' ? 'واقعی (LIVE)' : 'تمرینی دمو'}**: **$${paperBal}**\n` +
+        `• **۱. روشن کردن موتور (قدم ۱):** یکی از کارت‌های «هوش مصنوعی دلارینو» یا «استراتژی آماده» را روشن کنید (الان **${activeCount}** موتور روشن است).\n` +
+        `• **۲. ریسک‌پروفایل (قدم ۲):** یکی از ۳ کارت آماده (مثلاً «خیلی ایمن و آروم») را بزنید تا حد ضرر و حجم خودکار تنظیم شود.\n` +
+        `• **۳. شروع ربات یا معامله دستی:** دکمه سبز **«روشن کردن ربات خودکار»** را بزنید تا ۲۴ ساعته معامله کند، یا از تب **«معامله دستی»** اولین معامله تمرینی را خودتان با ۱ کلیک ثبت کنید.`,
+      terminal:
+        `📌 **راهنمای همین صفحه (معامله دستی):**\n` +
+        `• این صفحه برای باز کردن معامله با انتخاب خودتان است (در حالت دمو هیچ پول واقعی خرج نمی‌شود).\n` +
+        `• **۱.** ارز دلخواه (مثلاً BTCUSDT) را انتخاب کنید.\n` +
+        `• **۲.** دکمه سبز **«خرید (صعودی)»** یا قرمز **«فروش (نزولی)»** را بزنید (سطوح حد ضرر و تارگت به‌صورت خودکار و ایمن پر شده‌اند).\n` +
+        `• **۳.** اگر روی دکمه **«پیشنهاد از AI»** کلیک کنید یا نام ارزی مثل «تحلیل بیت‌کوین» را اینجا به من بدهید، ستاپ آماده برای شما ارسال می‌شود.`,
+      portfolio:
+        `📌 **راهنمای همین صفحه (کیف پول و گزارش‌ها):**\n` +
+        `• اینجا سود و زیان کل، معاملات باز، تاریخچه و گزارش‌های قابل خروجی CSV را می‌بینید.\n` +
+        `• هر زمان معامله‌ای ببندید سود و کارمزد دقیق آن در جدول تاریخچه ثبت می‌شود.`,
+    };
+    const bodyFa =
+      tabGuideFa[String(activeTab || 'overview')] ||
+      `📌 **نقشه راه ۳ دقیقه‌ای برای شروع امن در دلارینو (${mode === 'LIVE' ? 'حالت واقعی' : `حالت دمو $${paperBal}`}):**\n` +
+        `• **گام ۱ (بدون ریسک):** در حالت **دمو ($${paperBal} مجازی)** بدون نیاز به اتصال کیف‌پول تمرین کنید.\n` +
+        `• **گام ۲ (انتخاب روش):** در **پیشخوان** یک موتور هوشمند را روشن کرده و دکمه سبز شروع ربات را بزنید، یا در تب **«معامله دستی»** اولین خرید آزمایشی BTC را ثبت کنید.\n` +
+        `• **گام ۳ (تحلیل چارت):** همین‌جا بنویسید **«ستاپ BTC 15m»** تا نقطه ورود، حد ضرر و تارگت زنده را روی نمودار ببینید!`;
+
+    return isEn
+      ? `🧭 **Quick Step-by-Step Start Guide (${mode} · $${paperBal}):**\n` +
+          `1. **Turn on 1 Engine** in Overview (Central AI is easiest for beginners — currently **${activeCount}** active).\n` +
+          `2. **Pick a Risk Preset** (e.g. Safe/Calm) so position size & stop-loss stay protected.\n` +
+          `3. Press **Start Bot** for 24/7 automation, OR open **Manual Trade** to place a risk-free practice BTC trade.\n\n` +
+          `💡 Ask me **"BTC 15m setup"** anytime for live entry, SL, and TP targets!`
+      : bodyFa;
+  }
 
   // 1) Creator / Designer Inquiry
   if (/سازند|طراح|توسعه\s*دهنده|مالک|کی\s*ساخته|آوید|avid|creator|founder|who\s*built|developer/i.test(lower)) {
@@ -919,6 +976,7 @@ async function executeAIWithFailover(
   env: Env,
   params: {
     userId?: string;
+    activeTab?: string | null;
     requestedModelId?: string | null;
     systemPrompt: string;
     history: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -1037,6 +1095,8 @@ async function executeAIWithFailover(
   const fallbackReply = await buildBuiltInLiveAIResponse(env, params.userText, {
     hasImage: params.hasImage,
     isEn: params.isEn,
+    activeTab: params.activeTab,
+    userId: params.userId,
   });
 
   return {
@@ -1206,6 +1266,7 @@ export async function runDedicatedAIChat(
   const systemPrompt = buildDedicatedSystemPrompt(hasImage, isEn ? 'en' : 'fa') + liveContext;
   const outcome = await executeAIWithFailover(env, {
     userId: params.userId,
+    activeTab: params.activeTab,
     requestedModelId: params.modelId,
     systemPrompt,
     history,

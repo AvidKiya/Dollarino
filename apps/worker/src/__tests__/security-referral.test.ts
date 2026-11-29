@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import type { Env } from '../env.js';
@@ -10,7 +10,7 @@ import { resolveAIEnsemble, resolvePlatformAIEngines } from '../ai/providers.js'
 import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -36,7 +36,7 @@ function makeEnv(): Env {
 
 describe('Dollarino v9.6 Security, Rate-Limiting, Anti-Fraud Referral & DEX Fallbacks', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'sec-ref-test-db' },
@@ -394,7 +394,7 @@ describe('Dollarino v9.6 Security, Rate-Limiting, Anti-Fraud Referral & DEX Fall
     expect(userReviewRes.status).toBe(403);
 
     await db
-      .prepare(`INSERT OR IGNORE INTO users (id, email, username, password_hash, role, phone_verified) VALUES ('usr_sec_owner', 'secowner@dollarino.local', 'secowner', 'x', 'owner', 1)`)
+      .prepare(`INSERT OR IGNORE INTO users (id, email, username, password_hash, role, phone_verified, totp_enabled) VALUES ('usr_sec_owner', 'secowner@dollarino.local', 'secowner', 'x', 'owner', 1, 1)`)
       .run();
     const ownerToken = await signJwt({ sub: 'usr_sec_owner', email: 'secowner@dollarino.local', role: 'owner' }, env.SESSION_JWT_SECRET);
 
@@ -518,8 +518,8 @@ describe('Dollarino v9.6 Security, Rate-Limiting, Anti-Fraud Referral & DEX Fall
     const today = new Date().toISOString().slice(0, 10);
 
     await db.prepare(
-      `INSERT INTO users (id, email, username, role, password_hash, referral_code, telegram_id, phone_verified, risk_terms_accepted_at)
-       VALUES (?, ?, ?, 'owner', 'hash', 'DLR-AI01', '944021184', 1, datetime('now'))`
+      `INSERT INTO users (id, email, username, role, password_hash, referral_code, telegram_id, phone_verified, risk_terms_accepted_at, totp_enabled)
+       VALUES (?, ?, ?, 'owner', 'hash', 'DLR-AI01', '944021184', 1, datetime('now'), 1)`
     ).bind('usr_ai_owner_1', 'aiowner@dollarino.test', 'AiOwner').run();
     await db.prepare(
       `INSERT INTO bot_configs (user_id, trading_mode, market_type, strategy_key, symbol, entry_timeframe, webhook_secret)
@@ -598,8 +598,8 @@ describe('Dollarino v9.6 Security, Rate-Limiting, Anti-Fraud Referral & DEX Fall
 
     // 2. Setup owner user with LIVE trading mode & an active KCEX + Trust Wallet + $100 balance, PLUS a huge old PAPER loss today
     await db.prepare(
-      `INSERT INTO users (id, email, username, role, password_hash, referral_code, telegram_id, phone_verified, risk_terms_accepted_at, trust_wallet_address, wallet_balance_usdt)
-       VALUES (?, ?, ?, 'owner', 'hash', 'DLR-AUTO1', '944021185', 1, datetime('now'), '0x71C7656EC7ab88b098defB751B7401B5f6d8976F', 100)`
+      `INSERT INTO users (id, email, username, role, password_hash, referral_code, telegram_id, phone_verified, risk_terms_accepted_at, trust_wallet_address, wallet_balance_usdt, totp_enabled)
+       VALUES (?, ?, ?, 'owner', 'hash', 'DLR-AUTO1', '944021185', 1, datetime('now'), '0x71C7656EC7ab88b098defB751B7401B5f6d8976F', 100, 1)`
     ).bind('usr_auto_fix_1', 'autofix@dollarino.test', 'AutoFix').run();
     await db.prepare(
       `INSERT INTO bot_configs (user_id, bot_state, trading_mode, trade_execution_mode, market_type, strategy_key, symbol, entry_timeframe, webhook_secret, paper_balance, daily_max_loss_pct)

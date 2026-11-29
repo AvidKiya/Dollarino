@@ -30,4 +30,4 @@ Real, lightweight, fast native Android application for **Dollarino (دلارین
    # Or Release:
    gradle assembleRelease
    ```
-3. Or push to GitHub and run `.github/workflows/android-apk.yml` to produce downloadable APK artifacts automatically.
+3. Verify release version parity (`npm run version:check` or `node scripts/version-guard.mjs`) before building or tagging a release.

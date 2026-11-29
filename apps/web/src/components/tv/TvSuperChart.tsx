@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   createChart,
   ColorType,
@@ -47,6 +48,7 @@ import type {
   Timeframe,
 } from '@dollarino/core';
 import type { Lang } from '../../lib/i18n';
+import { computeRangeCutoffTs, resolveCandleRangeWindow } from '../../lib/time-ranges';
 import {
   computeActiveTvIndicators,
   getTvIndicatorDef,
@@ -75,6 +77,7 @@ import { SymbolPicker, type ExchangeMarket } from '../SymbolPickerModal';
 import { IndicatorsModal } from './IndicatorsModal';
 import { TradingViewRealWidget } from './TradingViewRealWidget';
 import { priceDecimalsFor } from '../../lib/tpsl';
+import { pushFloatingToast } from '../../lib/toast';
 
 const ALL_TIMEFRAMES: Timeframe[] = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w'];
 const QUICK_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
@@ -288,8 +291,10 @@ export function TvSuperChart({
   const [showCustomOverlay, setShowCustomOverlay] = useState(true);
   const [showWatchlistSidebar, setShowWatchlistSidebar] = useState(false);
   const [activeRangePreset, setActiveRangePreset] = useState<string>('3M');
+  const [rangeHistoryNotice, setRangeHistoryNotice] = useState<string | null>(null);
   const [utcClock, setUtcClock] = useState<string>(() => new Date().toISOString().slice(11, 19));
   const [fullscreen, setFullscreen] = useState(false);
+  const pendingRangePresetRef = useRef<string | null>(null);
 
   useEffect(() => {
     const iv = setInterval(() => {
@@ -298,28 +303,67 @@ export function TvSuperChart({
     return () => clearInterval(iv);
   }, []);
 
-  const applyTimeRangePreset = (preset: string) => {
-    setActiveRangePreset(preset);
-    const chart = chartApiRef.current;
-    if (!chart || !candles.length) return;
-    if (preset === 'All') {
+  const zoomCandlesByPreset = (chart: IChartApi, list: Candle[], preset: string) => {
+    if (!list.length) return;
+    const win = resolveCandleRangeWindow(list, preset);
+    if (win.insufficientHistory) {
+      setRangeHistoryNotice(
+        isFa
+          ? `تاریخچه دریافت‌شده (${win.availableDays} روز) کمتر از بازه ${preset} است — نمایش کل داده موجود`
+          : `Loaded history (${win.availableDays}d) is shorter than ${preset} — showing all available candles`
+      );
+    } else {
+      setRangeHistoryNotice(null);
+    }
+    if (win.fitAll) {
       chart.timeScale().fitContent();
       return;
     }
-    const barsMap: Record<string, number> = {
-      '1D': 48,
-      '5D': 120,
-      '1M': 160,
-      '3M': 240,
-      '6M': 300,
-      YTD: 320,
-      '1Y': 360,
-      '5Y': candles.length,
+    chart.timeScale().setVisibleLogicalRange({ from: win.fromIndex, to: win.toIndex + 4 });
+  };
+
+  const applyTimeRangePreset = (preset: string) => {
+    setActiveRangePreset(preset);
+    if (preset === 'All') {
+      pendingRangePresetRef.current = null;
+      setRangeHistoryNotice(null);
+      chartApiRef.current?.timeScale().fitContent();
+      return;
+    }
+    const preferredTfMap: Record<string, Timeframe> = {
+      '1D': '15m',
+      '5D': '1h',
+      '1M': '4h',
+      '3M': '1d',
+      '6M': '1d',
+      YTD: '1d',
+      '1Y': '1d',
+      '5Y': '1w',
     };
-    const count = Math.min(candles.length, barsMap[preset] ?? 180);
-    const to = candles.length - 1;
-    const from = Math.max(0, to - count);
-    chart.timeScale().setVisibleLogicalRange({ from, to: to + 4 });
+    const lastTs = candles[candles.length - 1]?.timestamp ?? Date.now();
+    const firstTs = candles[0]?.timestamp ?? lastTs;
+    const cutoffTs = computeRangeCutoffTs(lastTs, preset);
+    const neededMs = cutoffTs !== null ? Math.max(86_400_000, lastTs - cutoffTs) : 90 * 86_400_000;
+    const loadedMs = lastTs - firstTs;
+    const targetTf = preferredTfMap[preset];
+    // Auto-switch timeframe when current candle granularity is far too short/coarse for the chosen range
+    const needSwitch =
+      targetTf &&
+      targetTf !== timeframe &&
+      ((preset === '1D' && (timeframe === '1d' || timeframe === '1w' || timeframe === '4h')) ||
+        (preset === '5D' && (timeframe === '1d' || timeframe === '1w' || timeframe === '1m')) ||
+        (loadedMs < neededMs * 0.7 && timeframe !== '1d' && timeframe !== '1w') ||
+        (preset === '5Y' && timeframe !== '1w'));
+
+    if (needSwitch && targetTf) {
+      pendingRangePresetRef.current = preset;
+      onChangeTimeframe(targetTf);
+      return;
+    }
+    const chart = chartApiRef.current;
+    if (chart && candles.length) {
+      zoomCandlesByPreset(chart, candles, preset);
+    }
   };
 
   const techSummary = useMemo(() => computeTechnicalsSummary(candles), [candles]);
@@ -1405,16 +1449,60 @@ export function TvSuperChart({
     const chart = chartApiRef.current;
     if (!chart) return;
     try {
-      const canvas = chart.takeScreenshot();
-      const url = canvas.toDataURL('image/png');
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `dollarino-${symbol}-${timeframe}.png`;
-      a.click();
+      const baseCanvas = chart.takeScreenshot();
+      const out = document.createElement('canvas');
+      out.width = baseCanvas.width;
+      out.height = baseCanvas.height;
+      const ctx = out.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(baseCanvas, 0, 0);
+
+      const triggerDownload = (dataUrl: string) => {
+        const a = document.createElement('a');
+        a.href = dataUrl;
+        a.download = `dollarino-${symbol}-${timeframe}.png`;
+        a.click();
+        pushFloatingToast(
+          isFa ? `اسکرین‌شات چارت ${symbol} ذخیره شد.` : `${symbol} chart screenshot saved.`,
+          'success'
+        );
+      };
+
+      const svgEl = svgOverlayRef.current;
+      if (showDrawings && svgEl && svgEl.childElementCount > 0) {
+        const xml = new XMLSerializer().serializeToString(svgEl);
+        const svgBlob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+        const svgUrl = URL.createObjectURL(svgBlob);
+        const img = new Image();
+        img.onload = () => {
+          ctx.drawImage(img, 0, 0, out.width, out.height);
+          URL.revokeObjectURL(svgUrl);
+          triggerDownload(out.toDataURL('image/png'));
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(svgUrl);
+          triggerDownload(out.toDataURL('image/png'));
+        };
+        img.src = svgUrl;
+      } else {
+        triggerDownload(out.toDataURL('image/png'));
+      }
     } catch {
       /* ignore */
     }
   };
+
+  useEffect(() => {
+    if (!pendingRangePresetRef.current || !chartApiRef.current || !candles.length) return;
+    const preset = pendingRangePresetRef.current;
+    pendingRangePresetRef.current = null;
+    const timer = window.setTimeout(() => {
+      if (chartApiRef.current) {
+        zoomCandlesByPreset(chartApiRef.current, candles, preset);
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [candles]);
 
   const latestBar = displayCandles[displayCandles.length - 1];
   const ohlcShown = hoverBar ?? (latestBar ? {
@@ -1443,11 +1531,11 @@ export function TvSuperChart({
   const editingIndicator = editingIndUid ? activeIndicators.find((x) => x.uid === editingIndUid) : undefined;
   const editingIndicatorDef = editingIndicator ? getTvIndicatorDef(editingIndicator.id) : undefined;
 
-  return (
+  const chartTree = (
     <div
       className={
         fullscreen
-          ? 'fixed inset-0 z-[190] bg-[var(--bg)] p-3 sm:p-4 flex flex-col gap-2 overflow-y-auto'
+          ? 'fixed inset-0 z-[210] bg-[var(--bg)] p-3 sm:p-4 flex flex-col gap-2 overflow-y-auto'
           : 'flex flex-col gap-2'
       }
     >
@@ -2105,6 +2193,11 @@ export function TvSuperChart({
                   {rng}
                 </button>
               ))}
+              {rangeHistoryNotice && (
+                <span dir={isFa ? 'rtl' : 'ltr'} className="ms-2 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-400 font-bold text-[10px]">
+                  {rangeHistoryNotice}
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2 font-num text-dim">
               <span>{utcClock} (UTC)</span>
@@ -2289,4 +2382,9 @@ export function TvSuperChart({
       />
     </div>
   );
+
+  if (fullscreen && typeof document !== 'undefined') {
+    return createPortal(chartTree, document.body);
+  }
+  return chartTree;
 }

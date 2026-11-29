@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
 import { signJwt } from '../crypto.js';
@@ -14,7 +14,7 @@ import { handleTelegramUpdate } from '../telegram/handler.js';
 import { mainMenuKeyboard, welcomeMessage } from '../telegram/formatter.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -41,7 +41,7 @@ function makeEnv(): Env {
 
 describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper Caps, Site Maintenance, Popups & Fee Audit', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'test-v1191-overhaul-db' },
@@ -340,7 +340,7 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
     const userId = 'usr_normal_maint';
 
     await db
-      .prepare(`INSERT INTO users (id, email, username, password_hash, role, profile_completed) VALUES (?, 'adminm@test.local', 'adminm', 'x', 'admin', 1)`)
+      .prepare(`INSERT INTO users (id, email, username, password_hash, role, profile_completed, totp_enabled) VALUES (?, 'adminm@test.local', 'adminm', 'x', 'admin', 1, 1)`)
       .bind(adminId)
       .run();
     await db

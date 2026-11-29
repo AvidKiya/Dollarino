@@ -2645,6 +2645,69 @@ export function OverviewPage({
           </section>
         )}
 
+        {/* Beginner 30-Second Quick-Start Guide (FTU-01 / FTU-02) */}
+        {activeEngines.length === 0 && totalOpenPositionsCount === 0 && (
+          <section className="panel rounded-[24px] p-4 sm:p-5 border border-sky-500/35 bg-sky-500/8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="space-y-1.5 flex-1">
+              <p className="text-xs sm:text-sm font-black text-main flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-[#1652F0] dark:text-[#60A5FA] shrink-0" />
+                <span>{isFa ? 'شروع سریع برای کاربران تازه‌کار (بدون ریسک واقعی)' : 'Quick 30-Second Starter Guide'}</span>
+              </p>
+              <p className="text-[11.5px] text-sub leading-relaxed">
+                {isFa ? (
+                  <>
+                    <strong>۱. حساب شما:</strong> الان در حالت{' '}
+                    {data.config.trading_mode === 'PAPER' ? 'دموی تمرینی رایگان ($10K مجازی)' : 'واقعی (Trust Wallet)'} هستید.{' '}
+                    <strong>۲. انتخاب سبک:</strong> یا دکمه «تنظیم ایمن AI» را بزنید تا ربات ۲۴/۷ معامله کند، یا مستقیم به «معامله دستی» بروید.
+                  </>
+                ) : (
+                  '1. Practice safely in Free Demo ($10K virtual) · 2. Enable Safe Smart AI for 24/7 automation OR place a 1-click practice trade in Manual Trade.'
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  void (async () => {
+                    setBusy(true);
+                    try {
+                      await apiFetch('/api/trading/engines/toggle', {
+                        method: 'POST',
+                        body: JSON.stringify({ engine: 'CENTRAL_AI', enabled: true }),
+                      });
+                      await apiFetch('/api/trading/config/reset-defaults', {
+                        method: 'POST',
+                        body: JSON.stringify({ preset: 'conservative' }),
+                      }).catch(() => null);
+                      toastMsg(
+                        isFa
+                          ? 'موتور «هوش مصنوعی دلارینو» با ریسک‌پروفایل خیلی ایمن آماده شد! حالا دکمه سبز «روشن کردن ربات خودکار» را بزنید.'
+                          : 'Safe Smart AI + Conservative risk ready! Press Start Auto Bot when ready.'
+                      );
+                      await onRefresh();
+                    } finally {
+                      setBusy(false);
+                    }
+                  })();
+                }}
+                className="px-3.5 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-[11px] font-black inline-flex items-center gap-1.5 shadow-sm"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>{isFa ? 'تنظیم خودکار ایمن AI' : 'Preset Safe AI'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('terminal')}
+                className="px-3.5 py-2 rounded-xl surface-soft border hairline text-[11px] font-black text-main hover:border-[#1652F0]"
+              >
+                {isFa ? 'رفتن به معامله دستی' : 'Try Manual Trade'}
+              </button>
+            </div>
+          </section>
+        )}
+
         {/* 2. STEP 1: CLEAN UNIFIED 5-ENGINE SELECTOR (CONCURRENT) */}
         <section className="panel rounded-[28px] p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2654,8 +2717,8 @@ export function OverviewPage({
               </h2>
               <p className="text-xs text-dim mt-0.5">
                 {isFa
-                  ? 'روی هر کارت بزنید تا روشن یا خاموش شود — می‌توانید همزمان هوش مصنوعی، استراتژی، کپی‌ترید و اسنایپر را با هم فعال کنید.'
-                  : 'Tap any engine card to toggle ON/OFF — combine AI, Strategy, Copy Trade, and Sniper freely.'}
+                  ? 'روی هر کارت بزنید تا روشن یا خاموش شود — تفاوت روش‌ها: «ربات خودکار» ۲۴/۷ معامله می‌کند، «معامله دستی» با دستور خودتان باز می‌شود، و «کپی‌ترید» از تریدرهای برتر پیروی می‌کند.'
+                  : 'Tap any engine card to toggle ON/OFF — Auto Bot trades 24/7, Manual Trade executes your orders, Copy-Trade mirrors pros.'}
               </p>
             </div>
             <span className="text-[11px] font-black px-3 py-1 rounded-full bg-emerald-500/15 text-[#059669] dark:text-[#34D399]">

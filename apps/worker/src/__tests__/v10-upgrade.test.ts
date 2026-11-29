@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { evaluateIndicatorAlertRule, TRADINGVIEW_INDICATOR_CATALOG } from '@dollarino/core';
 import type { Env } from '../env.js';
@@ -11,7 +11,7 @@ import { invalidateSettingsCache } from '../services/settings-cache.js';
 import { evaluateTradingViewFreeAlerts } from '../routes/webhooks.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let db: D1Database;
 const realFetch = globalThis.fetch;
 
@@ -27,6 +27,7 @@ function makeEnv(): Env {
     } as unknown as DurableObjectNamespace,
     SESSION_JWT_SECRET: 'test-jwt-secret-key-dollarino-v10-upgrade',
     MASTER_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    ADMIN_BOOTSTRAP_SECRET: 'v10-upgrade-bootstrap-secret-2026',
     OWNER_TELEGRAM_ID: '944021185',
     DEFAULT_SIGNAL_CHANNEL: '@Dollarino_official',
     TELEGRAM_BOT_TOKEN: '123456:TEST_V10_BOT_TOKEN',
@@ -67,12 +68,15 @@ async function issueUserToken(env: Env, userId: string, tgId: string, role: 'own
     env
   );
   const json = (await res.json()) as { token: string };
+  if (role !== 'user') {
+    await db.prepare(`UPDATE users SET totp_enabled = 1 WHERE id = ? OR telegram_id = ?`).bind(userId, tgId).run();
+  }
   return json.token;
 }
 
 describe('Dollarino V10: Zero Sub, 5% Profit Fee, $10 Live Min, 25+ Free TV Alerts & 5 Channels', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-v10-test-db' },
@@ -536,7 +540,7 @@ describe('Dollarino V10: Zero Sub, 5% Profit Fee, $10 Live Min, 25+ Free TV Aler
           email: 'founder@dollarino.io',
           username: 'founder',
           password: 'Password123!',
-          bootstrapSecret: env.SESSION_JWT_SECRET,
+          bootstrapSecret: env.ADMIN_BOOTSTRAP_SECRET,
         }),
       }),
       env
@@ -544,6 +548,36 @@ describe('Dollarino V10: Zero Sub, 5% Profit Fee, $10 Live Min, 25+ Free TV Aler
     expect(firstReg.status).toBe(201);
     const firstJson = (await firstReg.json()) as { token: string; user: { id: string; role: string } };
     expect(firstJson.user.role).toBe('owner');
+
+    // Before completing 2FA, owner token is blocked from admin endpoints (D01)
+    const blockedBefore2fa = await worker.fetch(
+      new Request('https://dollarino.pages.dev/api/admin/system-health', {
+        headers: { Authorization: `Bearer ${firstJson.token}` },
+      }),
+      env
+    );
+    expect(blockedBefore2fa.status).toBe(403);
+
+    // Enable 2FA via TOTP setup + enable
+    const { generateTotpCodeAt } = await import('../crypto.js');
+    const setup2fa = (await (
+      await worker.fetch(
+        new Request('https://dollarino.pages.dev/api/auth/2fa/setup', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${firstJson.token}` },
+        }),
+        env
+      )
+    ).json()) as { secret: string };
+    const enableRes = await worker.fetch(
+      new Request('https://dollarino.pages.dev/api/auth/2fa/enable', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firstJson.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: await generateTotpCodeAt(setup2fa.secret) }),
+      }),
+      env
+    );
+    expect(enableRes.status).toBe(200);
 
     const secondBootstrap = await worker.fetch(
       new Request('https://dollarino.pages.dev/api/auth/bootstrap-owner', {
@@ -553,7 +587,7 @@ describe('Dollarino V10: Zero Sub, 5% Profit Fee, $10 Live Min, 25+ Free TV Aler
           email: 'second@dollarino.io',
           username: 'second',
           password: 'Password123!',
-          bootstrapSecret: env.SESSION_JWT_SECRET,
+          bootstrapSecret: env.ADMIN_BOOTSTRAP_SECRET,
         }),
       }),
       env

@@ -48,6 +48,12 @@ import { TrustWalletTradePlaybook } from '../components/TrustWalletTradePlaybook
 import { apiFetch } from '../lib/api';
 import { coinDisplayName, formatTomanEq } from '../lib/format';
 import type { Lang } from '../lib/i18n';
+import {
+  loadSavedTerminalLayoutMode,
+  restoreTerminalSessionState,
+  saveTerminalLayoutMode,
+  saveTerminalSingleSelection,
+} from '../lib/multichart-state';
 import { tgHaptic, tgNotifyHaptic } from '../lib/telegram';
 import { calcPctFromPrice, calcPriceFromPct, calcRoePct, formatLevelPrice, priceDecimalsFor, type TpSlInputMode } from '../lib/tpsl';
 import type { DashboardPayload, OpenTradeRow, TerminalTradeOverlay } from '../lib/types';
@@ -142,7 +148,12 @@ export function TerminalPage({
   onRefresh: () => Promise<void>;
 }) {
   const isFa = lang === 'fa';
-  const [tf, setTf] = useState<Timeframe>(() => tradeOverlay?.timeframe || '15m');
+  const [tf, setTf] = useState<Timeframe>(
+    () => tradeOverlay?.timeframe || restoreTerminalSessionState(symbol, '15m').timeframe
+  );
+  useEffect(() => {
+    saveTerminalSingleSelection(symbol, tf);
+  }, [symbol, tf]);
   const [showSimpleChart, setShowSimpleChart] = useState(false);
   const [rightIntel, setRightIntel] = useState<'positions' | 'ai' | 'book' | 'script' | 'tools'>('ai');
   const [snap, setSnap] = useState<OverviewResponse | null>(null);
@@ -150,21 +161,10 @@ export function TerminalPage({
   const [showEma] = useState(false);
   const [showKbos, setShowKbos] = useState(false);
   const [showOverlaySignalText, setShowOverlaySignalText] = useState(false);
-
+  const [layoutMode, setLayoutMode] = useState<'1x1' | '2x1' | '2x2'>(() => loadSavedTerminalLayoutMode());
   useEffect(() => {
-    if (tradeOverlay?.timeframe) {
-      setTf(tradeOverlay.timeframe);
-    }
-    if (tradeOverlay && tradeOverlay.symbol === symbol && (tradeOverlay.stopLoss || tradeOverlay.tp1)) {
-      const dir = marketType === 'SPOT' ? 'LONG' : tradeOverlay.direction || side;
-      setSide(dir);
-      if (tradeOverlay.stopLoss) setStopLoss(String(tradeOverlay.stopLoss));
-      if (tradeOverlay.tp1) setTp1(String(tradeOverlay.tp1));
-      if (tradeOverlay.tp2) setTp2(String(tradeOverlay.tp2));
-      if (tradeOverlay.tp3) setTp3(String(tradeOverlay.tp3));
-    }
-  }, [tradeOverlay?.id, tradeOverlay?.symbol, tradeOverlay?.timeframe, tradeOverlay?.stopLoss, tradeOverlay?.tp1]);
-  const [layoutMode, setLayoutMode] = useState<'1x1' | '2x1' | '2x2'>('1x1');
+    saveTerminalLayoutMode(layoutMode);
+  }, [layoutMode]);
   const [pineDockOpen, setPineDockOpen] = useState(false);
   const [pendingPineSample, setPendingPineSample] = useState<{
     name: string;
@@ -198,11 +198,15 @@ export function TerminalPage({
   }, [maxSymbolLeverage]);
   const [serverPreview, setServerPreview] = useState<{
     marginUsd: number;
+    notionalUsd?: number;
     quantity: string;
     leverage: number;
     maxLeverage: number;
     riskRewardRatio: number;
     estimatedLiquidationPrice: number | null;
+    serviceFeeRatePct?: number;
+    exchangeFeeRoundtripPct?: number;
+    estimatedFeesUsd?: number;
     approved: boolean;
     reasonMessage: string;
   } | null>(null);
@@ -215,6 +219,29 @@ export function TerminalPage({
   const [tp3, setTp3] = useState('');
   const [tpslMode, setTpslMode] = useState<TpSlInputMode>('PRICE');
   const [tpslPcts, setTpslPcts] = useState({ stopLoss: '1.5', tp1: '2', tp2: '3.5', tp3: '5.5' });
+
+  useEffect(() => {
+    if (tradeOverlay?.timeframe) {
+      setTf(tradeOverlay.timeframe);
+    }
+    if (tradeOverlay?.autoOpenChart) {
+      setShowSimpleChart(true);
+    }
+    if (tradeOverlay && tradeOverlay.symbol === symbol) {
+      if (tradeOverlay.leverage && marketType === 'FUTURES') {
+        setLev(Math.max(1, Math.min(maxSymbolLeverage, Math.round(Number(tradeOverlay.leverage)))));
+      }
+      if (tradeOverlay.stopLoss || tradeOverlay.tp1) {
+        const dir = marketType === 'SPOT' ? 'LONG' : tradeOverlay.direction || side;
+        setSide(dir);
+        setTpslMode('PRICE');
+        if (tradeOverlay.stopLoss) setStopLoss(String(tradeOverlay.stopLoss));
+        if (tradeOverlay.tp1) setTp1(String(tradeOverlay.tp1));
+        if (tradeOverlay.tp2) setTp2(String(tradeOverlay.tp2));
+        if (tradeOverlay.tp3) setTp3(String(tradeOverlay.tp3));
+      }
+    }
+  }, [tradeOverlay?.id, tradeOverlay?.symbol, tradeOverlay?.timeframe, tradeOverlay?.stopLoss, tradeOverlay?.tp1, tradeOverlay?.leverage, tradeOverlay?.autoOpenChart, symbol, marketType, maxSymbolLeverage]);
   const [submitting, setSubmitting] = useState(false);
   const [orderMsg, setOrderMsg] = useState('');
   const [posActionMsg, setPosActionMsg] = useState('');
@@ -356,13 +383,18 @@ export function TerminalPage({
   // Strict reset on symbol switch so stale BTC/SOL prices, SL, TP, or AI never bleed into the new market
   useEffect(() => {
     let active = true;
+    const hasOverlayForSymbol = Boolean(
+      tradeOverlay && tradeOverlay.symbol === symbol && (tradeOverlay.stopLoss || tradeOverlay.tp1)
+    );
     setLoadingSymbol(true);
     setSnap(null);
-    setStopLoss('');
-    setTp1('');
-    setTp2('');
-    setTp3('');
-    setLimitPrice('');
+    if (!hasOverlayForSymbol) {
+      setStopLoss('');
+      setTp1('');
+      setTp2('');
+      setTp3('');
+      setLimitPrice('');
+    }
     setAiAnalysis(null);
     setChatId(undefined);
     setMessages([]);
@@ -376,13 +408,14 @@ export function TerminalPage({
         setSnap(ov);
         const px = Number(ov.market24h.lastPrice || 0);
         if (resetLevels && px > 0) {
-          const hasMatchingOverlayLevels = Boolean(
-            tradeOverlay && tradeOverlay.symbol === symbol && (tradeOverlay.stopLoss || tradeOverlay.tp1)
-          );
-          if (!hasMatchingOverlayLevels) {
+          if (!hasOverlayForSymbol) {
             applyAutoLevels(px, latestSideRef.current, true);
-          } else {
-            setLimitPrice(px.toFixed(priceDecimalsFor(px)));
+          } else if (tradeOverlay) {
+            setLimitPrice((tradeOverlay.entryPrice ?? px).toFixed(priceDecimalsFor(px)));
+            if (tradeOverlay.stopLoss) setStopLoss(String(tradeOverlay.stopLoss));
+            if (tradeOverlay.tp1) setTp1(String(tradeOverlay.tp1));
+            if (tradeOverlay.tp2) setTp2(String(tradeOverlay.tp2));
+            if (tradeOverlay.tp3) setTp3(String(tradeOverlay.tp3));
           }
           setAlertTarget((px * 1.01).toFixed(priceDecimalsFor(px)));
         }
@@ -535,6 +568,11 @@ export function TerminalPage({
       entryPrice: orderType === 'LIMIT' ? limitPrice : snap?.market24h.lastPrice,
       leverage: effectiveLev,
       amountUsd: marginEst,
+      notionalUsd: serverPreview?.notionalUsd ?? Number((marginEst * effectiveLev).toFixed(2)),
+      estimatedFeesUsd: serverPreview?.estimatedFeesUsd ?? Number((marginEst * effectiveLev * 0.001).toFixed(4)),
+      serviceFeeRatePct: serverPreview?.serviceFeeRatePct ?? 0,
+      exchangeFeeRoundtripPct: serverPreview?.exchangeFeeRoundtripPct ?? 0.1,
+      riskRewardRatio: serverPreview?.riskRewardRatio,
       stopLoss: effSl,
       tp1: effTp1,
       tp2: effTp2 || undefined,
@@ -688,11 +726,15 @@ export function TerminalPage({
           error?: string;
           preview?: {
             marginUsd: number;
+            notionalUsd?: number;
             quantity: string;
             leverage: number;
             maxLeverage: number;
             riskRewardRatio: number;
             estimatedLiquidationPrice: number | null;
+            serviceFeeRatePct?: number;
+            exchangeFeeRoundtripPct?: number;
+            estimatedFeesUsd?: number;
             approved: boolean;
             reasonMessage: string;
           };
@@ -1020,6 +1062,42 @@ export function TerminalPage({
           </div>
         )}
 
+        {/* AI Setup Overlay Banner inside Easy Mode (D18) */}
+        {tradeOverlay && tradeOverlay.symbol === symbol && (
+          <div className="panel rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div className="min-w-0">
+                <p className="font-black text-main truncate">
+                  {tradeOverlay.sourceLabel || (isFa ? 'ستاپ منتقل‌شده از هوش مصنوعی' : 'Transferred AI Setup')} · {symbol} ({tf})
+                </p>
+                <p dir="ltr" className="text-[10.5px] font-num text-sub">
+                  {tradeOverlay.direction || effectiveSide} · Entry ${fmtPx(tradeOverlay.entryPrice ?? lastPx)} · SL ${fmtPx(tradeOverlay.stopLoss ?? Number(stopLoss))} · TP1 ${fmtPx(tradeOverlay.tp1 ?? Number(tp1))}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowSimpleChart((v) => !v)}
+                className="px-2.5 py-1 rounded-lg surface-soft border hairline text-[10.5px] font-bold text-main"
+              >
+                {showSimpleChart ? (isFa ? 'بستن نمودار' : 'Hide Chart') : (isFa ? 'نمایش روی نمودار' : 'Show on Chart')}
+              </button>
+              {onClearTradeOverlay && (
+                <button
+                  type="button"
+                  onClick={onClearTradeOverlay}
+                  className="p-1 rounded-lg btn-ghost text-dim hover:text-main"
+                  aria-label="Dismiss"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Expandable Interactive Candlestick Chart */}
         {showSimpleChart && (
           <div className="panel rounded-[22px] p-4 space-y-3">
@@ -1041,12 +1119,71 @@ export function TerminalPage({
                 ))}
               </div>
             </div>
-            <CandlestickChart candles={snap?.candles ?? []} height={260} />
+            <CandlestickChart
+              candles={snap?.candles ?? []}
+              levels={chartLevels}
+              overlays={chartOverlays}
+              showVolume
+              height={260}
+            />
           </div>
         )}
 
         {/* 3. Kifpool image-3.png Open-Canvas Buy / Sell Form */}
         <form onSubmit={prepareOrderConfirmation} className="space-y-3">
+          {/* Quick 1-Tap AI Suggestion + Fee/Mode Clarity Strip (FTU-07) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <span className="text-[11px] font-bold text-dim">
+              {data.config.trading_mode === 'PAPER'
+                ? isFa
+                  ? 'حالت تمرینی دمو: کارمزد سرویس دلارینو ۰٪ · کارمزد شبیه‌سازی‌شده صرافی ۰.۰۵٪ هر سمت'
+                  : 'Demo Simulator: 0% platform fee · 0.05%/side simulated exchange fee'
+                : isFa
+                  ? 'حالت واقعی: ۳ سود اول ۰٪ · سپس ۳٪ از سود خالص + کارمزد صرافی'
+                  : 'Live Mode: First 3 wins 0% fee · then 3% profit share + exchange fee'}
+            </span>
+            <button
+              type="button"
+              disabled={aiLoading}
+              onClick={() => {
+                void (async () => {
+                  const res = await apiFetch<{
+                    chatId: string;
+                    analysis: ChartAIResult;
+                    messages: Array<{ role: string; content: string }>;
+                  }>('/api/chart-ai/analyze', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      symbol,
+                      timeframe: tf,
+                      prompt: isFa ? 'بهترین جهت خرید یا فروش به همراه حد ضرر و تارگت پیشنهادی را بده.' : 'Suggest safest directional setup with SL and TP1/TP2/TP3.',
+                    }),
+                  }).catch(() => null);
+                  if (res?.analysis) {
+                    setChatId(res.chatId);
+                    setAiAnalysis(res.analysis);
+                    setMessages(res.messages);
+                    const dir = marketType === 'SPOT' ? 'LONG' : res.analysis.direction ?? (res.analysis.bias === 'SHORT' ? 'SHORT' : 'LONG');
+                    setSide(dir);
+                    if (res.analysis.stopLoss) setStopLoss(String(res.analysis.stopLoss));
+                    if (res.analysis.tp1) setTp1(String(res.analysis.tp1));
+                    if (res.analysis.tp2) setTp2(String(res.analysis.tp2));
+                    if (res.analysis.tp3) setTp3(String(res.analysis.tp3));
+                    setShowSimpleChart(true);
+                    setOrderMsg(
+                      isFa
+                        ? `پیشنهاد AI برای ${coinBase}: جهت ${dir === 'LONG' ? 'خرید (صعودی)' : 'فروش (نزولی)'} با SL $${fmtPx(res.analysis.stopLoss)} و تارگت $${fmtPx(res.analysis.tp1)} روی چارت اعمال شد.`
+                        : `AI suggestion applied: ${dir} with SL $${fmtPx(res.analysis.stopLoss)} & TP1 $${fmtPx(res.analysis.tp1)}`
+                    );
+                  }
+                })();
+              }}
+              className="px-2.5 py-1 rounded-xl bg-sky-500/12 border border-sky-500/30 text-[#0D47A1] dark:text-[#60A5FA] text-[10.5px] font-black inline-flex items-center gap-1 hover:bg-sky-500/20 transition"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>{aiLoading ? '...' : isFa ? 'پیشنهاد هوشمند AI' : 'AI Trade Idea'}</span>
+            </button>
+          </div>
           {/* Full-Width Emerald/White Buy & Sell Pills */}
           <div className={marketType === 'SPOT' ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2.5'}>
             <button
@@ -1438,6 +1575,13 @@ export function TerminalPage({
                 {chg24 >= 0 ? '+' : ''}
                 {chg24.toFixed(2)}%
               </span>
+              <span
+                dir="ltr"
+                data-testid="terminal-header-tf"
+                className="font-num text-[10.5px] font-black px-2 py-0.5 rounded-lg surface-soft border hairline text-[var(--gold)]"
+              >
+                {tf}
+              </span>
             </div>
           </div>
 
@@ -1571,6 +1715,10 @@ export function TerminalPage({
               layoutMode={layoutMode}
               markets={markets}
               onSelectSymbol={(sym) => setSymbol(sym)}
+              onSelectPane={(sym, paneTf) => {
+                setSymbol(sym);
+                setTf(paneTf);
+              }}
               onChangeLayoutMode={setLayoutMode}
             />
           ) : snap?.candles?.length ? (
@@ -1684,7 +1832,12 @@ export function TerminalPage({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <CoinIcon symbol={symbol} size={22} />
-                <span className="font-display font-bold text-base text-main">{isFa ? `معامله ${symbol.replace('USDT', '')}` : `Trade ${symbol}`}</span>
+                <span data-testid="terminal-ticket-title" className="font-display font-bold text-base text-main">
+                  {isFa ? `معامله ${symbol.replace('USDT', '')}` : `Trade ${symbol}`}
+                </span>
+                <span dir="ltr" data-testid="terminal-ticket-tf" className="font-num text-[10px] font-black px-1.5 py-0.5 rounded-md surface-soft border hairline text-[var(--gold)]">
+                  {tf}
+                </span>
               </div>
               <span className="text-[10px] font-bold px-2.5 py-1 rounded-full badge-signal">
                 {data.config.trading_mode} · {marketType}

@@ -1,5 +1,6 @@
 import { buildBacktestMatrices } from './kiya-bot.js';
 import { computeStrategySignals, type StrategyParams } from './strategies.js';
+import { calcPriceFromPct, priceDecimalsFor } from './tpsl.js';
 import type { BacktestMetrics, BacktestResult, BacktestTrade, Candle, StrategyKey, StrategySignalOutput, Timeframe } from './types.js';
 
 export interface BacktestOptions {
@@ -69,6 +70,9 @@ export function runBacktest(
     tp1: number;
     tp2: number;
     tp3: number;
+    tp1ClosePct: number;
+    tp2ClosePct: number;
+    tp3ClosePct: number;
     tp1Hit: boolean;
     tp2Hit: boolean;
     tp3Hit: boolean;
@@ -151,16 +155,16 @@ export function runBacktest(
       } else {
         if (tp1HitNow && active.remQty > 0) {
           active.tp1Hit = true;
-          const q1 = active.initialQty * (opts.tp1ClosePct / 100);
+          const q1 = active.initialQty * (active.tp1ClosePct / 100);
           closePartial(q1, active.tp1);
           if (opts.autoBreakevenOnTp1 && active.remQty > 0) {
             active.sl = isLong ? Math.max(active.sl, active.entryPrice) : Math.min(active.sl, active.entryPrice);
             active.riskFreeTriggered = true;
           }
         }
-        if (tp2HitNow && active && active.remQty > 0) {
+        if (tp2HitNow && active && active.remQty > 0 && active.tp2ClosePct > 0) {
           active.tp2Hit = true;
-          const q2 = active.initialQty * (opts.tp2ClosePct / 100);
+          const q2 = active.initialQty * (active.tp2ClosePct / 100);
           closePartial(q2, active.tp2);
           if (opts.moveSlToTp1OnTp2 && active.remQty > 0) {
             active.sl = isLong ? Math.max(active.sl, active.tp1) : Math.min(active.sl, active.tp1);
@@ -171,7 +175,9 @@ export function runBacktest(
           closePartial(active.remQty, active.tp3);
         }
         if (active && active.remQty <= 1e-10) {
-          finalizeTrade(active.tp3Hit ? active.tp3 : active.tp2Hit ? active.tp2 : active.tp1, 'TP3');
+          const exitPx = active.tp3Hit ? active.tp3 : active.tp2Hit ? active.tp2 : active.tp1;
+          const exitTag = active.tp3Hit ? 'TP3' : active.tp2Hit ? 'TP2' : 'TP1';
+          finalizeTrade(exitPx, exitTag);
         } else if (active && opts.useTrailingStop && (opts.trailPct ?? 0) > 0) {
           const canTrail = active.tp1Hit || opts.trailAfterTp1 === false;
           if (canTrail) {
@@ -199,6 +205,33 @@ export function runBacktest(
           const qty = (marginUsed * opts.leverage) / entryPrice;
           const openFee = entryPrice * qty * feeRate;
           balance -= openFee;
+
+          let sl = sig.stopLoss;
+          let tp1 = sig.tp1;
+          let tp2 = sig.tp2;
+          let tp3 = sig.tp3;
+          if (sig.riskMode === 'PERCENT' && typeof sig.stopLossPct === 'number' && sig.stopLossPct > 0) {
+            const dec = priceDecimalsFor(entryPrice);
+            const tick = 10 ** -dec;
+            sl = calcPriceFromPct({ entryPrice, side: sig.signal, kind: 'SL', pct: sig.stopLossPct }) ?? sl;
+            const p1 = sig.tp1Pct ?? sig.stopLossPct * 2;
+            const p2 = sig.tp2Pct ?? p1 * 1.5;
+            const p3 = sig.tp3Pct ?? p1 * 2;
+            tp1 = calcPriceFromPct({ entryPrice, side: sig.signal, kind: 'TP', pct: p1 }) ?? tp1;
+            tp2 = calcPriceFromPct({ entryPrice, side: sig.signal, kind: 'TP', pct: p2 }) ?? tp2;
+            tp3 = calcPriceFromPct({ entryPrice, side: sig.signal, kind: 'TP', pct: p3 }) ?? tp3;
+            if (isLong && sl >= entryPrice) sl = Number(Math.max(tick, entryPrice - tick).toFixed(dec));
+            if (!isLong && sl <= entryPrice) sl = Number((entryPrice + tick).toFixed(dec));
+          }
+
+          const hasCustomSplits =
+            Array.isArray(sig.tpClosePcts) &&
+            sig.tpClosePcts.length === 3 &&
+            Math.abs(sig.tpClosePcts[0] + sig.tpClosePcts[1] + sig.tpClosePcts[2] - 100) <= 0.1;
+          const tp1ClosePct = hasCustomSplits ? sig.tpClosePcts![0] : opts.tp1ClosePct;
+          const tp2ClosePct = hasCustomSplits ? sig.tpClosePcts![1] : opts.tp2ClosePct;
+          const tp3ClosePct = hasCustomSplits ? sig.tpClosePcts![2] : opts.tp3ClosePct;
+
           active = {
             id: `bt-${trades.length + 1}`,
             direction: sig.signal,
@@ -207,10 +240,13 @@ export function runBacktest(
             initialQty: qty,
             remQty: qty,
             marginUsed,
-            sl: sig.stopLoss,
-            tp1: sig.tp1,
-            tp2: sig.tp2,
-            tp3: sig.tp3,
+            sl,
+            tp1,
+            tp2,
+            tp3,
+            tp1ClosePct,
+            tp2ClosePct,
+            tp3ClosePct,
             tp1Hit: false,
             tp2Hit: false,
             tp3Hit: false,

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { signJwt } from '../crypto.js';
 import type { Env } from '../env.js';
@@ -12,7 +12,7 @@ import { publishDatabaseReport } from '../telegram/publisher.js';
 import { invalidateTelegramTokenCache, resolveTelegramBotToken } from '../telegram/token.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
 
-let mf: Miniflare;
+let mf: MiniflareInstance;
 let rawDb: D1Database;
 
 
@@ -107,7 +107,7 @@ function makeEnv(dbInstance: D1Database): Env {
 
 describe('Cloudflare D1 Read Optimization & Quota Protection (0050 + Caches + Cron)', () => {
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
       d1Databases: { DB: 'dollarino-d1-opt-db' },
