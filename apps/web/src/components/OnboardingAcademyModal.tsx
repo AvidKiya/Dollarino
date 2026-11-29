@@ -27,12 +27,14 @@ export function OnboardingAcademyModal({
   open,
   lang,
   user,
+  initialExecMode = 'MANUAL_CONFIRM',
   onClose,
   onDone,
 }: {
   open: boolean;
   lang: Lang;
   user: AuthUserInfo;
+  initialExecMode?: 'AUTO' | 'MANUAL_CONFIRM';
   onClose: () => void;
   onDone: () => Promise<void> | void;
 }) {
@@ -40,7 +42,9 @@ export function OnboardingAcademyModal({
   const [step, setStep] = useState(0);
   const [twAddress, setTwAddress] = useState(user.trust_wallet_address || '');
   const [twSolana, setTwSolana] = useState(user.trust_wallet_solana || '');
-  const [execMode, setExecMode] = useState<'AUTO' | 'MANUAL_CONFIRM'>('AUTO');
+  const [execMode, setExecMode] = useState<'AUTO' | 'MANUAL_CONFIRM'>(
+    initialExecMode === 'AUTO' ? 'AUTO' : 'MANUAL_CONFIRM'
+  );
   const [tradingMode, setTradingMode] = useState<'PAPER' | 'LIVE'>(
     user.trust_wallet_verified && (user.trust_wallet_address || user.trust_wallet_solana) ? 'LIVE' : 'PAPER'
   );

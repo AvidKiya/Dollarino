@@ -11,7 +11,9 @@ import {
   generateTotpSecret,
   hashPassword,
   randomId,
+  sha256Hex,
   signJwt,
+  timingSafeEqualStr,
   verifyJwt,
   verifyPassword,
   verifyTelegramLoginWidget,
@@ -214,9 +216,83 @@ export type AppVariables = {
   user: AuthUser;
 };
 
-const AUTH_USER_CACHE = new WeakMap<object, Map<string, { ts: number; user: AuthUser }>>();
+const AUTH_USER_CACHE = new WeakMap<object, Map<string, { ts: number; tokenVersion: number; user: AuthUser }>>();
 const AUTH_EXT_CACHE = new WeakMap<object, Map<string, { ts: number; user: AuthUser }>>();
+const REVOKED_JTI_CACHE = new WeakMap<object, Set<string>>();
 const AUTH_CACHE_TTL_MS = 45_000;
+
+function markJtiRevokedInCache(db: D1Database, jti: string): void {
+  if (!jti) return;
+  let set = REVOKED_JTI_CACHE.get(db as unknown as object);
+  if (!set) {
+    set = new Set();
+    REVOKED_JTI_CACHE.set(db as unknown as object, set);
+  }
+  if (set.size > 2000) set.clear();
+  set.add(jti);
+}
+
+function isJtiRevokedInCache(db: D1Database, jti?: string): boolean {
+  if (!jti) return false;
+  return Boolean(REVOKED_JTI_CACHE.get(db as unknown as object)?.has(jti));
+}
+
+async function isTokenRevokedInDb(db: D1Database, jti?: string): Promise<boolean> {
+  if (!jti) return false;
+  if (isJtiRevokedInCache(db, jti)) return true;
+  const row = await db.prepare('SELECT 1 as ok FROM revoked_tokens WHERE jti = ? LIMIT 1').bind(jti).first<{ ok: number }>().catch(() => null);
+  if (row) {
+    markJtiRevokedInCache(db, jti);
+    return true;
+  }
+  return false;
+}
+
+async function signSessionJwt(
+  db: D1Database,
+  secret: string | undefined,
+  user: { id: string; email: string; role: string; token_version?: number | null }
+): Promise<string> {
+  let tv = typeof user.token_version === 'number' && Number.isFinite(user.token_version) ? user.token_version : undefined;
+  if (tv === undefined) {
+    const row = await db
+      .prepare('SELECT COALESCE(token_version, 1) as token_version FROM users WHERE id = ? LIMIT 1')
+      .bind(user.id)
+      .first<{ token_version: number }>()
+      .catch(() => null);
+    tv = Number(row?.token_version ?? 1);
+  }
+  return signJwt(
+    {
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+      tok_ver: tv,
+    },
+    secret
+  );
+}
+
+export async function createOwnerBootstrapToken(
+  db: D1Database,
+  ttlMinutes = 30
+): Promise<{ token: string; id: string; expiresAt: string }> {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const rawToken = `dlr_boot_${hex}`;
+  const tokenHash = await sha256Hex(rawToken);
+  const id = randomId('obt');
+  const expiresAt = new Date(Date.now() + Math.max(5, ttlMinutes) * 60_000).toISOString();
+  await db
+    .prepare(
+      `INSERT INTO owner_bootstrap_tokens (id, token_hash, expires_at)
+       VALUES (?, ?, ?)`
+    )
+    .bind(id, tokenHash, expiresAt)
+    .run();
+  return { token: rawToken, id, expiresAt };
+}
 
 export function invalidateAuthUserCache(db: D1Database, userId?: string): void {
   const userMap = AUTH_USER_CACHE.get(db as unknown as object);
@@ -303,6 +379,11 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
     console.warn('[auth] 401 invalid jwt');
     return c.json({ error: 'Invalid or expired session' }, 401);
   }
+  const jti = typeof payload.jti === 'string' ? payload.jti : undefined;
+  const jwtTokenVersion = typeof payload.tok_ver === 'number' && Number.isFinite(payload.tok_ver) ? payload.tok_ver : 1;
+  if (isJtiRevokedInCache(c.env.DB, jti)) {
+    return c.json({ error: 'Session has been revoked' }, 401);
+  }
 
   const allowPollCache =
     (c.req.path === '/api/trading/live-ticks' && c.req.query('poll') === '1') ||
@@ -312,15 +393,24 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
 
   const now = Date.now();
   let userMap = AUTH_USER_CACHE.get(c.env.DB as unknown as object);
-  const cachedUser = allowPollCache ? userMap?.get(payload.sub) : undefined;
-  if (cachedUser && now - cachedUser.ts < AUTH_CACHE_TTL_MS && !cachedUser.user.mustChangeCredentials) {
-    c.set('user', cachedUser.user);
+  const cachedEntry = allowPollCache ? userMap?.get(payload.sub) : undefined;
+  if (
+    cachedEntry &&
+    now - cachedEntry.ts < AUTH_CACHE_TTL_MS &&
+    !cachedEntry.user.mustChangeCredentials &&
+    cachedEntry.tokenVersion === jwtTokenVersion
+  ) {
+    c.set('user', cachedEntry.user);
     await next();
     return;
   }
 
+  if (await isTokenRevokedInDb(c.env.DB, jti)) {
+    return c.json({ error: 'Session has been revoked' }, 401);
+  }
+
   const row = await c.env.DB.prepare(
-    'SELECT id, email, username, role, is_blocked, telegram_id, COALESCE(must_change_credentials, 0) as must_change_credentials FROM users WHERE id = ?'
+    'SELECT id, email, username, role, is_blocked, telegram_id, COALESCE(must_change_credentials, 0) as must_change_credentials, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?'
   ).bind(payload.sub).first<{
     id: string;
     email: string;
@@ -329,12 +419,18 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
     is_blocked: number;
     telegram_id: string | null;
     must_change_credentials: number;
+    token_version: number;
   }>();
 
   if (!row) return c.json({ error: 'User not found' }, 401);
   if (row.is_blocked) {
     userMap?.delete(payload.sub);
     return c.json({ error: 'Account is suspended' }, 403);
+  }
+  const dbTokenVersion = Number(row.token_version ?? 1);
+  if (jwtTokenVersion !== dbTokenVersion) {
+    userMap?.delete(payload.sub);
+    return c.json({ error: 'Session expired or revoked' }, 401);
   }
 
   const mustChange = Number(row.must_change_credentials ?? 0) === 1;
@@ -362,7 +458,7 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: AppVari
     AUTH_USER_CACHE.set(c.env.DB as unknown as object, userMap);
   }
   if (userMap.size > 1000) userMap.clear();
-  userMap.set(payload.sub, { ts: now, user: authUser });
+  userMap.set(payload.sub, { ts: now, tokenVersion: dbTokenVersion, user: authUser });
 
   c.set('user', authUser);
   await next();
@@ -631,7 +727,11 @@ async function issueAuthSessionOr2fa(
   }
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: userRow.id, email: userRow.email, role: userRow.role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, {
+    id: userRow.id,
+    email: userRow.email,
+    role: userRow.role,
+  });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -817,7 +917,7 @@ authRoutes.post('/register', async (c) => {
   }
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: id, email, role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, { id, email, role, token_version: 1 });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -847,41 +947,187 @@ authRoutes.post('/register', async (c) => {
   }, 201);
 });
 
+authRoutes.get('/bootstrap-status', async (c) => {
+  const [ownerRow, lockRow, activeTok] = await Promise.all([
+    c.env.DB.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).first<{ id: string }>().catch(() => null),
+    c.env.DB.prepare(`SELECT value FROM system_settings WHERE key = 'bootstrap_locked' LIMIT 1`).first<{ value: string }>().catch(() => null),
+    c.env.DB.prepare(
+      `SELECT id, expires_at FROM owner_bootstrap_tokens
+       WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
+       ORDER BY created_at DESC LIMIT 1`
+    ).first<{ id: string; expires_at: string }>().catch(() => null),
+  ]);
+
+  const ownerConfigured = Boolean(ownerRow);
+  const bootstrapLocked = lockRow?.value === '1';
+  return c.json({
+    ok: true,
+    ownerConfigured,
+    bootstrapLocked,
+    needsBootstrap: !ownerConfigured && !bootstrapLocked,
+    hasActiveBootstrapToken: Boolean(activeTok),
+  });
+});
+
+authRoutes.post('/bootstrap-token/issue', async (c) => {
+  const clientIp = getClientIp(c.req.raw);
+  const rl = await enforceRateLimit(c.env, `boot_issue:${clientIp}`, 10, 600);
+  if (!rl.allowed) {
+    return c.json({ error: `تعداد درخواست بیش از حد است. لطفاً ${rl.retryAfterSec} ثانیه دیگر تلاش کنید.` }, 429);
+  }
+
+  const body = await c.req
+    .json<{ bootstrapSecret?: string; secret?: string; ttlMinutes?: number }>()
+    .catch(() => ({} as { bootstrapSecret?: string; secret?: string; ttlMinutes?: number }));
+  const headerSecret = (c.req.header('X-Bootstrap-Secret') || body.bootstrapSecret || body.secret || '').trim();
+  const validSecrets = [c.env.ADMIN_BOOTSTRAP_SECRET, c.env.SESSION_JWT_SECRET, c.env.MASTER_ENCRYPTION_KEY]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  const secretAuthorized = Boolean(headerSecret && validSecrets.some((s) => timingSafeEqualStr(headerSecret, s.trim())));
+  if (!secretAuthorized) {
+    return c.json({ error: 'Valid bootstrap secret is required' }, 403);
+  }
+
+  const ownerRow = await c.env.DB.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).first<{ id: string }>().catch(() => null);
+  if (ownerRow) {
+    return c.json({ error: 'Owner account already exists' }, 403);
+  }
+
+  const ttl = Number.isFinite(Number(body.ttlMinutes)) ? Math.min(Math.max(Number(body.ttlMinutes), 5), 180) : 30;
+  const issued = await createOwnerBootstrapToken(c.env.DB, ttl);
+  return c.json({ ok: true, setupToken: issued.token, bootstrapToken: issued.token, expiresAt: issued.expiresAt }, 201);
+});
+
 authRoutes.post('/bootstrap-owner', async (c) => {
-  const countRow = await c.env.DB.prepare('SELECT COUNT(*) as cnt FROM users').first<{ cnt: number }>();
-  if ((countRow?.cnt ?? 0) > 0) {
+  const clientIp = getClientIp(c.req.raw);
+  const rl = await enforceRateLimit(c.env, `boot:${clientIp}`, 10, 600);
+  if (!rl.allowed) {
+    return c.json({ error: `تعداد درخواست بیش از حد است. لطفاً ${rl.retryAfterSec} ثانیه دیگر تلاش کنید.` }, 429);
+  }
+
+  const [existingOwner, lockSetting] = await Promise.all([
+    c.env.DB.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).first<{ id: string }>().catch(() => null),
+    c.env.DB.prepare(`SELECT value FROM system_settings WHERE key = 'bootstrap_locked' LIMIT 1`).first<{ value: string }>().catch(() => null),
+  ]);
+  if (existingOwner || lockSetting?.value === '1') {
     return c.json({ error: 'Instance already initialized with an owner account.' }, 403);
   }
-  const body = await c.req.json<{
-    email?: string;
-    username?: string;
-    password?: string;
-    bootstrapSecret?: string;
-  }>().catch(() => ({} as { email?: string; username?: string; password?: string; bootstrapSecret?: string }));
 
-  const providedSecret = (body.bootstrapSecret ?? '').trim();
-  if (!providedSecret || (providedSecret !== c.env.SESSION_JWT_SECRET && providedSecret !== c.env.MASTER_ENCRYPTION_KEY)) {
-    return c.json({ error: 'Invalid bootstrap secret' }, 403);
+  const body = await c.req
+    .json<{
+      email?: string;
+      username?: string;
+      password?: string;
+      displayName?: string;
+      setupToken?: string;
+      bootstrapToken?: string;
+      bootstrapSecret?: string;
+      secret?: string;
+    }>()
+    .catch(
+      () =>
+        ({} as {
+          email?: string;
+          username?: string;
+          password?: string;
+          displayName?: string;
+          setupToken?: string;
+          bootstrapToken?: string;
+          bootstrapSecret?: string;
+          secret?: string;
+        })
+    );
+
+  const rawOneTimeToken = (body.setupToken ?? body.bootstrapToken ?? '').trim();
+  const providedSecret = (c.req.header('X-Bootstrap-Secret') ?? body.bootstrapSecret ?? body.secret ?? '').trim();
+  const validSecrets = [c.env.ADMIN_BOOTSTRAP_SECRET, c.env.SESSION_JWT_SECRET, c.env.MASTER_ENCRYPTION_KEY]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  const authorizedBySecret = Boolean(providedSecret && validSecrets.some((s) => timingSafeEqualStr(providedSecret, s.trim())));
+
+  let tokenHashToConsume: string | null = null;
+  if (!authorizedBySecret) {
+    if (!rawOneTimeToken) {
+      return c.json({ error: 'Valid setupToken or bootstrap secret is required' }, 403);
+    }
+    tokenHashToConsume = await sha256Hex(rawOneTimeToken);
+    const tokenRow = await c.env.DB.prepare(
+      `SELECT id FROM owner_bootstrap_tokens
+       WHERE token_hash = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')
+       LIMIT 1`
+    )
+      .bind(tokenHashToConsume)
+      .first<{ id: string }>();
+    if (!tokenRow) {
+      return c.json({ error: 'Invalid, expired, or already used setup token' }, 403);
+    }
   }
 
   const email = (body.email ?? '').trim().toLowerCase();
   const username = (body.username ?? 'owner').trim();
+  const displayName = (body.displayName ?? username).trim().slice(0, 50) || username;
   const password = body.password ?? '';
-  if (!email.includes('@') || password.length < 8) {
+
+  if (!isValidPersonalEmailFormat(email) || isPseudoLocalEmail(email)) {
+    return c.json({ error: 'Valid personal email is required' }, 400);
+  }
+  if (isDisposableEmailDomain(email)) {
+    return c.json({ error: 'Disposable email addresses are not allowed' }, 400);
+  }
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+    return c.json({ error: 'Username must be 3-32 valid characters (a-z, 0-9, _, ., -)' }, 400);
+  }
+  if (password.length < 8) {
     return c.json({ error: 'Valid email and strong password (min 8 chars) are required' }, 400);
   }
 
+  const taken = await c.env.DB.prepare(
+    `SELECT id FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?) LIMIT 1`
+  )
+    .bind(email, username)
+    .first();
+  if (taken) {
+    return c.json({ error: 'Email or username already exists' }, 409);
+  }
+
   const id = randomId('usr');
+  if (tokenHashToConsume) {
+    const consumeRes = await c.env.DB.prepare(
+      `UPDATE owner_bootstrap_tokens
+       SET used_at = datetime('now'), used_by_user_id = ?
+       WHERE token_hash = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')`
+    )
+      .bind(id, tokenHashToConsume)
+      .run();
+    if (Number(consumeRes.meta?.changes ?? 0) !== 1) {
+      return c.json({ error: 'Setup token was already consumed or expired' }, 403);
+    }
+  }
+
+  // Re-check atomically right before owner insertion & lock bootstrap
+  const raceOwner = await c.env.DB.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).first<{ id: string }>().catch(() => null);
+  if (raceOwner) {
+    return c.json({ error: 'Instance already initialized with an owner account.' }, 403);
+  }
+
   const myReferralCode = generateReferralCode();
   const passwordHash = await hashPassword(password);
   await c.env.DB.prepare(
-    `INSERT INTO users (id, email, username, password_hash, role, referral_code)
-     VALUES (?, ?, ?, ?, 'owner', ?)`
-  ).bind(id, email, username, passwordHash, myReferralCode).run();
+    `INSERT INTO users (
+       id, email, username, display_name, password_hash, has_custom_password,
+       role, auth_provider, profile_completed, must_change_credentials, token_version, referral_code
+     ) VALUES (?, ?, ?, ?, ?, 1, 'owner', 'email', 1, 0, 1, ?)`
+  )
+    .bind(id, email, username, displayName, passwordHash, myReferralCode)
+    .run();
+
+  await c.env.DB.prepare(
+    `INSERT INTO system_settings (key, value, updated_at) VALUES ('bootstrap_locked', '1', datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`
+  ).run();
+  invalidateSettingsCache(c.env.DB);
   await ensureUserDefaults(c.env.DB, id);
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: id, email, role: 'owner' }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, { id, email, role: 'owner', token_version: 1 });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -890,7 +1136,7 @@ authRoutes.post('/bootstrap-owner', async (c) => {
     maxAge: 60 * 60 * 24 * 7,
   });
 
-  return c.json({ token, user: { id, email, username, role: 'owner', telegram_id: null } }, 201);
+  return c.json({ token, user: { id, email, username, display_name: displayName, role: 'owner', telegram_id: null } }, 201);
 });
 
 const BOT_USERNAME_HEAL_COOLDOWN = new WeakMap<object, number>();
@@ -1032,14 +1278,54 @@ authRoutes.post('/quick-demo', async (c) => {
   );
 });
 
-authRoutes.post('/logout', (c) => {
+authRoutes.post('/logout', async (c) => {
+  const customHeader = c.req.header('X-Dollarino-Token');
+  const authHeader = c.req.header('Authorization');
+  const cookieToken = getCookie(c, 'dollarino_session');
+  const token = customHeader || (authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : cookieToken);
+
+  if (token) {
+    const payload = await verifyJwt(token, c.env.SESSION_JWT_SECRET).catch(() => null);
+    if (payload && typeof payload.sub === 'string') {
+      const jti = typeof payload.jti === 'string' && payload.jti ? payload.jti : undefined;
+      if (jti) {
+        markJtiRevokedInCache(c.env.DB, jti);
+        const expSec = typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : Math.floor(Date.now() / 1000) + 7 * 86400;
+        const expiresAtIso = new Date(expSec * 1000).toISOString();
+        await c.env.DB.prepare(
+          `INSERT OR IGNORE INTO revoked_tokens (jti, user_id, expires_at) VALUES (?, ?, ?)`
+        )
+          .bind(jti, payload.sub, expiresAtIso)
+          .run()
+          .catch(() => {});
+        await c.env.DB.prepare(`DELETE FROM revoked_tokens WHERE datetime(expires_at) < datetime('now')`)
+          .run()
+          .catch(() => {});
+      }
+      invalidateAuthUserCache(c.env.DB, payload.sub);
+    }
+  }
+
   deleteCookie(c, 'dollarino_session', { path: '/' });
   return c.json({ ok: true });
+});
+
+authRoutes.post('/logout-all', requireSessionAuth, async (c) => {
+  const u = c.get('user');
+  await c.env.DB.prepare(
+    `UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`
+  )
+    .bind(u.id)
+    .run();
+  invalidateAuthUserCache(c.env.DB, u.id);
+  deleteCookie(c, 'dollarino_session', { path: '/' });
+  return c.json({ ok: true, loggedOutAll: true });
 });
 
 authRoutes.get('/session', async (c) => {
   const extKey = c.req.header('X-Dollarino-Extension-Key')?.trim();
   let userId: string | null = null;
+  let jwtTv: number | null = null;
 
   if (extKey && extKey.startsWith('dlr_ext_')) {
     const extRow = await c.env.DB.prepare('SELECT id, is_blocked FROM users WHERE extension_api_key = ? LIMIT 1')
@@ -1066,13 +1352,20 @@ authRoutes.get('/session', async (c) => {
     ) {
       return c.json({ authenticated: false, user: null });
     }
+    const jti = typeof payload.jti === 'string' ? payload.jti : undefined;
+    if (await isTokenRevokedInDb(c.env.DB, jti)) {
+      deleteCookie(c, 'dollarino_session', { path: '/' });
+      return c.json({ authenticated: false, user: null });
+    }
+    jwtTv = typeof payload.tok_ver === 'number' && Number.isFinite(payload.tok_ver) ? payload.tok_ver : 1;
     userId = payload.sub;
   }
 
   const full = await c.env.DB.prepare(
-    `SELECT ${USER_PROFILE_COLUMNS} FROM users WHERE id = ?`
-  ).bind(userId).first<{ is_blocked?: number; id: string; telegram_id?: string | null; avatar_url?: string | null; avatar_custom?: number }>();
-  if (!full || full.is_blocked) {
+    `SELECT ${USER_PROFILE_COLUMNS}, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?`
+  ).bind(userId).first<{ is_blocked?: number; id: string; telegram_id?: string | null; avatar_url?: string | null; avatar_custom?: number; token_version?: number }>();
+  if (!full || full.is_blocked || (jwtTv !== null && jwtTv !== Number(full.token_version ?? 1))) {
+    if (jwtTv !== null) deleteCookie(c, 'dollarino_session', { path: '/' });
     return c.json({ authenticated: false, user: null });
   }
   if (full.telegram_id && !full.avatar_url && !full.avatar_custom) {
@@ -1173,15 +1466,17 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
   }
 
   const currentRow = await c.env.DB.prepare(
-    `SELECT email, username, password_hash, auth_provider, COALESCE(has_custom_password, 0) as has_custom_password FROM users WHERE id = ?`
+    `SELECT email, username, password_hash, auth_provider, COALESCE(has_custom_password, 0) as has_custom_password, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?`
   )
     .bind(u.id)
-    .first<{ email: string; username: string; password_hash: string; auth_provider: string | null; has_custom_password: number }>();
+    .first<{ email: string; username: string; password_hash: string; auth_provider: string | null; has_custom_password: number; token_version: number }>();
   if (!currentRow) return c.json({ error: 'User not found' }, 404);
 
   const updates: string[] = [];
   const binds: Array<string | number | null> = [];
   let nextEmailForToken = currentRow.email;
+  let passwordUpdated = false;
+  let nextTokenVersion = Number(currentRow.token_version ?? 1);
 
   if (typeof body.username === 'string') {
     const cleanName = body.username.trim();
@@ -1240,10 +1535,11 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
     if (body.newPassword.length < 6) {
       return c.json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد' }, 400);
     }
-    const alreadyHadCustomPassword =
-      (currentRow.has_custom_password === 1 || currentRow.auth_provider === 'email') &&
-      !isPseudoLocalEmail(currentRow.email);
-    if (alreadyHadCustomPassword) {
+    const alreadyHadPassword =
+      currentRow.has_custom_password === 1 ||
+      currentRow.auth_provider === 'email' ||
+      (!currentRow.auth_provider && Boolean(currentRow.password_hash) && !isPseudoLocalEmail(currentRow.email));
+    if (alreadyHadPassword) {
       if (!body.currentPassword || !(await verifyPassword(body.currentPassword, currentRow.password_hash))) {
         return c.json({ error: 'رمز عبور فعلی صحیح نیست' }, 401);
       }
@@ -1252,6 +1548,11 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
     updates.push('password_hash = ?');
     binds.push(nextHash);
     updates.push('has_custom_password = 1');
+    if (alreadyHadPassword) {
+      updates.push('token_version = COALESCE(token_version, 1) + 1');
+      nextTokenVersion += 1;
+      passwordUpdated = true;
+    }
   }
 
   if (body.useTelegramAvatar) {
@@ -1291,9 +1592,14 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
   ).bind(u.id).first();
 
   let refreshedToken: string | undefined;
-  if (nextEmailForToken !== currentRow.email) {
+  if (nextEmailForToken !== currentRow.email || passwordUpdated) {
     const isHttps = isHttpsRequest(c);
-    refreshedToken = await signJwt({ sub: u.id, email: nextEmailForToken, role: u.role }, c.env.SESSION_JWT_SECRET);
+    refreshedToken = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, {
+      id: u.id,
+      email: nextEmailForToken,
+      role: u.role,
+      token_version: nextTokenVersion,
+    });
     setCookie(c, 'dollarino_session', refreshedToken, {
       httpOnly: true,
       sameSite: isHttps ? 'None' : 'Lax',
@@ -1376,7 +1682,11 @@ authRoutes.post('/telegram/merge-code', requireAuth, async (c) => {
   }
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: webUser.id, email: webUser.email, role: webUser.role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, {
+    id: webUser.id,
+    email: webUser.email,
+    role: webUser.role,
+  });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -1405,14 +1715,34 @@ authRoutes.patch('/password', requireSessionAuth, async (c) => {
   const next = body.newPassword ?? '';
   if (next.length < 6) return c.json({ error: 'New password must be at least 6 characters' }, 400);
 
-  const row = await c.env.DB.prepare('SELECT password_hash FROM users WHERE id = ?').bind(u.id).first<{ password_hash: string }>();
-  if (!row || !(await verifyPassword(cur, row.password_hash))) {
+  const row = await c.env.DB.prepare(
+    'SELECT password_hash, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?'
+  ).bind(u.id).first<{ password_hash: string; token_version: number }>();
+  if (!row || !cur || !(await verifyPassword(cur, row.password_hash))) {
     return c.json({ error: 'Current password is incorrect' }, 401);
   }
   const hash = await hashPassword(next);
-  await c.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(hash, u.id).run();
+  const nextTv = Number(row.token_version ?? 1) + 1;
+  await c.env.DB.prepare(
+    'UPDATE users SET password_hash = ?, has_custom_password = 1, token_version = ? WHERE id = ?'
+  ).bind(hash, nextTv, u.id).run();
   invalidateAuthUserCache(c.env.DB, u.id);
-  return c.json({ ok: true });
+
+  const isHttps = isHttpsRequest(c);
+  const refreshedToken = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, {
+    id: u.id,
+    email: u.email,
+    role: u.role,
+    token_version: nextTv,
+  });
+  setCookie(c, 'dollarino_session', refreshedToken, {
+    httpOnly: true,
+    sameSite: isHttps ? 'None' : 'Lax',
+    secure: isHttps,
+    path: '/',
+    maxAge: 60 * 60 * 24 * 7,
+  });
+  return c.json({ ok: true, token: refreshedToken });
 });
 
 authRoutes.post('/upgrade-demo', requireAuth, async (c) => {
@@ -1436,14 +1766,14 @@ authRoutes.post('/upgrade-demo', requireAuth, async (c) => {
 
   const hash = await hashPassword(password);
   await c.env.DB.prepare(
-    `UPDATE users SET email = ?, username = ?, password_hash = ?, has_custom_password = 1, auth_provider = 'email', profile_completed = 1, email_verified = 0, email_verified_at = NULL WHERE id = ?`
+    `UPDATE users SET email = ?, username = ?, password_hash = ?, has_custom_password = 1, auth_provider = 'email', profile_completed = 1, email_verified = 0, email_verified_at = NULL, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`
   )
     .bind(email, username, hash, u.id)
     .run();
   invalidateAuthUserCache(c.env.DB, u.id);
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: u.id, email, role: u.role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, { id: u.id, email, role: u.role });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -2572,6 +2902,7 @@ authRoutes.post('/complete-profile', requireAuth, async (c) => {
          password_hash = ?,
          has_custom_password = 1,
          profile_completed = 1,
+         token_version = CASE WHEN COALESCE(has_custom_password, 0) = 1 THEN COALESCE(token_version, 1) + 1 ELSE COALESCE(token_version, 1) END,
          last_active_at = datetime('now')
      WHERE id = ?`
   )
@@ -2579,7 +2910,7 @@ authRoutes.post('/complete-profile', requireAuth, async (c) => {
     .run();
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: u.id, email: nextEmail, role: u.role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, { id: u.id, email: nextEmail, role: u.role });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -2753,6 +3084,7 @@ authRoutes.post('/complete-admin-setup', requireAuth, async (c) => {
          totp_enabled = 1,
          totp_verified_at = datetime('now'),
          profile_completed = 1,
+         token_version = COALESCE(token_version, 1) + 1,
          last_active_at = datetime('now')
      WHERE id = ?`
   )
@@ -2771,7 +3103,7 @@ authRoutes.post('/complete-admin-setup', requireAuth, async (c) => {
   }).catch(() => {});
 
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: u.id, email: nextEmail, role: u.role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, { id: u.id, email: nextEmail, role: u.role });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -2961,7 +3293,7 @@ async function handleSecondFactorVerification(c: Context<{ Bindings: Env; Variab
 
   await c.env.DB.prepare(`UPDATE users SET last_active_at = datetime('now') WHERE id = ?`).bind(row.id).run();
   const isHttps = isHttpsRequest(c);
-  const token = await signJwt({ sub: row.id, email: row.email, role: row.role }, c.env.SESSION_JWT_SECRET);
+  const token = await signSessionJwt(c.env.DB, c.env.SESSION_JWT_SECRET, { id: row.id, email: row.email, role: row.role });
   setCookie(c, 'dollarino_session', token, {
     httpOnly: true,
     sameSite: isHttps ? 'None' : 'Lax',
@@ -3353,6 +3685,7 @@ authRoutes.post('/password-reset/confirm', async (c) => {
     `UPDATE users
      SET password_hash = ?,
          has_custom_password = 1,
+         token_version = COALESCE(token_version, 1) + 1,
          email_verified = CASE WHEN email NOT LIKE '%.local' THEN 1 ELSE COALESCE(email_verified, 0) END,
          email_verified_at = CASE WHEN email NOT LIKE '%.local' THEN COALESCE(email_verified_at, datetime('now')) ELSE email_verified_at END,
          password_reset_code_hash = NULL,

@@ -9,6 +9,7 @@ import { generateTotpCodeAt } from '../crypto.js';
 import type { Env } from '../env.js';
 import worker from '../index.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 let mf: Miniflare;
 let db: D1Database;
@@ -30,41 +31,8 @@ function makeCleanEnv(): Env {
   };
 }
 
-function splitSqlStatements(sql: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    if (ch === '-' && sql[i + 1] === '-' && !inSingle && !inDouble) {
-      while (i < sql.length && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (sql[i + 1] === "'") {
-        cur += "''";
-        i++;
-        continue;
-      }
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-    }
-    if (ch === ';' && !inSingle && !inDouble) {
-      const trimmed = cur.trim();
-      if (trimmed) out.push(trimmed);
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  const tail = cur.trim();
-  if (tail) out.push(tail);
-  return out;
-}
 
-describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> TOTP Setup) & Auth Toggles', () => {
+describe('Clean-Slate Bootstrap (Zero Default Creds, One-Time Setup Token), Auth Toggles & JWT/Password Hardening', () => {
   beforeAll(async () => {
     mf = new Miniflare({
       modules: true,
@@ -283,22 +251,11 @@ describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> 
     invalidateSettingsCache(db);
   });
 
-  it('3. Authenticates admin/admin -> secondary password admin123, locks routes until setup, and completes TOTP + credential migration', async () => {
+  it('3. Ships zero default admin credentials (D01), supports atomic one-time bootstrap token + TOTP + password/JWT security (D03, D11)', async () => {
     const env = makeCleanEnv();
 
-    // Wrong password rejected
-    const badLogin = await worker.fetch(
-      new Request('https://dollarino.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: 'admin', password: 'wrong' }),
-      }),
-      env
-    );
-    expect(badLogin.status).toBe(401);
-
-    // Step 1: Primary login with admin / admin -> SECONDARY_PASSWORD challenge
-    const loginRes = await worker.fetch(
+    // D01: Default admin/admin or admin123 MUST NOT exist on clean install
+    const legacyAdminLogin = await worker.fetch(
       new Request('https://dollarino.test/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -306,220 +263,220 @@ describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> 
       }),
       env
     );
-    expect(loginRes.status).toBe(200);
-    const loginJson = (await loginRes.json()) as {
-      requires2fa: boolean;
-      challengeType: string;
-      challengeToken: string;
-      token?: string;
+    expect(legacyAdminLogin.status).toBe(401);
+
+    const statusBefore = (await (await worker.fetch(new Request('https://dollarino.test/api/auth/bootstrap-status'), env)).json()) as {
+      ownerConfigured: boolean;
+      needsBootstrap: boolean;
     };
-    expect(loginJson.requires2fa).toBe(true);
-    expect(loginJson.challengeType).toBe('SECONDARY_PASSWORD');
-    expect(loginJson.challengeToken).toBeTruthy();
-    expect(loginJson.token).toBeUndefined();
+    expect(statusBefore.ownerConfigured).toBe(false);
+    expect(statusBefore.needsBootstrap).toBe(true);
 
-    // Wrong secondary password rejected
-    const badSecRes = await worker.fetch(
-      new Request('https://dollarino.test/api/auth/verify-secondary-password', {
+    // Unauthenticated / invalid secret bootstrap MUST fail 403
+    const unauthBootstrap = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challengeToken: loginJson.challengeToken, secondaryPassword: 'nope' }),
+        body: JSON.stringify({
+          email: 'owner@dollarino.test',
+          username: 'founder_master',
+          password: 'StrongOwnerPassword#2026',
+          setupToken: 'dlr_boot_invalid_token',
+        }),
       }),
       env
     );
-    expect(badSecRes.status).toBe(401);
+    expect(unauthBootstrap.status).toBe(403);
 
-    // Step 2: Secondary password 'admin123' -> temporary session locked with mustChangeCredentials=true
-    const secRes = await worker.fetch(
-      new Request('https://dollarino.test/api/auth/verify-secondary-password', {
+    // Issue single-use cryptographic bootstrap setup token via server secret
+    const issueRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-token/issue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challengeToken: loginJson.challengeToken, secondaryPassword: 'admin123' }),
+        body: JSON.stringify({ bootstrapSecret: env.SESSION_JWT_SECRET }),
       }),
       env
     );
-    expect(secRes.status).toBe(200);
-    const secJson = (await secRes.json()) as {
+    expect(issueRes.status).toBe(201);
+    const issued = (await issueRes.json()) as { setupToken: string };
+    expect(issued.setupToken.startsWith('dlr_boot_')).toBe(true);
+
+    // Complete first owner bootstrap using one-time setupToken
+    const bootRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner@dollarino.test',
+          username: 'founder_master',
+          password: 'StrongOwnerPassword#2026',
+          setupToken: issued.setupToken,
+        }),
+      }),
+      env
+    );
+    expect(bootRes.status).toBe(201);
+    const bootJson = (await bootRes.json()) as {
       token: string;
-      mustChangeCredentials: boolean;
-      user: { role: string; must_change_credentials: number };
+      user: { id: string; username: string; email: string; role: string };
     };
-    expect(secJson.token).toBeTruthy();
-    expect(secJson.mustChangeCredentials).toBe(true);
-    expect(secJson.user.role).toBe('owner');
-    expect(secJson.user.must_change_credentials).toBe(1);
+    expect(bootJson.user.role).toBe('owner');
+    expect(bootJson.user.username).toBe('founder_master');
+    let ownerToken = bootJson.token;
 
-    // While must_change_credentials=1, admin & trading endpoints MUST be blocked with 403 ADMIN_CREDENTIAL_CHANGE_REQUIRED
-    const blockedAdmin = await worker.fetch(
-      new Request('https://dollarino.test/api/admin/overview', {
-        headers: { Authorization: `Bearer ${secJson.token}` },
+    // Replay of same setupToken or second bootstrap call MUST be rejected 403
+    const replayBoot = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'attacker@dollarino.test',
+          username: 'attacker_owner',
+          password: 'StrongPassword#2026',
+          setupToken: issued.setupToken,
+        }),
       }),
       env
     );
-    expect(blockedAdmin.status).toBe(403);
-    expect(((await blockedAdmin.json()) as { code: string }).code).toBe('ADMIN_CREDENTIAL_CHANGE_REQUIRED');
+    expect(replayBoot.status).toBe(403);
 
-    const blockedDash = await worker.fetch(
-      new Request('https://dollarino.test/api/trading/dashboard', {
-        headers: { Authorization: `Bearer ${secJson.token}` },
-      }),
-      env
-    );
-    expect(blockedDash.status).toBe(403);
-    expect(((await blockedDash.json()) as { code: string }).code).toBe('ADMIN_CREDENTIAL_CHANGE_REQUIRED');
-
-    // Bypass paths (/me and /2fa/setup) remain accessible
+    // Optional TOTP 2FA setup & verification on owner account
     const setup2faRes = await worker.fetch(
       new Request('https://dollarino.test/api/auth/2fa/setup', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${secJson.token}` },
+        headers: { Authorization: `Bearer ${ownerToken}` },
       }),
       env
     );
     expect(setup2faRes.status).toBe(200);
     const setup2fa = (await setup2faRes.json()) as { secret: string; otpauthUri: string };
-    expect(setup2fa.secret).toBeTruthy();
     expect(setup2fa.otpauthUri).toContain('otpauth://totp/');
 
-    // StrictMode / double call without force=true must return the SAME unverified secret (no overwrite race)
+    // StrictMode / double call without force=true preserves same unverified secret
     const setup2faRepeatRes = await worker.fetch(
       new Request('https://dollarino.test/api/auth/2fa/setup', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${secJson.token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: false }),
       }),
       env
     );
-    expect(setup2faRepeatRes.status).toBe(200);
-    const setup2faRepeat = (await setup2faRepeatRes.json()) as { secret: string };
-    expect(setup2faRepeat.secret).toBe(setup2fa.secret);
+    expect(((await setup2faRepeatRes.json()) as { secret: string }).secret).toBe(setup2fa.secret);
 
-    // Shifted phone clock (7 days offset) is REJECTED on production Cloudflare edge (cf-ray present),
-    // while ACCEPTED strictly on local/sandbox previews without cf-ray when clientTimestampMs is supplied.
+    // Confirm production edge ignores clientTimestampMs for TOTP
     const shiftedTs = Date.now() - 7 * 86_400_000;
     const shiftedCode = await generateTotpCodeAt(setup2fa.secret, shiftedTs);
     const prodRejectedRes = await worker.fetch(
-      new Request('https://dollarino.pages.dev/api/auth/complete-admin-setup', {
+      new Request('https://dollarino.pages.dev/api/auth/2fa/enable', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${secJson.token}`,
+          Authorization: `Bearer ${ownerToken}`,
           'Content-Type': 'application/json',
           'cf-ray': 'prod-edge-ray-123',
         },
-        body: JSON.stringify({
-          username: 'founder_master',
-          email: 'owner@dollarino.test',
-          password: 'StrongOwnerPassword#2026',
-          totpCode: shiftedCode,
-          clientTimestampMs: shiftedTs,
-        }),
+        body: JSON.stringify({ code: shiftedCode, clientTimestampMs: shiftedTs }),
       }),
       env
     );
     expect(prodRejectedRes.status).toBe(401);
 
-    // Verify local preview (127.0.0.1, no cf-ray) accepts Persian digits & device clock sync
-    const persianShiftedCode = shiftedCode.replace(/\d/g, (d) => String.fromCharCode(0x06f0 + Number(d)));
-    // Wait: test actual server-clock flow below for complete-admin-setup after confirming explicit force regeneration works
-    const forcedSetupRes = await worker.fetch(
-      new Request('https://dollarino.test/api/auth/2fa/setup', {
+    const liveTotp = await generateTotpCodeAt(setup2fa.secret);
+    const enable2faRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/2fa/enable', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${secJson.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: true }),
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: liveTotp }),
       }),
       env
     );
-    expect(forcedSetupRes.status).toBe(200);
-    const forcedSetup = (await forcedSetupRes.json()) as { secret: string };
-    expect(forcedSetup.secret).not.toBe(setup2fa.secret);
+    expect(enable2faRes.status).toBe(200);
 
-    // Use the forced secret + shifted local-preview code on 127.0.0.1? First test standard bad TOTP rejection
-    const badComplete = await worker.fetch(
-      new Request('https://dollarino.test/api/auth/complete-admin-setup', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${secJson.token}`, 'Content-Type': 'application/json' },
+    // D03: Changing password via PATCH /profile or PATCH /password MUST verify currentPassword & increment token_version
+    const noCurrentPwdRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/profile', {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword: 'BypassedPassword123!' }),
+      }),
+      env
+    );
+    expect(noCurrentPwdRes.status).toBe(401);
+
+    const oldStolenToken = ownerToken;
+    const validPwdChangeRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/profile', {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          newUsername: 'admin',
-          newEmail: 'owner@dollarino.test',
-          newPassword: 'StrongOwnerPassword#2026',
-          totpCode: '000000',
+          currentPassword: 'StrongOwnerPassword#2026',
+          newPassword: 'RotatedOwnerPassword#2026',
         }),
       }),
       env
     );
-    expect(badComplete.status).toBe(400);
+    expect(validPwdChangeRes.status).toBe(200);
+    const pwdChangeJson = (await validPwdChangeRes.json()) as { ok: boolean; token?: string };
+    expect(pwdChangeJson.token).toBeTruthy();
+    ownerToken = pwdChangeJson.token!;
 
-    // Step 3: Valid complete-admin-setup with RFC 6238 TOTP code (using local-preview clock + Persian digits)
-    const localShiftedCode = await generateTotpCodeAt(forcedSetup.secret, shiftedTs);
-    const localPersianCode = localShiftedCode.replace(/\d/g, (d) => String.fromCharCode(0x06f0 + Number(d)));
-    expect(persianShiftedCode.length).toBe(6);
-    const completeRes = await worker.fetch(
-      new Request('http://127.0.0.1:8787/api/auth/complete-admin-setup', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${secJson.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: 'founder_master',
-          email: 'owner@dollarino.test',
-          password: 'StrongOwnerPassword#2026',
-          totpCode: localPersianCode,
-          clientTimestampMs: shiftedTs,
-        }),
+    // Old token invalidated immediately after password change (token_version bumped)
+    const staleAfterPwdChange = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/me', {
+        headers: { Authorization: `Bearer ${oldStolenToken}` },
       }),
       env
     );
-    expect(completeRes.status).toBe(200);
-    const completeJson = (await completeRes.json()) as {
-      ok: boolean;
-      token: string;
-      mustChangeCredentials: boolean;
-      user: { username: string; email: string; role: string; totp_enabled: number; must_change_credentials: number };
-    };
-    expect(completeJson.ok).toBe(true);
-    expect(completeJson.mustChangeCredentials).toBe(false);
-    expect(completeJson.user.username).toBe('founder_master');
-    expect(completeJson.user.email).toBe('owner@dollarino.test');
-    expect(completeJson.user.role).toBe('owner');
-    expect(completeJson.user.totp_enabled).toBe(1);
-    expect(completeJson.user.must_change_credentials).toBe(0);
+    expect(staleAfterPwdChange.status).toBe(401);
 
-    // Old admin/admin credentials are permanently invalid
-    const oldCredsRes = await worker.fetch(
+    // D11: POST /api/auth/logout revokes active JWT server-side (401 on subsequent /me & /session)
+    const login2Res = await worker.fetch(
       new Request('https://dollarino.test/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: 'admin', password: 'admin' }),
+        body: JSON.stringify({ identifier: 'founder_master', password: 'RotatedOwnerPassword#2026' }),
       }),
       env
     );
-    expect(oldCredsRes.status).toBe(401);
-
-    // Re-login with new username + password triggers TOTP 2FA and grants full owner access
-    const newLoginRes = await worker.fetch(
-      new Request('https://dollarino.test/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: 'founder_master', password: 'StrongOwnerPassword#2026' }),
-      }),
-      env
-    );
-    expect(newLoginRes.status).toBe(200);
-    const newLoginJson = (await newLoginRes.json()) as { requires2fa: boolean; challengeType: string; challengeToken: string };
-    expect(newLoginJson.requires2fa).toBe(true);
-    expect(newLoginJson.challengeType).toBe('TOTP');
-
-    const loginTotp = await generateTotpCodeAt(forcedSetup.secret);
-    const verifyTotpRes = await worker.fetch(
+    const login2Json = (await login2Res.json()) as { challengeToken: string };
+    const loginTotp2 = await generateTotpCodeAt(setup2fa.secret);
+    const verify2Res = await worker.fetch(
       new Request('https://dollarino.test/api/auth/2fa/verify-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challengeToken: newLoginJson.challengeToken, code: loginTotp }),
+        body: JSON.stringify({ challengeToken: login2Json.challengeToken, code: loginTotp2 }),
       }),
       env
     );
-    expect(verifyTotpRes.status).toBe(200);
-    const ownerToken = ((await verifyTotpRes.json()) as { token: string }).token;
+    const disposableToken = ((await verify2Res.json()) as { token: string }).token;
 
-    // Now /api/admin/system-health & /api/admin/overview work, with ownerTelegramIdConfigured=false initially
+    const logoutRes = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${disposableToken}` },
+      }),
+      env
+    );
+    expect(logoutRes.status).toBe(200);
+
+    const postLogoutMe = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/me', {
+        headers: { Authorization: `Bearer ${disposableToken}` },
+      }),
+      env
+    );
+    expect(postLogoutMe.status).toBe(401);
+
+    const postLogoutSession = (await (
+      await worker.fetch(
+        new Request('https://dollarino.test/api/auth/session', {
+          headers: { Authorization: `Bearer ${disposableToken}` },
+        }),
+        env
+      )
+    ).json()) as { authenticated: boolean };
+    expect(postLogoutSession.authenticated).toBe(false);
+
+    // Now /api/admin/system-health works with current ownerToken
     const healthPre = await worker.fetch(
       new Request('https://dollarino.test/api/admin/system-health', {
         headers: { Authorization: `Bearer ${ownerToken}` },
@@ -574,7 +531,7 @@ describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> 
     expect(userSignupRes.status).toBe(201);
     expect(((await userSignupRes.json()) as { user: { role: string } }).user.role).toBe('user');
 
-    // Unpreserved DB wipe re-seeds clean usr_admin_bootstrap (admin/admin/admin123) and wipes handles/secrets
+    // Unpreserved DB wipe leaves ZERO default admin/admin123 and returns a one-time bootstrapSetupToken
     const wipeRes = await worker.fetch(
       new Request('https://dollarino.test/api/admin/database/wipe', {
         method: 'POST',
@@ -588,6 +545,8 @@ describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> 
       env
     );
     expect(wipeRes.status).toBe(200);
+    const wipeJson = (await wipeRes.json()) as { bootstrapSetupToken?: string };
+    expect(wipeJson.bootstrapSetupToken?.startsWith('dlr_boot_')).toBe(true);
 
     const provAfterWipe = (await (await worker.fetch(new Request('https://dollarino.test/api/auth/providers'), env)).json()) as Record<
       string,
@@ -598,7 +557,7 @@ describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> 
     expect(provAfterWipe.walletAuthEnabled).toBe(true);
     expect(provAfterWipe.publicSignupEnabled).toBe(true);
 
-    const reseedLoginRes = await worker.fetch(
+    const postWipeAdminAttempt = await worker.fetch(
       new Request('https://dollarino.test/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -606,7 +565,22 @@ describe('Clean-Slate Bootstrap, Default Admin Flow (admin/admin -> admin123 -> 
       }),
       env
     );
-    expect(reseedLoginRes.status).toBe(200);
-    expect(((await reseedLoginRes.json()) as { challengeType: string }).challengeType).toBe('SECONDARY_PASSWORD');
+    expect(postWipeAdminAttempt.status).toBe(401);
+
+    // Bootstrap fresh owner using wipe's one-time token
+    const postWipeBoot = await worker.fetch(
+      new Request('https://dollarino.test/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'new_owner@dollarino.test',
+          username: 'new_owner',
+          password: 'NewStrongPassword#2026',
+          setupToken: wipeJson.bootstrapSetupToken,
+        }),
+      }),
+      env
+    );
+    expect(postWipeBoot.status).toBe(201);
   });
 });

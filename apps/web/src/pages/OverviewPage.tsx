@@ -441,8 +441,9 @@ export function OverviewPage({
     () => (data.perpOrders || []).filter((o) => o.status !== 'CLOSED' && o.status !== 'CANCELLED'),
     [data.perpOrders]
   );
-  const totalOpenPositionsCount = pb
-    ? (pb.openPositionsCount ?? pb.totalOpenCount ?? (data.openTrades.length + openDexTrades.length + openSmartCopy.length + openPerpOrders.length))
+  const rawOpenCount = pb ? (pb.openPositionsCount ?? pb.totalOpenCount) : undefined;
+  const totalOpenPositionsCount = Number.isFinite(Number(rawOpenCount))
+    ? Number(rawOpenCount)
     : data.openTrades.length + openDexTrades.length + openSmartCopy.length + openPerpOrders.length;
 
   const openPnlBreakdown = useMemo(() => {
@@ -1345,8 +1346,8 @@ export function OverviewPage({
     return (
       <section className="panel rounded-3xl p-4 sm:p-5 border hairline space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-[var(--gold)]" />
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Layers className="w-4 h-4 text-[var(--gold)] shrink-0" />
             <h3 className="font-display font-bold text-sm sm:text-base text-main">
               {isFa ? 'تراز یکپارچه ۵ موتور سرمایه‌گذاری' : 'Unified 5-Mode Portfolio Accounting'}
             </h3>
@@ -3305,7 +3306,7 @@ export function OverviewPage({
       {/* 1. Signature Overview Hero + Live Royal Blue & Gold 3D Glass Equity Card */}
       <section className="grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] gap-6 lg:gap-8 items-center">
         <div className="min-w-0">
-          <div className="inline-flex items-center gap-2 panel rounded-full px-4 py-1.5 text-[10px] font-black tracking-[0.12em] mb-4" style={{ color: 'var(--gold-soft)' }}>
+          <div className="inline-flex flex-wrap items-center gap-2 max-w-full panel rounded-full px-4 py-1.5 text-[10px] font-black tracking-[0.12em] mb-4" style={{ color: 'var(--gold-soft)' }}>
             <span className={`h-2 w-2 rounded-full ${isRunning ? 'live-dot bg-jade' : 'live-gold bg-gold'}`} />
             <span>
               {isRunning
@@ -3379,7 +3380,7 @@ export function OverviewPage({
               type="button"
               disabled={busy}
               onClick={() => void resetConfigToDefaults(currentPresetId)}
-              className="btn-ghost h-11 inline-flex items-center gap-1.5 font-bold px-4 rounded-2xl text-xs"
+              className="btn-ghost min-h-[2.75rem] h-auto py-2 max-w-full inline-flex items-center gap-1.5 font-bold px-4 rounded-2xl text-xs text-start"
             >
               <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
               <span>
@@ -4053,7 +4054,7 @@ export function OverviewPage({
               compact
             />
           </div>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {[
               { id: 'ALL_MARKET' as const, icon: Globe, title: isFa ? `کل بازار (${markets.length || '500+'})` : `All Markets (${markets.length || '500+'})`, sub: isFa ? 'اسکن بدون محدودیت' : 'Uncapped rotation' },
               { id: 'TOP_COINS' as const, icon: Star, title: isFa ? 'ارزهای برتر' : 'Top Coins', sub: isFa ? 'نقدینگی بالا' : 'High volume' },
@@ -4124,7 +4125,7 @@ export function OverviewPage({
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {([
                   { id: 'BOTH' as const, label: isFa ? 'دوطرفه (L+S)' : 'Both (L+S)' },
                   { id: 'LONG_ONLY' as const, label: isFa ? 'فقط لانگ' : 'Long Only' },
@@ -4138,7 +4139,7 @@ export function OverviewPage({
                       type="button"
                       disabled={busy || disabledSpotShort}
                       onClick={() => void patchConfig({ direction_mode: dm.id }, isFa ? 'جهت معاملات ربات ذخیره شد' : 'Direction mode updated')}
-                      className={`py-1.5 px-2 rounded-xl text-[11px] font-black transition ${
+                      className={`flex-1 min-w-[92px] py-1.5 px-2 rounded-xl text-[11px] font-black transition ${
                         activeDir ? 'btn-cobalt' : 'surface-soft text-dim hover:text-main'
                       } disabled:opacity-40`}
                     >

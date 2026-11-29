@@ -131,11 +131,22 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return diff === 0;
 }
 
+export function timingSafeEqualStr(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
 export async function signJwt(payload: Record<string, unknown>, secret?: string): Promise<string> {
   const jwtSecret = requireSecret(secret, 'SESSION_JWT_SECRET');
   const headerB64 = toBase64(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })))
     .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
-  const body = { ...payload, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 };
+  const jti = typeof payload.jti === 'string' && payload.jti ? payload.jti : crypto.randomUUID();
+  const body = { ...payload, jti, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 };
   const payloadB64 = toBase64(enc.encode(JSON.stringify(body)))
     .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
   const data = `${headerB64}.${payloadB64}`;

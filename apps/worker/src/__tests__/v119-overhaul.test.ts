@@ -9,6 +9,7 @@ import { runAlwaysOnAiIntel } from '../engine/market-intel.js';
 import type { Env } from '../env.js';
 import worker from '../index.js';
 import { shouldDeliverEngineSignalToUser } from '../telegram/publisher.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 let mf: Miniflare;
 let db: D1Database;
@@ -34,39 +35,6 @@ function makeEnv(): Env {
   };
 }
 
-function splitSqlStatements(sql: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    if (ch === '-' && sql[i + 1] === '-' && !inSingle && !inDouble) {
-      while (i < sql.length && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (sql[i + 1] === "'") {
-        cur += "''";
-        i++;
-        continue;
-      }
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-    }
-    if (ch === ';' && !inSingle && !inDouble) {
-      const trimmed = cur.trim();
-      if (trimmed) out.push(trimmed);
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  const tail = cur.trim();
-  if (tail) out.push(tail);
-  return out;
-}
 
 describe('Dollarino V11.9 Overhaul: Default-OFF Engines, Importance News Filter, Trust Wallet Scanner & Per-Engine Delivery', () => {
   beforeAll(async () => {

@@ -1,4 +1,5 @@
 import { fetchBscUsdtBalance, fetchEvmNativeBalance, fetchSolanaBalance, fetchTonBalance, fetchTronBalances } from '../routes/trustwallet.js';
+import { DOLLARINO_VERSION } from '../version.js';
 
 export type TrustWalletAssetCategory = 'LAYER1' | 'LAYER2' | 'DEFI' | 'AI' | 'MEME' | 'STABLE' | 'GAMING';
 
@@ -275,7 +276,7 @@ export async function fetchTrustWalletAlignedMarkets(
       fetch(
         `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${encodeURIComponent(ids)}&order=market_cap_desc&per_page=250&page=1&sparkline=false&price_change_percentage=24h`,
         {
-          headers: { Accept: 'application/json', 'User-Agent': 'Dollarino-TrustSync/11.9' },
+          headers: { Accept: 'application/json', 'User-Agent': `Dollarino-TrustSync/${DOLLARINO_VERSION}` },
           signal: AbortSignal.timeout(5500),
         }
       ).catch(() => null),

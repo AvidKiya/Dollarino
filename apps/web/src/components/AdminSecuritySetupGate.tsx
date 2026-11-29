@@ -128,8 +128,8 @@ export function AdminSecuritySetupGate({
       );
       return;
     }
-    if (password.length < 6) {
-      setError(isFa ? 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' : 'New password must be at least 6 characters.');
+    if (password.length < 10) {
+      setError(isFa ? 'رمز عبور جدید باید حداقل ۱۰ کاراکتر باشد.' : 'New password must be at least 10 characters.');
       return;
     }
     if (password === 'admin' || password === 'admin123') {
@@ -361,14 +361,14 @@ export function AdminSecuritySetupGate({
 
             <div className="space-y-1">
               <label className="text-[11px] font-bold text-dim block">
-                {isFa ? 'رمز عبور جدید (حداقل ۶ کاراکتر):' : 'New Password (min 6 chars):'}
+                {isFa ? 'رمز عبور جدید (حداقل ۱۰ کاراکتر):' : 'New Password (min 10 chars):'}
               </label>
               <div className="relative" dir="ltr">
                 <Lock className="w-4 h-4 text-dim absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="password"
                   required
-                  minLength={6}
+                  minLength={10}
                   dir="ltr"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}

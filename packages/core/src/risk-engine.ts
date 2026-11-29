@@ -148,6 +148,7 @@ export interface RiskGateInput {
   instrument: InstrumentSpec;
   effectiveCapitalUsd?: string | number;
   usedBotMarginUsd?: string | number;
+  manualConfirmed?: boolean;
   nowUtc?: Date;
 }
 
@@ -258,13 +259,21 @@ export function evaluateRiskGates(input: RiskGateInput): RiskGateDecision {
     return emptyReject('SPOT_NO_MARGIN_SHORT', 'Spot market only opens BUY (LONG) positions and sells held inventory on TP/SL');
   }
 
-  const requestedLev = input.config.useSignalLeverage ? input.signal.leverage : input.config.maxLeverage;
+  const requestedLev = input.manualConfirmed
+    ? Number.isFinite(Number(input.signal.leverage))
+      ? Number(input.signal.leverage)
+      : input.config.maxLeverage
+    : input.config.useSignalLeverage
+      ? input.signal.leverage
+      : input.config.maxLeverage;
   const effectiveLeverage = marketType === 'SPOT'
     ? 1
-    : Math.max(
-        input.instrument.minLeverage,
-        Math.min(requestedLev, input.config.maxLeverage, input.instrument.maxLeverage)
-      );
+    : input.manualConfirmed
+      ? Math.max(input.instrument.minLeverage, Math.min(requestedLev, input.instrument.maxLeverage))
+      : Math.max(
+          input.instrument.minLeverage,
+          Math.min(requestedLev, input.config.maxLeverage, input.instrument.maxLeverage)
+        );
 
   // Margin allocation: enforce aggregate Bot Capital Cap across all open positions (1 or 10 trades never exceed effectiveCapitalUsd)
   const walletAvailNum = Math.max(0, Number(input.availableBalance) || 0);

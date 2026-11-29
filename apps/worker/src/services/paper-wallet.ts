@@ -46,7 +46,7 @@ export async function atomicDebitPaperBalance(
   const res = await db
     .prepare(
       `UPDATE bot_configs
-       SET paper_balance = printf('%.2f', MAX(0, CAST(paper_balance AS REAL) - ?)),
+       SET paper_balance = printf('%.4f', MAX(0, CAST(paper_balance AS REAL) - ?)),
            updated_at = datetime('now')
        WHERE user_id = ? AND CAST(paper_balance AS REAL) >= ? - 0.01`
     )
@@ -75,7 +75,7 @@ export async function atomicCreditPaperBalance(
     await db
       .prepare(
         `UPDATE bot_configs
-         SET paper_balance = printf('%.2f', MAX(0, CAST(paper_balance AS REAL) + ?)),
+         SET paper_balance = printf('%.4f', MAX(0, CAST(paper_balance AS REAL) + ?)),
              updated_at = datetime('now')
          WHERE user_id = ?`
       )

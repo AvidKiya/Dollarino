@@ -4,6 +4,7 @@ export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   SESSION_JWT_SECRET?: string;
   MASTER_ENCRYPTION_KEY?: string;
+  ADMIN_BOOTSTRAP_SECRET?: string;
   OWNER_TELEGRAM_ID?: string;
   DEFAULT_SIGNAL_CHANNEL?: string;
   TELEGRAM_BOT_TOKEN?: string;

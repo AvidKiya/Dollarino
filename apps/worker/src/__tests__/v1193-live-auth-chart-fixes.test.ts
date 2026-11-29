@@ -12,6 +12,7 @@ import type { Env } from '../env.js';
 import worker from '../index.js';
 import { encryptVaultJson } from '../crypto.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 let mf: Miniflare;
 let db: D1Database;
@@ -47,7 +48,7 @@ describe('V11.9.3 End-to-End Verification: Auth Origin, No Synthetic Candles, Hy
     const files = fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = fs.readFileSync(path.join(migDir, f), 'utf8');
-      for (const stmt of sql.split(/;\s*(?:\r?\n|$)/).map((s) => s.trim()).filter(Boolean)) {
+      for (const stmt of splitSqlStatements(sql)) {
         await db.prepare(stmt).run();
       }
     }

@@ -527,12 +527,12 @@ export function SniperWorkbench({
       className="panel-glass rounded-3xl p-4 sm:p-6 border border-amber-500/25 relative overflow-hidden space-y-5"
     >
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b hairline pb-4">
-        <div className="flex items-center gap-3.5 min-w-0">
+      <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b hairline pb-4">
+        <div className="flex items-start gap-3.5 min-w-0 flex-1">
           <div className="w-11 h-11 rounded-2xl bg-amber-500/12 text-amber-500 flex items-center justify-center shrink-0">
             <Rocket className="w-6 h-6" />
           </div>
-          <div className="min-w-0 space-y-1">
+          <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-display font-bold text-base sm:text-lg text-main">
                 {isFa ? 'شکارچی حرفه‌ای ارزهای جدید و میم‌کوین‌های زیر ۵ دقیقه' : 'Ultra-Fast 5m Degen & Listing Sniper'}
@@ -560,7 +560,7 @@ export function SniperWorkbench({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto lg:max-w-[440px] lg:justify-end">
           <button
             type="button"
             onClick={() => setAutoRefresh((v) => !v)}

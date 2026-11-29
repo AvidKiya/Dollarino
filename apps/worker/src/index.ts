@@ -133,26 +133,33 @@ app.use('/api/*', async (c, next) => {
     await next();
     return;
   }
-  // Allow owners & admins to bypass maintenance lock
+  // Allow active (non-revoked, current token_version) owners & admins to bypass maintenance lock
   const customHeader = c.req.header('X-Dollarino-Token');
   const authHeader = c.req.header('Authorization');
   const cookieToken = getCookie(c, 'dollarino_session');
   const token = customHeader || (authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : cookieToken);
   if (token) {
     const payload = await verifyJwt(token, c.env.SESSION_JWT_SECRET).catch(() => null);
-    const role = typeof payload?.role === 'string' ? payload.role : '';
-    if (payload && typeof payload.sub === 'string' && (role === 'owner' || role === 'admin')) {
-      await next();
-      return;
-    }
     if (payload && typeof payload.sub === 'string') {
-      const row = await c.env.DB.prepare(`SELECT role FROM users WHERE id = ? LIMIT 1`)
-        .bind(payload.sub)
-        .first<{ role: string }>()
-        .catch(() => null);
-      if (row && (row.role === 'owner' || row.role === 'admin')) {
-        await next();
-        return;
+      const jti = typeof payload.jti === 'string' ? payload.jti : '';
+      const revoked = jti
+        ? await c.env.DB.prepare(`SELECT 1 as ok FROM revoked_tokens WHERE jti = ? LIMIT 1`)
+            .bind(jti)
+            .first<{ ok: number }>()
+            .catch(() => null)
+        : null;
+      if (!revoked) {
+        const row = await c.env.DB.prepare(
+          `SELECT role, COALESCE(token_version, 1) AS token_version FROM users WHERE id = ? LIMIT 1`
+        )
+          .bind(payload.sub)
+          .first<{ role: string; token_version: number }>()
+          .catch(() => null);
+        const tvMatch = typeof payload.tok_ver !== 'number' || payload.tok_ver === Number(row?.token_version ?? 1);
+        if (row && tvMatch && (row.role === 'owner' || row.role === 'admin')) {
+          await next();
+          return;
+        }
       }
     }
   }
@@ -234,6 +241,7 @@ app.get('/api/health', (c) => {
     ok: true,
     platform: 'Dollarino (دلارینو)',
     version: DOLLARINO_VERSION,
+    release: `V${DOLLARINO_VERSION}`,
     assetVersion: DOLLARINO_ASSET_VERSION,
     buildSurface: 'worker',
     openSource: false,

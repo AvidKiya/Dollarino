@@ -55,6 +55,7 @@ export interface AssistantChatResult {
   provider: AIProviderId;
   modelName: string;
   usedVision: boolean;
+  isFallback?: boolean;
   visionFallbackNotice?: string;
   setup: ExtractedChartSetup | null;
 }
@@ -208,8 +209,8 @@ export async function listSelectableAIModels(
     seenIds.add('dollarino-live-ai');
     models.push({
       id: 'dollarino-live-ai',
-      label: 'هوش مصنوعی زنده دلارینو (Quant + Live Market)',
-      provider: 'deepseek',
+      label: 'هوش مصنوعی زنده دلارینو (Built-in Quant AI)',
+      provider: 'builtin',
       model: 'dollarino-live-quant-v1',
       source: 'PLATFORM',
       supportsVision: false,
@@ -933,6 +934,7 @@ async function executeAIWithFailover(
   provider: AIProviderId;
   modelName: string;
   usedVision: boolean;
+  isFallback?: boolean;
   visionFallbackNotice?: string;
 }> {
   const { models } = await listSelectableAIModels(env, params.userId);
@@ -1040,10 +1042,11 @@ async function executeAIWithFailover(
   return {
     rawReply: fallbackReply,
     modelId: 'dollarino-live-ai',
-    modelLabel: 'هوش مصنوعی زنده دلارینو',
-    provider: 'deepseek',
+    modelLabel: 'هوش مصنوعی زنده دلارینو (Built-in Fallback)',
+    provider: 'builtin',
     modelName: 'dollarino-live-quant-v1',
     usedVision: false,
+    isFallback: true,
     visionFallbackNotice,
   };
 }
@@ -1255,6 +1258,7 @@ export async function runDedicatedAIChat(
     provider: outcome.provider,
     modelName: outcome.modelName,
     usedVision: outcome.usedVision,
+    isFallback: outcome.isFallback ?? false,
     visionFallbackNotice: outcome.visionFallbackNotice,
     setup,
   };
@@ -1304,6 +1308,7 @@ export async function runPublicGuestAIChat(
     provider: outcome.provider,
     modelName: outcome.modelName,
     usedVision: outcome.usedVision,
+    isFallback: outcome.isFallback ?? false,
     visionFallbackNotice: outcome.visionFallbackNotice,
     setup,
   };

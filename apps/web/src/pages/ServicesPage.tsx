@@ -55,6 +55,7 @@ import { pushFloatingToast } from '../lib/toast';
 import { LiveVerificationPanel } from '../components/LiveVerificationModal';
 import type { Lang } from '../lib/i18n';
 import type { AuthUserInfo, DashboardPayload, NavTab } from '../lib/types';
+import { APP_VERSION } from '../lib/version';
 import type { LookId } from '../components/AppearanceModal';
 import type { UiMode } from '../components/Layout';
 
@@ -1936,15 +1937,15 @@ export function ServicesPage({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xs sm:text-sm font-extrabold text-main">{isFa ? 'اکستنشن مرورگر (Chrome · Firefox · Edge)' : 'Browser Extension (Chrome · Firefox · Edge)'}</span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-[#1652F0]/15 text-[#1652F0] dark:text-[#60A5FA]">V11.9.1</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-[#1652F0]/15 text-[#1652F0] dark:text-[#60A5FA]">V{APP_VERSION}</span>
                 </div>
-                <span className="text-[11px] text-dim block">{isFa ? 'حالت ساده V11.9.1 + ورود/ثبت‌نام + ۵ موتور همزمان و تراز ۵ بخش' : 'V11.9.1 Simple Mode + Login/Register + 5 Engines & 5-Mode Ledger'}</span>
+                <span className="text-[11px] text-dim block">{isFa ? `حالت ساده V${APP_VERSION} + ورود/ثبت‌نام + ۵ موتور همزمان و تراز ۵ بخش` : `V${APP_VERSION} Simple Mode + Login/Register + 5 Engines & 5-Mode Ledger`}</span>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <a
                 href="/downloads/dollarino-extension.zip"
-                download="dollarino-extension-chrome-v11.9.1.zip"
+                download={`dollarino-extension-chrome-v${APP_VERSION}.zip`}
                 className="btn-cobalt px-3 py-1.5 rounded-xl text-[11px] font-black inline-flex items-center gap-1"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -1952,7 +1953,7 @@ export function ServicesPage({
               </a>
               <a
                 href="/downloads/dollarino-extension-firefox.zip"
-                download="dollarino-extension-firefox-v11.9.1.zip"
+                download={`dollarino-extension-firefox-v${APP_VERSION}.zip`}
                 className="surface-soft border hairline px-3 py-1.5 rounded-xl text-[11px] font-black text-main hover:border-[#1652F0]/40 inline-flex items-center gap-1"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -1960,7 +1961,7 @@ export function ServicesPage({
               </a>
               <a
                 href="/downloads/dollarino-extension-edge.zip"
-                download="dollarino-extension-edge-v11.9.1.zip"
+                download={`dollarino-extension-edge-v${APP_VERSION}.zip`}
                 className="surface-soft border hairline px-3 py-1.5 rounded-xl text-[11px] font-black text-main hover:border-[#1652F0]/40 inline-flex items-center gap-1"
               >
                 <Download className="w-3.5 h-3.5" />

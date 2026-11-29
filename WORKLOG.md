@@ -38,13 +38,16 @@
 | مورد | وضعیت |
 |---|---|
 | CI روی `main` | ✅ هر دو ورک‌فلو سبز |
-| مهاجرت‌های D1 | ✅ ۵۸/۵۸ تا `0058` (روی پروداکشن اعمال شد) |
-| تست‌ها | ✅ 17/17 core · 179/179 worker (۲۹ سوئیت) |
+| مهاجرت‌های D1 | ⏳ ۵۹/۵۹ تا `0059` **محلی** — روی پروداکشن تا مرج PR #18 روی `0058` است |
+| تست‌ها | ✅ 19/19 core · 182/182 worker (۳۸ سوئیت) |
 | Typecheck | ✅ ۰ خطا |
-| گارد نسخه | ✅ `11.7.2` روی ۷ سطح |
+| گارد نسخه | ✅ `11.7.2` روی **۱۴** سطح |
+| آسیب‌پذیری Production | ✅ `npm audit --omit=dev` → **۰** |
+| آسیب‌پذیری devDependencies | ⚠️ ۱۳ مورد (۲ critical) — همه در `devDependencies`، نیازمند ارتقای major (`vitest 4`/`vite 8`/`wrangler 4`) |
 | APK اندروید | ✅ ساخته می‌شود (unsigned release) |
 | Secret لو‌رفته در کد | ✅ هیچ‌کدام |
 | توکن `cfut_…` که در چت گذاشته شد | ⚠️ **هنوز باطل نشده — اقدام کاربر لازم است** |
+| `ADMIN_BOOTSTRAP_SECRET` (جدید در `0059`) | ⚠️ **باید در Secrets ست شود (≥۱۶ کاراکتر)** وگرنه bootstrap مالک کار نمی‌کند |
 
 ---
 
@@ -105,6 +108,24 @@
 - **فایل‌ها:** `WORKLOG.md` (جدید).
 - **وضعیت:** ✅ روی شاخهٔ `arena/dbcebfb2-dollarino`.
 - **امنیت:** فقط گزارش؛ بدون هیچ Secret یا دادهٔ کاربر.
+
+### 2026-11-29 — همگام‌سازی بستهٔ QA-002 (رفع ۱۴ یافتهٔ امنیتی) + گزارش `npm audit`
+- **منبع:** `Dollarino-V11.7.2-Complete-Audited-QA002.zip` (ساخته‌شده ۲۰۲۶-۱۱-۲۹ ۰۱:۰۸ UTC، ۱۰.۷ MB) + `QA-002-RESPONSE.md` و `DEV-WORKLOG.md` از همان پوشه.
+- **محتوا:** رفع ۱۴ یافتهٔ ممیزی QA-001 (`D01`–`D14`) و مهاجرت تازهٔ **`0059_qa_fixes_security_and_integrity.sql`**.
+- **فایل‌های درایو که اعمال شد:** کل snapshot (۶۵۱ فایل) به‌جز موارد زیر.
+- **باگ واقعی در بسته پیدا و رفع شد (تکرار مشکل قبلی):** بسته دوباره stub شبکه را از `pine-v6-supercharts.test.ts` حذف کرده بود ⇒ دو تست به Binance/Bybit واقعی وصل می‌شدند. نسخهٔ stubدار (assertionهای دست‌نخورده) بازگردانده شد و `splitSqlStatements` به helper مشترک جدید بسته (`__tests__/helpers/split-sql.ts`) منتقل شد.
+- **فایل‌های مخزن که بازگردانده شدند** (بسته نسخهٔ قدیمی/شکسته دارد): `.github/workflows/deploy.yml`، `.github/workflows/android-apk.yml`، `scripts/cf-step.sh`، `scripts/run-tests.mjs`، `vitest.config.base.mts`، `apps/worker/vitest.config.mts`، `packages/core/vitest.config.mts`، `apps/worker/package.json`، `wrangler.toml`، `proguard-rules.pro`، `DollarinoWebViewClient.java`، `apps/android/README.md`.
+  - **حادثهٔ ثبت‌شده:** در جریان این کار `deploy.yml` لحظه‌ای با نسخهٔ بسته overwrite شد؛ بلافاصله با `git checkout` بازگردانده شد (بدون کامیت، بدون اثر).
+  - **حادثهٔ ثبت‌شده:** پوشهٔ `/tmp/keep` بین نوبت‌ها پاک شد؛ فایل‌های حساس از `origin/main` بازیابی و با grep تأیید شدند (`cf-step`×۵، `summarize_failure`×۲، `minWorkers/minForks`×۳، `PublicAssetsPathHandler`×۳، `KeysDownloader`×۳، `OWNER_TELEGRAM_ID`×۱).
+- **تست:** اجرای کامل اول یک شکست ناپایدار داد (`v11-upgrade.test.ts` → `expected 500 to be 200`). بررسی شد: تکی پاس، کل سوئیت ۳۸/۳۸ پاس، و `run-tests.mjs` دو بار متوالی ۱۸۲/۱۸۲ ⇒ ناپایداری زمان‌بندی، نه رگرسیون. هیچ تستی skip یا حذف نشد.
+- **بررسی‌های لوکال:** typecheck ۰ خطا · 19/19 core + 182/182 worker · build + `version:check` **۱۴/۱۴** سطح `11.7.2` · `wrangler --dry-run` · D1 **۵۹/۵۹** تا `0059`.
+- **گزارش امنیتی `npm audit`:**
+  - `npm audit --omit=dev` → **`found 0 vulnerabilities`**.
+  - `npm audit` (شامل dev) → **۱۳ مورد** (۲ critical، ۸ high، ۳ moderate): `vitest`/`@vitest/mocker`/`tinypool` (critical)، `vite`/`vite-node`/`esbuild`، `wrangler`→`miniflare`→`undici`/`ws`/`sharp`، `zod@3.22.3`.
+  - **اثبات ایزوله بودن با lockfile:** `node_modules/zod dev=True`، `node_modules/sharp dev=True`؛ `vitest`/`wrangler`/`miniflare` هم در `devDependencies` تعریف شده‌اند ⇒ **وارد باندل Worker/Pages نمی‌شوند**.
+  - **ریسک باقی‌مانده:** فقط زنجیرهٔ ابزار توسعه/CI. ارتقا نیازمند major است (`vitest 4`، `vite 8`، `wrangler 4`) و در پنجرهٔ جداگانه با اجرای کامل تست انجام می‌شود.
+- **وضعیت:** ⏳ روی شاخهٔ `arena/dbcebfb2-dollarino` (PR #18).
+- **امنیت:** این بسته خودش یک دور سخت‌سازی است (قفل نقش مالک با تریگر، `revoked_tokens`/`jti`، الزام رمز فعلی در تغییر رمز، ورودی معتبر سفارش، ایزوله‌سازی دمو/واقعی، `provider: 'builtin'` برای AI بدون کلید). **اقدام لازم پیش از دیپلوی: `ADMIN_BOOTSTRAP_SECRET` در Secrets.**
 
 ---
 

@@ -1,6 +1,7 @@
 import { resolveEngineDisplayLabel } from '@dollarino/core';
 import type { FuturesBalance } from '../exchanges/base.js';
 import type { InlineKeyboardButton, ReplyKeyboardButton } from './client.js';
+import { DOLLARINO_VERSION } from '../version.js';
 
 export const OFFICIAL_CHANNEL_HANDLE = '';
 export const OFFICIAL_BOT_HANDLE = '';
@@ -72,16 +73,16 @@ export function welcomeMessage(firstName: string, uiMode: 'simple' | 'pro' = 'si
   const cleanWeb = webAppUrl.replace(/\/$/, '') || 'https://dollarino.pages.dev';
   const modeSummary =
     uiMode === 'simple'
-      ? `🌱 **حالت ساده فعال است (همگام با نسخه V11.9.1 سایت):** محیطی تمیز و بدون شلوغی برای کنترل ۱-کلیکی ربات، سوئیچ دمو/واقعی، ۵ موتور همزمان، تراز ۵ بخش و اسنایپر.`
-      : `⚡ **حالت حرفه‌ای (Quant Pro V11.9.1) فعال است:** رادار زنده DexScreener + خرید مستقیم، کپی‌ترید هوشمند و سبد نهنگ‌ها، دُرنا V1، کارت‌های سود ۱۶:۹ و ۹:۱۶، ۲۵+ آلرت TradingView و اکستنشن کروم/فایرفاکس/اج.`;
+      ? `🌱 **حالت ساده فعال است (همگام با نسخه V${DOLLARINO_VERSION} سایت):** محیطی تمیز و بدون شلوغی برای کنترل ۱-کلیکی ربات، سوئیچ دمو/واقعی، ۵ موتور همزمان، تراز ۵ بخش و اسنایپر.`
+      : `⚡ **حالت حرفه‌ای (Quant Pro V${DOLLARINO_VERSION}) فعال است:** رادار زنده DexScreener + خرید مستقیم، کپی‌ترید هوشمند و سبد نهنگ‌ها، دُرنا V1، کارت‌های سود ۱۶:۹ و ۹:۱۶، ۲۵+ آلرت TradingView و اکستنشن کروم/فایرفاکس/اج.`;
   return (
-    `🚀 به **دلارینو V11.9.1** خوش آمدید، ${firstName || 'دوست عزیز'}!\n\n` +
+    `🚀 به **دلارینو V${DOLLARINO_VERSION}** خوش آمدید، ${firstName || 'دوست عزیز'}!\n\n` +
     `${modeSummary}\n\n` +
     `✨ **امکانات نسخه جدید حساب شما:**\n` +
     `• 🎛 **۵ موتور ترید همزمان** (پیش‌فرض خاموش برای ایمنی سرمایه)\n` +
     `• 📊 **تراز یکپارچه ۵ بخش** (فیوچرز · اسپات · DEX · اسنایپر · کپی‌ترید)\n` +
     `• 🧪 **دمو قابل تنظیم ($50–$10M)** یا **Trust Wallet غیرامانی** (۳ برد اول ۰٪، سپس ۳٪ از سود خالص)\n` +
-    `• 🧩 **اکستنشن کروم، فایرفاکس و اج V11.9.1** + **کپی‌ترید و اسنایپر زیر ۵ دقیقه**\n\n` +
+    `• 🧩 **اکستنشن کروم، فایرفاکس و اج V${DOLLARINO_VERSION}** + **کپی‌ترید و اسنایپر زیر ۵ دقیقه**\n\n` +
     `🌐 وب‌سایت رسمی: ${cleanWeb}\n` +
     `${CREATOR_ATTRIBUTION_FA}`
   );
@@ -298,7 +299,7 @@ export function formatSimpleSiteDashboard(p: SimpleSiteDashboardInput): string {
     : '';
 
   return (
-    `🌱 **پنل ساده دلارینو (V11.9.1 · همگام با سایت)**\n` +
+    `🌱 **پنل ساده دلارینو (V${DOLLARINO_VERSION} · همگام با سایت)**\n` +
     `━━━━━━━━━━━━━━\n` +
     `${statusLine}  |  ${accountLine}\n` +
     `💵 **موجودی:** \`$${p.balanceUsd.toLocaleString('en-US', { minimumFractionDigits: p.balanceUsd < 100 ? 2 : 0, maximumFractionDigits: 2 })}\` (≈ **${formatToman(p.balanceUsd, p.tomanRate)} تومان**)\n` +

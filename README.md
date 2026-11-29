@@ -132,15 +132,16 @@ npx wrangler dev --local
 
 جزئیات کامل در `DEPLOY-CLOUDFLARE.md` قرار دارد؛ خلاصه گام‌ها:
 
-1. ریپازیتوری را در GitHub قرار دهید و دیتابیس D1 بسازید (و `database_id` را در `wrangler.toml` تنظیم کنید؛ شامل مایگریشن‌های `0001` تا `0018`):
+1. ریپازیتوری را در GitHub قرار دهید و دیتابیس D1 بسازید (و `database_id` را در `wrangler.toml` تنظیم کنید؛ شامل مایگریشن‌های `0001` تا `0059`):
    ```bash
    npx wrangler d1 create dollarino-db
    npx wrangler d1 migrations apply dollarino-db --remote
    ```
-2. کلیدهای امنیتی رمزنگاری AES-256، JWT، تلگرام و هوش مصنوعی Hilinkup را در Cloudflare Secrets ثبت کنید:
+2. کلیدهای امنیتی رمزنگاری AES-256، JWT، تلگرام، هوش مصنوعی و راه‌اندازی مالک (`ADMIN_BOOTSTRAP_SECRET`) را در Cloudflare Secrets (یا در `.dev.vars` برای تست محلی) ثبت کنید:
    ```bash
    openssl rand -base64 32 | npx wrangler secret put MASTER_ENCRYPTION_KEY
    openssl rand -hex 32 | npx wrangler secret put SESSION_JWT_SECRET
+   openssl rand -hex 32 | npx wrangler secret put ADMIN_BOOTSTRAP_SECRET
    npx wrangler secret put TELEGRAM_BOT_TOKEN
    npx wrangler secret put HILINKUP_API_KEY
    ```
@@ -148,6 +149,6 @@ npx wrangler dev --local
    ```bash
    npm run build && npx wrangler deploy
    ```
-4. اولین کاربری که ثبت‌نام می‌کند نقش مالک (`owner`) می‌گیرد و می‌تواند از تب **مدیریت** مدل‌های **هوش مصنوعی دلارینو**، تعرفه پلن‌ها، تریدرهای کپی‌ترید، پشتیبانی آنلاین و واریزی‌ها را مدیریت کند.
+4. **راه‌اندازی امن حساب مالک (`owner`):** ثبت‌نام عمومی (`/api/auth/register`) همیشه با نقش `user` ایجاد می‌شود. برای راه‌اندازی مالک اولیه در نصب تازه، از دستور CLI / مدیر سیستم برای ایجاد توکن یک‌بارمصرف (`owner_bootstrap_tokens`) یا از `ADMIN_BOOTSTRAP_SECRET` در مسیر `POST /api/auth/bootstrap-owner` استفاده کرده و سپس بلافاصله نام کاربری، رمز عبور قوی (حداقل ۱۰ کاراکتر) و تایید دوعاملی Google Authenticator (`2FA`) را در `POST /api/auth/complete-admin-setup` نهایی کنید. پس از تکمیل راه‌اندازی اولیه، می‌توانید از تب **مدیریت** مدل‌های **هوش مصنوعی دلارینو**، تریدرهای کپی‌ترید، پشتیبانی آنلاین و گزارش‌های مالی را مدیریت کنید.
 
 > ⚠️ **هشدار امنیتی:** هرگز کلیدهای API هوش مصنوعی، توکن ربات تلگرام (`TELEGRAM_BOT_TOKEN`) یا کلیدهای صرافی را داخل Git قرار ندهید؛ همیشه از Cloudflare Secrets یا بخش رمزنگاری‌شده پنل استفاده کنید.

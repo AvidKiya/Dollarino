@@ -10,6 +10,7 @@ import type { Env } from '../env.js';
 import worker from '../index.js';
 import { computeUnifiedPortfolioAccounting } from '../services/portfolio-accounting.js';
 import { invalidateRuntimeSnapshot } from '../services/d1-cache.js';
+import { splitSqlStatements } from './helpers/split-sql.js';
 
 let mf: Miniflare;
 let db: D1Database;
@@ -96,7 +97,7 @@ describe('Dollarino V11.9.4 Overhaul Verification Suite', () => {
     const files = fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = fs.readFileSync(path.join(migDir, f), 'utf8');
-      for (const stmt of sql.split(/;\s*(?:\r?\n|$)/).map((s) => s.trim()).filter(Boolean)) {
+      for (const stmt of splitSqlStatements(sql)) {
         await db.prepare(stmt).run();
       }
     }

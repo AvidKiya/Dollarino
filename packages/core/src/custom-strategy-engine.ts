@@ -3431,6 +3431,140 @@ function collectMutatedVars(stmts: PineStatement[], out = new Set<string>()): Se
   return out;
 }
 
+function validateCodeSyntaxStructure(code: string, language: 'pine' | 'python'): string[] {
+  const errs: string[] = [];
+  const lines = code.split(/\r?\n/);
+  const stack: Array<{ ch: string; line: number }> = [];
+  const matchOpen: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+  let tripleQuote: string | null = null;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx]!;
+    const lineNo = idx + 1;
+    let quote: string | null = null;
+
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      if (tripleQuote) {
+        if (raw.slice(i, i + 3) === tripleQuote) {
+          tripleQuote = null;
+          i += 2;
+        }
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (language === 'pine' && ch === '/' && raw[i + 1] === '/') break;
+      if (language === 'python' && ch === '#') break;
+      if (language === 'python' && (raw.slice(i, i + 3) === '"""' || raw.slice(i, i + 3) === "'''")) {
+        tripleQuote = raw.slice(i, i + 3);
+        i += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') {
+        stack.push({ ch, line: lineNo });
+      } else if (ch === ')' || ch === ']' || ch === '}') {
+        const expected = matchOpen[ch]!;
+        const top = stack.pop();
+        if (!top || top.ch !== expected) {
+          errs.push(`Line ${lineNo}: Unexpected '${ch}'`);
+          return errs;
+        }
+      }
+    }
+    if (quote) {
+      errs.push(`Line ${lineNo}: Unclosed string literal`);
+      return errs;
+    }
+  }
+  if (tripleQuote) {
+    errs.push('Unclosed multi-line string literal');
+  }
+  if (stack.length > 0) {
+    const unclosed = stack[stack.length - 1]!;
+    errs.push(`Line ${unclosed.line}: Unclosed '${unclosed.ch}'`);
+  }
+  return errs;
+}
+
+function validateExprSyntax(exprRaw: string, language: 'pine' | 'python'): string | null {
+  const expr = exprRaw.trim();
+  if (!expr) return 'Empty expression';
+
+  // Strip string literals safely so content inside quotes isn't misread
+  let stripped = '';
+  let quote: string | null = null;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!;
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        stripped += ' __STR__ ';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    stripped += ch;
+  }
+  if (quote) return 'Unclosed string literal';
+
+  if (/[@$`\\;]/.test(stripped)) return 'Unexpected character in expression';
+  if (/[+\-*/%=<>!&|?,.:]$/.test(stripped.trim()) && !/\+\+|--$/.test(stripped.trim())) {
+    return 'Incomplete trailing operator in expression';
+  }
+
+  // Reject consecutive bare words not joined by operators/keywords (catches prose like "not valid pine syntax")
+  const allowedWordJoiners = new Set(
+    language === 'python'
+      ? ['and', 'or', 'not', 'in', 'is', 'if', 'else', 'for', 'as', 'lambda', 'not in', 'is not']
+      : ['and', 'or', 'not']
+  );
+  // Collapse contents inside (...) and [...] while attaching call/index markers to the preceding identifier
+  let top = '';
+  let depth = 0;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i]!;
+    if (ch === '(' || ch === '[') {
+      if (depth === 0) top += ch === '(' ? '__CALL__' : '__IDX__';
+      depth++;
+      continue;
+    }
+    if (ch === ')' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth === 0) top += ch;
+  }
+  const tokens = top.trim().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const a = tokens[i]!;
+    const b = tokens[i + 1]!;
+    const aIsIdent = /^[A-Za-z0-9_.]+$/.test(a) && !allowedWordJoiners.has(a);
+    const bIsIdent = /^[A-Za-z0-9_.]+$/.test(b) && !allowedWordJoiners.has(b);
+    if (aIsIdent && bIsIdent) {
+      return `Unexpected token '${b}' after '${a}'`;
+    }
+  }
+  return null;
+}
+
 export function evaluatePineStrategy(
   code: string,
   candles: Candle[],
@@ -3457,6 +3591,24 @@ export function evaluatePineStrategy(
       title,
       overlay,
       errors: ['Pine Script code cannot be empty.'],
+      warnings: [],
+      signals: [],
+      plots: [],
+      markers: [],
+      latestSignal: null,
+    };
+  }
+
+  const structErrs = validateCodeSyntaxStructure(code, 'pine');
+  if (structErrs.length) {
+    return {
+      valid: false,
+      language: 'pine',
+      pineVersion: env.pineVersion,
+      scriptKind: env.scriptKind,
+      title,
+      overlay,
+      errors: structErrs,
       warnings: [],
       signals: [],
       plots: [],
@@ -4179,6 +4331,11 @@ export function evaluatePineStrategy(
     // Variable assignment (vectorized — supports Pine v5/v6 typed syntax including generics and arrays)
     const assignMatch = trimmed.match(/^(?:(?:var|varip|series|simple|const|[A-Za-z_][A-Za-z0-9_.<>[\],\s]*?)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(.+)$/);
     if (assignMatch) {
+      const exprErr = validateExprSyntax(assignMatch[2]!, 'pine');
+      if (exprErr) {
+        errors.push(`Line ${stmt.lineNo}: ${exprErr}`);
+        return;
+      }
       try {
         env.vars.set(assignMatch[1]!, evalExpr(assignMatch[2]!, env));
       } catch (err) {
@@ -4187,12 +4344,17 @@ export function evaluatePineStrategy(
       return;
     }
 
-    // Expression-only statement (e.g. table.cell)
-    try {
-      evalExpr(trimmed, env);
-    } catch {
-      // safe ignore non-critical top-level directives
+    // Valid standalone call expression (e.g. table.cell(...), log.info(...), alert(...))
+    if (/^[A-Za-z_][A-Za-z0-9_.]*(?:<[^>()]+>)?\([\s\S]*\)$/.test(trimmed)) {
+      try {
+        evalExpr(trimmed, env);
+      } catch (err) {
+        errors.push(`Line ${stmt.lineNo}: ${err instanceof Error ? err.message : 'Expression error'}`);
+      }
+      return;
     }
+
+    errors.push(`Line ${stmt.lineNo}: Syntax error or unrecognized statement '${trimmed.slice(0, 48)}'`);
   };
 
   for (const s of stmts) execTopStmt(s);
@@ -4270,22 +4432,70 @@ export function evaluatePythonStrategy(
     };
   }
 
+  const structErrs = validateCodeSyntaxStructure(code, 'python');
+  if (structErrs.length) {
+    return {
+      valid: false,
+      language: 'python',
+      title,
+      overlay: true,
+      errors: structErrs,
+      warnings: [],
+      signals: [],
+      plots: [],
+      markers: [],
+      latestSignal: null,
+    };
+  }
+
   const lines = code.split(/\r?\n/);
   const palette = ['#2b74ff', '#10d9a3', '#e8c15a', '#38e1ff', '#a855f7'];
   const autoPlotKeys: Array<{ key: string; label: string }> = [];
+
+  const stripPyComment = (line: string): string => {
+    let q: string | null = null;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!;
+      if (q) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === q) q = null;
+      } else {
+        if (ch === '"' || ch === "'") q = ch;
+        else if (ch === '#') return line.slice(0, i);
+      }
+    }
+    return line;
+  };
 
   for (let ln = 0; ln < lines.length; ln++) {
     const raw = lines[ln]!;
     const commentMatch = raw.match(/#\s*title:\s*(.+)$/i);
     if (commentMatch?.[1]) title = commentMatch[1].trim();
-    const cleaned = raw.replace(/#.*$/, '').trim();
+    const cleaned = stripPyComment(raw).trim();
     if (!cleaned) continue;
     if (
       cleaned.startsWith('import ') ||
       cleaned.startsWith('from ') ||
       cleaned.startsWith('def ') ||
-      cleaned.startsWith('return ') ||
-      cleaned === 'pass'
+      cleaned.startsWith('class ') ||
+      cleaned.startsWith('if ') ||
+      cleaned.startsWith('elif ') ||
+      cleaned === 'else:' ||
+      cleaned.startsWith('for ') ||
+      cleaned.startsWith('while ') ||
+      cleaned === 'try:' ||
+      cleaned.startsWith('except') ||
+      cleaned === 'finally:' ||
+      cleaned.startsWith('with ') ||
+      cleaned.startsWith('return') ||
+      cleaned === 'pass' ||
+      cleaned === 'break' ||
+      cleaned === 'continue' ||
+      cleaned.startsWith('raise ') ||
+      cleaned.startsWith('assert ')
     ) {
       continue;
     }
@@ -4340,6 +4550,11 @@ export function evaluatePythonStrategy(
     if (dfAssign || varAssign) {
       const target = (dfAssign ? dfAssign[1] : varAssign![1])!;
       const rhs = (dfAssign ? dfAssign[2] : varAssign![2])!;
+      const exprErr = validateExprSyntax(rhs, 'python');
+      if (exprErr) {
+        errors.push(`Line ${ln + 1}: ${exprErr}`);
+        continue;
+      }
       try {
         const val = evalExpr(rhs, env);
         env.vars.set(target, val);
@@ -4361,7 +4576,14 @@ export function evaluatePythonStrategy(
       } catch (err) {
         errors.push(`Line ${ln + 1}: ${err instanceof Error ? err.message : 'Syntax error'}`);
       }
+      continue;
     }
+
+    if (/^[A-Za-z_][A-Za-z0-9_.]*\([\s\S]*\)$/.test(cleaned)) {
+      continue;
+    }
+
+    errors.push(`Line ${ln + 1}: Syntax error or unsupported statement '${cleaned.slice(0, 48)}'`);
   }
 
   if (env.plots.length === 0 && autoPlotKeys.length > 0) {

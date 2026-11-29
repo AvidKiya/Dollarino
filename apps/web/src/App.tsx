@@ -1395,6 +1395,7 @@ export function App() {
           open={academyOpen}
           lang={lang}
           user={user}
+          initialExecMode={dashboard.config.trade_execution_mode === 'AUTO' ? 'AUTO' : 'MANUAL_CONFIRM'}
           onClose={() => setAcademyOpen(false)}
           onDone={loadSessionAndDashboard}
         />
