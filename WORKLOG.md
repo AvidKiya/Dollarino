@@ -168,6 +168,15 @@
 - **وضعیت:** ✅ کامیت `b899619` — PR #19 سبز (`MERGEABLE`/`CLEAN`).
 - **امنیت:** بدون تغییر سطح دسترسی؛ فقط ایزوله‌سازی محیط تست.
 
+### 2026-11-29 — مرج PR #19 و دیپلوی پروداکشن با زنجیرهٔ ابزار جدید
+- **درخواست:** «Please merge the pull request.»
+- **اقدام:** `gh pr merge 19 --merge` ⇒ `e860ae4` روی `main`.
+- **دیپلوی (`46298178089`):** ✅ success — همهٔ مراحل با **wrangler 4.169.1 + Node 22** روی رانر: Wrangler guard → **Apply D1 Migrations (Remote) ✅** → گیت ایمنی skip → Worker → Pages → **Smoke-test ✅**.
+- **APK (`46298178108`):** ✅ success — آرتیفکت `dollarino-android-apks` (۱۲٬۷۸۹٬۲۵۷ بایت).
+- **نکتهٔ مهم:** این اولین دیپلوی پروداکشن با `wrangler@4` است؛ دستورات `d1 migrations apply` / `deploy` / `pages deploy` بدون هیچ تغییری کار کردند (همان چیزی که dry-run پیش‌بینی کرده بود).
+- **وضعیت:** ✅ مرج و دیپلوی کامل.
+- **پیگیری:** همان موارد باز امنیتی (ADMIN_BOOTSTRAP_SECRET، توکن `cfut_…`، `KIYA Proxy`، چرخش رمز مالک).
+
 ---
 
 ## ۶) الگوی ثبت ردیف جدید (برای خودم)
