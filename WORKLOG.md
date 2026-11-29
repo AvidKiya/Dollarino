@@ -127,6 +127,22 @@
 - **وضعیت:** ⏳ روی شاخهٔ `arena/dbcebfb2-dollarino` (PR #18).
 - **امنیت:** این بسته خودش یک دور سخت‌سازی است (قفل نقش مالک با تریگر، `revoked_tokens`/`jti`، الزام رمز فعلی در تغییر رمز، ورودی معتبر سفارش، ایزوله‌سازی دمو/واقعی، `provider: 'builtin'` برای AI بدون کلید). **اقدام لازم پیش از دیپلوی: `ADMIN_BOOTSTRAP_SECRET` در Secrets.**
 
+### 2026-11-29 — حسابرسی اشتراک‌گذاری عمومی گوگل درایو
+- **درخواست:** لینک‌های دسترسی عمومی پروژه برای همکاران (تب QA و تب GitHub/Security) به اشتراک گذاشته شد.
+- **دسترسی‌های تأییدشده با API:** `01 — Dollarino Project`، `01 — Latest Version` و `02 — Previous Versions Archive` همه `anyoneWithLink / reader` با `allowFileDiscovery = false` (فقط با لینک، ایندکس‌پذیر نیست — درست).
+- **تأیید کنترل بحرانی:** پوشهٔ `TrustWalletBackup` **فقط `owner`** است ✅ (هیچ دسترسی عمومی ندارد).
+- **یافتهٔ نیازمند اقدام — `KIYA Proxy`:** پوشهٔ `1FTz3mn26TTEHBcob4jJ9Cs0UVFXXJgMG` هنوز `anyoneWithLink / reader` است و **برای همهٔ دنیا** در دسترس. محتوایش اسکن شد: `wrangler.toml` (placeholder `YOUR_D1_DATABASE_ID_HERE`)، `worker-kiya-proxy.js` (۵۱۶KB) — **هیچ Secret هاردکدی پیدا نشد** (`cfut_`/`ghp_`/`sk-`/`AIza`/PRIVATE KEY/توکن تلگرام = صفر مورد؛ همه از `env.IOT_DB`/`env.RELAY_IP`)، تنها نشت اطلاعاتی: نام relay پیش‌فرض. **پیشنهاد: بستن دسترسی عمومی چون ارتباطی به دلارینو ندارد.**
+- **حسابرسی محتوای عمومی (اسکن واقعی فایل‌ها):**
+  - `Dollarino-V11.7.2-Complete-Audited-QA002.zip`: فایل حساس صفر؛ فقط `.dev.vars.example` و `.env.example` (هر دو placeholder خالی). دو match الگوی secret = **false positive** (توکن تستی جعلی `777888999:AA_SUPER_SECRET_DB_BOT_TOKEN_V105` و دادهٔ base64 فونت در `card-assets.ts`).
+  - `Dollarino-Workspace-Project.zip` (بکاپ V11.5): `.dev.vars` واقعی / keystore / `.jks` / کلید خصوصی = **صفر**؛ توکن‌های `SESSION_JWT_SECRET`/`MASTER_ENCRYPTION_KEY` فقط داخل `__tests__` و جعلی.
+  - `Workspace-Uploads.zip` (۶ تصویر، بررسی بصری): ۴ اسکرین‌شات از سشن Arena (شامل URL سشن `arena.ai/agent/01a11423-…`، نام `AvidKiya/Admin`، آمار تست) + ۲ تصویر گرافیکی بی‌خطر (rocket/vault). **بدون کلید یا توکن.**
+- **⚠️ ریسک باقی‌مانده (مهم):** کد عمومی رمز پیش‌فرض مالک را مستند می‌کند (`admin` / `admin123` — در `AdminSecuritySetupGate.tsx`). مهاجرت `0059` فقط حساب seed **استفاده‌نشده** را حذف می‌کند (شرط: `username='admin'` **و** `must_change_credentials=1`). اگر مالک قدیمی هنوز رمز پیش‌فرض دارد و `must_change_credentials=0` است، حساب از پاکسازی جان سالم به‌در می‌برد.
+  - **کاهش ریسک موجود:** ورود مستقیم توکن نمی‌دهد؛ `must_change_credentials=1` ⇒ `403 ADMIN_CREDENTIAL_CHANGE_REQUIRED` به‌جز مسیرهای setup. ولی این محافظ به پرچم DB وابسته است، نه به یک کنترل ساختاری.
+  - **اقدام لازم:** از `AdminSecuritySetupGate` عبور کنید و ۲FA را فعال کنید؛ بعد از آن ورود بدون کد پویا ممکن نیست.
+- **اعتبارسنجی:** ریپوی GitHub (`AvidKiya/Dollarino`) از قبل **public** است (`private=false`) ⇒ ریسک افشای کد، ریسکِ **قبلی** است و از این اشتراک‌گذاری درایو ناشی نمی‌شود.
+- **وضعیت:** ✅ حسابرسی کامل — بدون تغییر فایل در مخزن.
+- **امنیت:** اقدامات پیشنهادی: (۱) بستن `anyoneWithLink` روی `KIYA Proxy` و پوشهٔ `Dollarino Workspace Backup`/`Workspace Archive` اگر لازم نیست عمومی باشند؛ (۲) چرخش رمز مالک + ۲FA؛ (۳) باطل‌کردن توکن `cfut_…`.
+
 ---
 
 ## ۶) الگوی ثبت ردیف جدید (برای خودم)
