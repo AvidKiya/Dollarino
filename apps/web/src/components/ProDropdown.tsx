@@ -196,7 +196,7 @@ export const SlidingSwitch: React.FC<SlidingSwitchProps> = ({
         e.stopPropagation();
         onChange?.(!checked);
       }}
-      className="inline-flex items-center focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 rounded-full disabled:opacity-50 cursor-pointer"
+      className="min-h-[28px] min-w-[44px] py-0.5 inline-flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 rounded-full disabled:opacity-50 cursor-pointer"
     >
       {trackBody}
     </button>

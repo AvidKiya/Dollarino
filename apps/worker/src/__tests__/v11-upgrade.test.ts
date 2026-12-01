@@ -341,6 +341,31 @@ describe('Dollarino V11.0 Upgrade Suite', () => {
     expect(fJson.botStarted).toBe(false);
     expect(fJson.activeEngine.isBotRunning).toBe(false);
 
+    // PT-05: MY_AI only joins a simultaneous selection once it is TRAINED — an untrained agent is
+    // recorded as requested-but-blocked (that invariant is tested in pt05-*). Train it here so this
+    // V11 test keeps proving what it was written for: all five engines running at once.
+    await worker.fetch(new Request('https://dollarino.pages.dev/api/my-ai', { headers: { Authorization: `Bearer ${token}` } }), env);
+    await db
+      .prepare(
+        `UPDATE user_ai_agents
+         SET training_notes = 'V11 test training: LONG only on volume spike, 2% risk',
+             system_rules_json = ?,
+             last_trained_at = datetime('now')
+         WHERE user_id = ?`
+      )
+      .bind(
+        JSON.stringify({
+          directionMode: 'LONG_ONLY',
+          indicators: ['VOLUME'],
+          riskMode: 'PERCENT',
+          stopLossPct: 2,
+          takeProfitPct: 4,
+          needsClarification: false,
+        }),
+        'usr_v11_multi'
+      )
+      .run();
+
     // Enable ALL 5 engines simultaneously
     const all5Res = await worker.fetch(
       new Request('https://dollarino.pages.dev/api/trading/engines', {

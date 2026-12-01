@@ -39,9 +39,9 @@
 |---|---|
 | CI روی `main` | ✅ هر دو ورک‌فلو سبز |
 | مهاجرت‌های D1 | ⏳ ۵۹/۵۹ تا `0059` **محلی** — روی پروداکشن تا مرج PR #18 روی `0058` است |
-| تست‌ها | ✅ 20/20 core · 7/7 web · 207/207 worker = **۲۳۴ تست** (۴۶ فایل) |
+| تست‌ها | ✅ 30/30 core · 8/8 web · 346/346 worker = **۳۸۴ تست** (۵۷ فایل) |
 | Typecheck | ✅ ۰ خطا |
-| گارد نسخه | ✅ `11.7.2` روی **۱۴** سطح |
+| گارد نسخه | ✅ `11.7.4` روی ۱۴ سطح |
 | زنجیرهٔ ابزار | ✅ Node 22.12+ · wrangler 4.169.1 · vitest 4.1.12 · vite 8.4.0 · miniflare 5 |
 | آسیب‌پذیری Production | ✅ `npm audit --omit=dev` → **۰** |
 | آسیب‌پذیری devDependencies | ✅ **۰ مورد** — ارتقای major انجام شد و `npm audit` کامل پاک شد |
@@ -167,6 +167,19 @@
 - **فایل‌ها:** `apps/worker/src/__tests__/pine-v6-supercharts.test.ts`، `apps/worker/src/__tests__/v116-dapp-upgrade.test.ts`.
 - **وضعیت:** ✅ کامیت `b899619` — PR #19 سبز (`MERGEABLE`/`CLEAN`).
 - **امنیت:** بدون تغییر سطح دسترسی؛ فقط ایزوله‌سازی محیط تست.
+
+### 2026-11-30 — بستهٔ QA008-R3 (V11.7.4) از طریق **git bundle**
+- **منبع:** `dollarino-git-bundle-v11.7.4-qa008-r3.bundle` + `HANDOFF-QA008-R3.md` + `D14-PUSH-KIT-QA008R3.md` + `Dollarino-V11.7.4-QA008R3-Complete.zip`.
+- **🚨 ریسک بحرانی که شناسایی و اجتناب شد:** Push Kit دستور `git push --force-with-lease origin main` را پیشنهاد می‌داد. بررسی `git merge-base --is-ancestor` نشان داد تاریخچهٔ bundle با مخزن **_unrelated_** است و **هیچ‌کدام از کامیت‌های ما (PR #15–#19، فیکس‌های CI، D16/D19) در آن نیست**. اجرای آن دستور، کل تاریخچهٔ مخزن را نابود می‌کرد. **اجرا نشد** — به‌جای آن محتوای تگ با `git read-tree` روی شاخه اعمال شد (فایل‌ها منتقل شدند، تاریخچهٔ ما سالم ماند).
+- **مقایسهٔ محتوایی (قبل از اعمال):** از ۵۱۶ فایل مخزن، تنها `WORKLOG.md` و ۳۶ دارایی تولیدی در bundle نبودند؛ ۱۴۱ فایل جدید همه مستندات QA و تصاویر تم روشن. فیکس‌های ما (`cf-step.sh` با `summarize_failure`، `proguard` با `KeysDownloader`، `helpers/miniflare.ts`) **در bundle حاضر بودند** — یعنی QA کار ما را حفظ کرده بود.
+- **محتوای QA008-R3:** رفع سه ریشهٔ `PT-08` — (A) هویت شبکهٔ کانونیک با `CHAIN_UNRESOLVED` (fail-closed)، (B) قرارداد سخت نوع `feeUsd` قبل از coercion، (C) دیکد base58 و الزام ۶۴ بایت امضا / ۳۲ بایت آدرس در سولانا + مسدودسازی مسیر تزریق HTTP با `400 EVIDENCE_FIELDS_NOT_SETTABLE`. مهاجرت‌های تازه: `0060_pt_pro_trader_data_honesty`، `0061_qa007_strategy_verdict_identity`.
+- **باگ تکراری بسته (چهارمین بار) — رفع ریشه‌ای:** stub شبکه دوباره حذف شده بود و دو تست به Binance/Bybit واقعی وصل می‌شدند. این بار به‌جای کپی دوباره، یک **helper مشترک** ساختم: `apps/worker/src/__tests__/helpers/exchange-stub.ts` (شامل `installExchangeFetchStub`، `realFetch`، `makeSyntheticCandles`، `buildStubKlines`) تا دفعهٔ بعد یک import کافی باشد.
+- **شکاف CI که دوباره برگشته بود:** `WORKSPACES` در `run-tests.mjs` بازهم `apps/web` را نداشت ⇒ ۸ تست وب اجرا نمی‌شد. اضافه شد ⇒ ۳۰+۸+۳۴۶ = **۳۸۴ تست** (دقیقاً عدد گزارش QA).
+- **ایزوله‌سازی D1 بازگردانده شد:** دو سوئیت دوباره `d1Databases: ['DB']` بدون نام یکتا بودند؛ نام یکتا + `d1Persist: false` اعمال شد.
+- **فایل حفظ‌شدهٔ مخزن:** `wrangler.toml` — بسته `OWNER_TELEGRAM_ID`، `DEFAULT_SIGNAL_CHANNEL`، `HILINKUP_BASE_URL` و `HILINKUP_MODEL` را حذف کرده بود که **رفتار پروداکشن** (کانال سیگنال و مدل AI) را تغییر می‌داد.
+- **بررسی‌های لوکال:** `npm ci` ✅ · `npm audit` کامل **۰** · typecheck **۰ خطا** · **۳۸۴/۳۸۴** تست · بیلد + گارد `11.7.4` · `wrangler --dry-run` با متغیرهای بازگردانده ✅ · مهاجرت **۶۱/۶۱**.
+- **وضعیت:** ⏳ شاخهٔ `arena/087854c8-dollarino`.
+- **امنیت:** بسته مثبت است (fail-closed روی مدرک جعلی). اما دو مورد باز: `ADMIN_BOOTSTRAP_SECRET` و باطل‌کردن `cfut_…`؛ به‌علاوه تگ‌های `v11.7.3-qa007-r2` / `v11.7.4-qa008-r3` عمومی نشده‌اند.
 
 ---
 

@@ -1,0 +1,31 @@
+=== V11.7.3 verification run: 2026-11-29T22:27:32Z
+--- typecheck (core+worker+web)
+
+> @dollarino/web@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+TYPECHECK_EXIT=0
+--- build (version-guard + core + web)
+dist/assets/index-DnDYquhU.js                     259.12 kB │ gzip: 89.88 kB
+dist/assets/AdminPage-CA33cX1f.js                 278.62 kB │ gzip: 60.57 kB
+
+✓ built in 2.97s
+BUILD_EXIT=0
+--- extension ZIPs
+Built chrome: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension.zip (423668 bytes)
+Built chrome: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension-chrome.zip (423668 bytes)
+Built chrome: /home/user/exports/dollarino-extension-chrome-v11.7.3.zip (423668 bytes)
+Built edge: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension-edge.zip (423676 bytes)
+Built edge: /home/user/exports/dollarino-extension-edge-v11.7.3.zip (423676 bytes)
+Built firefox: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension-firefox.zip (423745 bytes)
+Built firefox: /home/user/exports/dollarino-extension-firefox-v11.7.3.zip (423745 bytes)
+--- android assets
+[Dollarino Android] Step 3/3: Syncing compiled assets into apps/android/app/src/main/assets/public...
+[Dollarino Android] Bundled 86 local web/UI files (v11.7.3) into Android APK assets.
+[Dollarino Android] Asset bundle ready! Open apps/android in Android Studio or run `gradle assembleDebug` (or pass --gradle) to compile the APK.
+--- rebuild web (embed fresh extension ZIPs) + android assets
+
+✓ built in 2.78s
+[Dollarino Android] Bundled 86 local web/UI files (v11.7.3) into Android APK assets.
+[Dollarino Android] Asset bundle ready! Open apps/android in Android Studio or run `gradle assembleDebug` (or pass --gradle) to compile the APK.
+--- full test suite (core + web + worker)

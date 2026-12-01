@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import {
   Activity,
   Bot,
@@ -91,6 +92,14 @@ export function MyAiPage({
   const [summary, setSummary] = useState<MyAiStructuredSummary | null>(null);
   const [isActive, setIsActive] = useState(false);
   const [isTrained, setIsTrained] = useState(false);
+  /** PT-05: the shared readiness verdict returned by GET /api/my-ai (one invariant, every surface). */
+  const [readiness, setReadiness] = useState<{
+    readyForTrading: boolean;
+    blockedCode: string | null;
+    blockedReasonFa: string | null;
+    selectedButNotReady: boolean;
+    isActiveForTrading: boolean;
+  } | null>(null);
   const [testSymbol, setTestSymbol] = useState('BTCUSDT');
   const [messages, setMessages] = useState<MyAiMessage[]>([]);
   const [input, setInput] = useState('');
@@ -132,12 +141,20 @@ export function MyAiPage({
           structuredSummary?: MyAiStructuredSummary;
           rules: TrainedAIRules;
         };
+        readiness?: {
+          readyForTrading: boolean;
+          blockedCode: string | null;
+          blockedReasonFa: string | null;
+          selectedButNotReady: boolean;
+          isActiveForTrading: boolean;
+        } | null;
         messages: MyAiMessage[];
       }>('/api/my-ai');
       setAgentName(res.agent.name);
       setRules(res.agent.rules);
       if (res.agent.structuredSummary) setSummary(res.agent.structuredSummary);
       setIsActive(Boolean(res.agent.is_active_for_trading));
+      setReadiness(res.readiness ?? null);
       setIsTrained(
         typeof res.agent.isTrained === 'boolean'
           ? res.agent.isTrained
@@ -353,7 +370,7 @@ export function MyAiPage({
     <div className="space-y-6 tab-enter">
       <div className="panel rounded-[28px] p-5 sm:p-7 flex flex-col lg:flex-row lg:items-center justify-between gap-5 overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-          <img
+          <ThemedImg
             src="/images/my-ai-brain.webp"
             alt="My Personal Trainable AI"
             className="w-28 h-28 sm:w-32 sm:h-32 rounded-2xl object-cover border hairline shadow-lg shrink-0 mx-auto sm:mx-0"
@@ -394,6 +411,19 @@ export function MyAiPage({
               <PauseCircle className="w-4 h-4" />
               <span>{isFa ? 'توقف هوش من' : 'Pause My AI'}</span>
             </button>
+          )}
+          {readiness && !readiness.readyForTrading && (
+            <div className="mb-2 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-200 text-[11px] leading-5">
+              <span className="font-black">{isFa ? 'آماده معامله نیست: ' : 'Not ready to trade: '}</span>
+              {readiness.blockedReasonFa || (isFa ? 'ابتدا حداقل یک قانون یا استراتژی آموزش دهید.' : 'Teach at least one rule or strategy first.')}
+              {readiness.selectedButNotReady && (
+                <span className="block mt-0.5 opacity-80">
+                  {isFa
+                    ? 'این موتور در انتخاب شما ثبت شده است، اما تا پایان آموزش/شفاف‌سازی در فهرست موتورهای قابل معامله قرار نمی‌گیرد.'
+                    : 'This engine is recorded as selected, but stays out of the tradable engine list until training/clarification completes.'}
+                </span>
+              )}
+            </div>
           )}
           <button
             type="button"

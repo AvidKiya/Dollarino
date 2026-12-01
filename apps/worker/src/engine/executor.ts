@@ -37,6 +37,7 @@ import {
 } from '../services/paper-wallet.js';
 import { isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
 import { checkPreTradeOnboardingGate } from './onboarding-gate.js';
+import { revalidatePendingOrderAtFill } from './order-schema.js';
 
 export { resolveUserCapitalSummary, type UserCapitalSummary };
 
@@ -939,6 +940,9 @@ export async function reconcileOpenPositionsForUser(
         strategy_key: string;
         market_type?: MarketType | null;
         margin_pct?: number | null;
+        quantity?: string | null;
+        order_type?: string | null;
+        schema_version?: string | null;
       }>();
 
       for (const po of pendingRows.results) {
@@ -948,6 +952,44 @@ export async function reconcileOpenPositionsForUser(
         if (!Number.isFinite(livePx) || livePx <= 0 || !Number.isFinite(target) || target <= 0) continue;
         const filled = po.direction === 'LONG' ? livePx <= target : livePx >= target;
         if (filled) {
+          // PT-12: re-run the SAME order schema at the moment of activation. A row queued before the
+          // unified schema existed, or a market that has since moved through the stored SL/TP, must
+          // not fill — filling either would bypass the risk the user configured.
+          const revalidation = revalidatePendingOrderAtFill(
+            {
+              id: po.id,
+              symbol: po.symbol,
+              direction: po.direction,
+              orderType: po.order_type ?? 'LIMIT',
+              marketType: (po.market_type === 'SPOT' || po.market_type === 'FUTURES' ? po.market_type : null) ?? cfg.market_type ?? 'FUTURES',
+              price: po.price,
+              stopLoss: po.stop_loss,
+              tp1: po.tp1,
+              tp2: po.tp2,
+              tp3: po.tp3,
+              quantity: po.quantity ?? null,
+              leverage: po.leverage,
+              marginPct: po.margin_pct ?? null,
+            },
+            livePx
+          );
+          if (!revalidation.ok) {
+            const cancelRes = await env.DB
+              .prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING'`)
+              .bind(po.id)
+              .run();
+            if (!cancelRes.meta?.changes || cancelRes.meta.changes < 1) continue;
+            await logAudit(
+              env.DB,
+              userId,
+              'ORDER',
+              'WARN',
+              `Pending LIMIT ${po.symbol} ${po.direction} @ ${po.price} was NOT filled: ${revalidation.code} (schema ${revalidation.schemaVersion}). ${revalidation.reasonFa || ''}`.trim(),
+              po.symbol
+            );
+            lockProcessed++;
+            continue;
+          }
           const fillUpd = await env.DB.prepare(`UPDATE pending_orders SET status = 'FILLED' WHERE id = ? AND status = 'PENDING'`).bind(po.id).run();
           if (!fillUpd.meta?.changes || fillUpd.meta.changes < 1) continue;
           const fillRes = await executeSignalForUserLocked(

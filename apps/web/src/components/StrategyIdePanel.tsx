@@ -38,6 +38,19 @@ export interface SavedUserStrategy {
   code: string;
   timeframe: string;
   updated_at: string;
+  /** PT-07: validation lifecycle surfaced by GET /api/trading/strategies. */
+  validation_status?: 'DRAFT' | 'VALIDATED' | 'INVALID' | 'ACTIVE' | string;
+  tradeable?: boolean;
+  validation_stale?: boolean;
+  validated_at?: string | null;
+  validation_report?: {
+    valid: boolean;
+    status: string;
+    errors: string[];
+    diagnostics: Array<{ severity: string; line: number | null; message: string; code: string }>;
+    candleCount: number;
+    checkedAt: string;
+  } | null;
 }
 
 const DEFAULT_VISUAL_DEF: VisualStrategyDefinition = {
@@ -197,7 +210,15 @@ export function StrategyIdePanel({
             : `"${res.title}" compiled with ${res.plots.length} plots, ${res.markers.length} signals & ${gfxCount} TradingView graphical objects.`,
         });
       } else {
-        setMsg({ ok: false, text: res.errors[0] || 'Compile error' });
+        // PT-07: the evaluator now returns line-addressable diagnostics; show the first one so the
+        // user sees WHERE the undefined identifier / syntax problem is, not just that it exists.
+        const diag = (res as { diagnostics?: Array<{ line: number | null; message: string; code: string }> }).diagnostics?.[0];
+        setMsg({
+          ok: false,
+          text: diag
+            ? `${diag.line ? (isFa ? `خط ${diag.line}: ` : `Line ${diag.line}: `) : ''}${diag.message}`
+            : res.errors[0] || 'Compile error',
+        });
       }
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : 'Evaluation failed' });
@@ -223,14 +244,28 @@ export function StrategyIdePanel({
       setEditingId(saved.strategy.id);
 
       if (andActivate) {
-        await apiFetch(`/api/trading/strategies/${saved.strategy.id}/activate`, { method: 'POST' });
-        setMsg({
-          ok: true,
-          text: isFa
-            ? `استراتژی «${saved.strategy.name}» ذخیره و به عنوان موتور فعال ربات خودکار تنظیم شد.`
-            : `Saved & deployed "${saved.strategy.name}" to Autonomous Bot.`,
-        });
-        await onActivatedOnBot?.();
+        try {
+          await apiFetch(`/api/trading/strategies/${saved.strategy.id}/activate`, { method: 'POST' });
+          setMsg({
+            ok: true,
+            text: isFa
+              ? `استراتژی «${saved.strategy.name}» ذخیره و به عنوان موتور فعال ربات خودکار تنظیم شد.`
+              : `Saved & deployed "${saved.strategy.name}" to Autonomous Bot.`,
+          });
+          await onActivatedOnBot?.();
+        } catch (gateErr) {
+          // PT-07: an unvalidated/edited strategy is refused here with a clear reason instead of
+          // silently arming code that was never checked.
+          setMsg({
+            ok: false,
+            text:
+              gateErr instanceof Error
+                ? (isFa
+                    ? `ذخیره شد، اما فعال‌سازی روی ربات رد شد: ${gateErr.message} پیش از فعال‌سازی دکمه «اعتبارسنجی» را بزنید.`
+                    : `Saved, but deployment was refused: ${gateErr.message} Run "Validate" before deploying.`)
+                : 'Activation refused',
+          });
+        }
       } else {
         setMsg({
           ok: true,
@@ -481,19 +516,76 @@ export function StrategyIdePanel({
                       }`}
                     >
                       <button type="button" onClick={() => loadUserStrategy(u)} className="text-start min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-xs font-black text-main truncate">{u.name}</span>
                           <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/10 uppercase font-bold">{u.language}</span>
                           {isActive && <span className="text-[9px] px-1.5 py-0.5 rounded-full btn-lime">ACTIVE BOT</span>}
+                          {/* PT-07: the library tells the truth about whether this code may trade. */}
+                          <span
+                            className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold ${
+                              u.validation_status === 'INVALID'
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : u.validation_stale
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : u.tradeable
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-white/10 text-white/60'
+                            }`}
+                          >
+                            {u.validation_stale
+                              ? isFa ? 'نیازمند اعتبارسنجی مجدد' : 'NEEDS RE-VALIDATION'
+                              : u.validation_status === 'INVALID'
+                                ? isFa ? 'نامعتبر' : 'INVALID'
+                                : u.tradeable
+                                  ? isFa ? 'اعتبارسنجی‌شده' : 'VALIDATED'
+                                  : isFa ? 'پیش‌نویس' : 'DRAFT'}
+                          </span>
                         </div>
                       </button>
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/trading/strategies/${u.id}/activate`, { method: 'POST' });
-                            setMsg({ ok: true, text: isFa ? `استراتژی «${u.name}» روی ربات خودکار فعال شد.` : `Activated "${u.name}" on bot.` });
-                            await onActivatedOnBot?.();
+                            setBusy(true);
+                            setMsg(null);
+                            try {
+                              const vr = await apiFetch<{ ok: boolean; status: string; report?: { errors: string[]; candleCount: number; diagnostics: Array<{ line: number | null; message: string }> }; validation?: { reasonFa?: string } }>(
+                                `/api/trading/strategies/${u.id}/validate`,
+                                { method: 'POST', body: JSON.stringify({ symbol }) }
+                              );
+                              const firstDiag = vr.report?.diagnostics?.[0];
+                              setMsg({
+                                ok: vr.ok,
+                                text: vr.ok
+                                  ? isFa
+                                    ? `استراتژی «${u.name}» روی ${vr.report?.candleCount ?? 0} کندل واقعی اعتبارسنجی و قابل معامله شد.`
+                                    : `"${u.name}" validated on ${vr.report?.candleCount ?? 0} real candles and is now tradeable.`
+                                  : isFa
+                                    ? `اعتبارسنجی رد شد: ${firstDiag ? `${firstDiag.line ? `خط ${firstDiag.line}: ` : ''}${firstDiag.message}` : vr.validation?.reasonFa || vr.status}`
+                                    : `Validation refused: ${firstDiag ? `${firstDiag.line ? `Line ${firstDiag.line}: ` : ''}${firstDiag.message}` : vr.status}`,
+                              });
+                              await loadLibrary();
+                            } catch (e) {
+                              setMsg({ ok: false, text: e instanceof Error ? e.message : 'Validation failed' });
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-white/10 text-[10px] font-bold text-main hover:bg-white/20"
+                        >
+                          {isFa ? 'اعتبارسنجی' : 'Validate'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await apiFetch(`/api/trading/strategies/${u.id}/activate`, { method: 'POST' });
+                              setMsg({ ok: true, text: isFa ? `استراتژی «${u.name}» روی ربات خودکار فعال شد.` : `Activated "${u.name}" on bot.` });
+                              await onActivatedOnBot?.();
+                            } catch (e) {
+                              setMsg({ ok: false, text: e instanceof Error ? e.message : 'Activation refused' });
+                            }
+                            await loadLibrary();
                           }}
                           className="px-2 py-1 rounded-lg btn-gold text-[10px]"
                         >

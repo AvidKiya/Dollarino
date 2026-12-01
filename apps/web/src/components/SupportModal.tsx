@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import {
   Bot,
   CheckCircle2,
@@ -252,7 +253,7 @@ export function SupportModal({ open, onClose, lang, authenticated = true, onGoTo
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="relative h-12 w-12 rounded-2xl overflow-hidden shrink-0 border hairline shadow-lg">
-                  <img
+                  <ThemedImg
                     src="/images/support-concierge.webp"
                     alt="Dollarino Support"
                     className="h-full w-full object-cover"
@@ -440,7 +441,7 @@ export function SupportModal({ open, onClose, lang, authenticated = true, onGoTo
           ) : messages.length === 0 ? (
             <div className="py-4 space-y-4">
               <div className="surface-soft rounded-3xl p-4 border hairline flex flex-col sm:flex-row items-center gap-4 text-center sm:text-start">
-                <img
+                <ThemedImg
                   src="/images/support-concierge.webp"
                   alt="Dollarino AI Concierge"
                   className="w-28 h-20 rounded-2xl object-cover border hairline shadow-md shrink-0"

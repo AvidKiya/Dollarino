@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
+import { DOLLARINO_VERSION } from '../version.js';
 import type { Env } from '../env.js';
 import { encryptVaultJson } from '../crypto.js';
 import { listSelectableAIModels } from '../ai/assistant.js';
@@ -430,7 +431,7 @@ describe('Dollarino Telegram Bot Full Spec, Trust Wallet, DexScreener & Extensio
     const autoMagicCall = tgCalls.find((c) => c.method === 'sendMessage' && String(c.body.text).includes('tg_login='));
     expect(autoMagicCall).toBeTruthy();
 
-    const welcomeCall = tgCalls.find((c) => c.method === 'sendMessage' && String(c.body.text).includes('به <b>دلارینو V11.7.2</b> خوش آمدید، علی!'));
+    const welcomeCall = tgCalls.find((c) => c.method === 'sendMessage' && String(c.body.text).includes(`به <b>دلارینو V${DOLLARINO_VERSION}</b> خوش آمدید، علی!`));
     expect(welcomeCall).toBeTruthy();
     expect(String(welcomeCall!.body.text)).not.toContain('**');
     expect(welcomeCall!.body.parse_mode).toBe('HTML');

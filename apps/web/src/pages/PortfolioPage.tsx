@@ -897,7 +897,7 @@ export function PortfolioPage({
                 type="button"
                 disabled={busy}
                 onClick={() => void switchTradingMode('PAPER')}
-                className={`px-3 py-1 rounded-full transition inline-flex items-center gap-1 ${isPaper ? 'bg-amber-400 text-slate-950 shadow' : 'text-white/80 hover:text-white'}`}
+                className={`min-h-[28px] px-3 py-1 rounded-full transition inline-flex items-center gap-1 ${isPaper ? 'bg-amber-400 text-slate-950 shadow' : 'text-white/80 hover:text-white'}`}
               >
                 <Gamepad2 className="w-3.5 h-3.5" />
                 {isFa ? (
@@ -912,7 +912,7 @@ export function PortfolioPage({
                 type="button"
                 disabled={busy}
                 onClick={() => void switchTradingMode('LIVE')}
-                className={`px-3 py-1 rounded-full transition inline-flex items-center gap-1 ${!isPaper ? 'bg-emerald-500 text-white shadow' : 'text-white/80 hover:text-white'}`}
+                className={`min-h-[28px] px-3 py-1 rounded-full transition inline-flex items-center gap-1 ${!isPaper ? 'bg-emerald-500 text-white shadow' : 'text-white/80 hover:text-white'}`}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
                 {isFa ? (
@@ -1030,7 +1030,7 @@ export function PortfolioPage({
                 key={r}
                 type="button"
                 onClick={() => setRange(r)}
-                className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${range === r ? 'ios-pill-active' : 'text-dim hover:text-main'}`}
+                className={`px-2.5 py-1.5 min-h-[28px] rounded-lg text-[10px] font-black transition ${range === r ? 'ios-pill-active' : 'text-dim hover:text-main'}`}
               >
                 {r}
               </button>

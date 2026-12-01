@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import {
   Activity,
   AlertTriangle,
@@ -4225,7 +4226,7 @@ export function AdminPage({
               <div className="grid md:grid-cols-2 gap-3 text-xs">
                 {promoBanners.map((b) => (
                   <div key={b.id} className="surface-soft rounded-2xl p-3.5 border hairline flex gap-3 items-center">
-                    <img
+                    <ThemedImg
                       src={b.image_url}
                       alt={b.title_fa}
                       className="w-24 h-16 rounded-xl object-cover shrink-0 border hairline"

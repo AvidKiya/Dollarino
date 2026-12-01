@@ -506,7 +506,7 @@ export function PineEditorDock({
       <div dir="ltr" className="relative flex bg-[#050b1a] text-[#dce8ff] font-mono text-[12px] leading-[1.55] h-[250px] border-b border-blue-500/20">
         <div
           ref={gutterRef}
-          className="select-none py-3 px-2.5 text-right text-[#4b6491] bg-[#040814] border-r border-white/5 overflow-hidden w-11 shrink-0"
+          className="select-none py-3 px-2.5 text-right text-[#728bb6] bg-[#040814] border-r border-white/5 overflow-hidden w-11 shrink-0"  /* QA-007: gutter digits were 3.36:1 on the editor surface */
         >
           {Array.from({ length: lineCount }, (_, idx) => (
             <div key={idx}>{idx + 1}</div>

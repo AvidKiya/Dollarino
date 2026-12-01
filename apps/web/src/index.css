@@ -586,7 +586,8 @@ html[data-theme='cosmic'] .panel {
 .btn-cobalt:active { transform: scale(0.96); }
 
 .btn-lime {
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  /* QA-007 VD-06: white text needs >=4.5:1 — was #10b981->#059669 (2.54..3.77:1) */
+  background: linear-gradient(135deg, #047857 0%, #065f46 100%);
   color: #ffffff;
   font-weight: 900;
   box-shadow: 0 12px 28px -10px rgba(16, 185, 129, 0.45);
@@ -596,7 +597,8 @@ html[data-theme='cosmic'] .panel {
 .btn-lime:active { transform: scale(0.96); }
 
 .btn-emerald {
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  /* QA-007 VD-06: white text needs >=4.5:1 — was #10b981->#059669 (2.54..3.77:1) */
+  background: linear-gradient(135deg, #047857 0%, #065f46 100%);
   color: #ffffff;
   font-weight: 800;
   box-shadow: 0 10px 24px -10px rgba(16, 185, 129, 0.45);
@@ -1025,7 +1027,7 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
 .dz-orb {
   --size: 58px;
   --edge: 10px;
-  --dock: 34px;
+  --dock: 6px;
   position: fixed;
   z-index: 85;
   direction: ltr;
@@ -1044,13 +1046,13 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
 @media (max-width: 639px) {
   .dz-orb {
     --size: 44px;
-    --dock: 27px;
+    --dock: 6px;
   }
 }
 @media (max-height: 500px) {
   .dz-orb {
-    --size: 38px;
-    --dock: 22px;
+    --size: 44px;
+    --dock: 5px;
   }
 }
 .dz-orb.drag {
@@ -1064,8 +1066,9 @@ input[type='range'].smooth-range-input::-webkit-slider-thumb {
   translate: var(--dock) 0;
 }
 .dz-orb.docked .dz-wrap {
-  opacity: 0.84;
-  transform: scale(0.9);
+  opacity: 0.86;
+  transform: scale(0.92);
+  animation-play-state: paused;
 }
 .dz-wrap {
   position: relative;
@@ -1762,6 +1765,368 @@ html.theme-light .hero-cobalt .border-white\/25 {
   animation: loaderIndeterminate 1.8s ease-in-out infinite;
 }
 
+/* QA007-CONTRAST-OVERRIDES */
 
-
-
+/* ==========================================================================
+   QA-007 (2026-11-30) — targeted readability overrides, LIGHT look only.
+   Generated from scripts/audit-text-contrast.py (WCAG < 4.5:1 on --bg/--panel).
+   Scope is deliberately narrow: text sitting on the themed surface itself, or on
+   a translucent tint of it. Elements that paint their own opaque background
+   (tiles, chips, gradients, .btn-*) keep their designed colors, and the DARK
+   look is untouched — every selector below is prefixed html.theme-light.
+   ========================================================================== */
+html.theme-light .text-white:not([class*='bg-']):not([class*='from-']):not([class*='to-']):not([class*='btn-']) { color: #0f172a; }
+html.theme-light [class*='text-white/']:not([class*='bg-']) { color: rgba(15, 23, 42, 0.74); }
+html.theme-light [class*='bg-white/'] { background-color: rgba(15, 23, 42, 0.05); }
+html.theme-light [class*='bg-white/']:is(.text-white, [class*='text-white/']),
+html.theme-light [class*='bg-white/'] :is(.text-white, [class*='text-white/']) { color: rgba(15, 23, 42, 0.78); }
+html.theme-light .text-amber-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-amber-400[class*='bg-amber-500/'],
+html.theme-light .text-amber-400[class*='bg-emerald-500/'],
+html.theme-light .text-amber-400[class*='bg-sky-500/'],
+html.theme-light .text-amber-400[class*='bg-blue-500/'],
+html.theme-light .text-amber-400[class*='bg-rose-500/'],
+html.theme-light .text-amber-400[class*='bg-violet-500/'],
+html.theme-light .text-amber-400[class*='bg-white/'],
+html.theme-light .text-amber-400[class*='bg-black/'],
+html.theme-light .text-amber-400[class*='bg-slate-500/'],
+html.theme-light .text-amber-300:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-amber-300[class*='bg-amber-500/'],
+html.theme-light .text-amber-300[class*='bg-emerald-500/'],
+html.theme-light .text-amber-300[class*='bg-sky-500/'],
+html.theme-light .text-amber-300[class*='bg-blue-500/'],
+html.theme-light .text-amber-300[class*='bg-rose-500/'],
+html.theme-light .text-amber-300[class*='bg-violet-500/'],
+html.theme-light .text-amber-300[class*='bg-white/'],
+html.theme-light .text-amber-300[class*='bg-black/'],
+html.theme-light .text-amber-300[class*='bg-slate-500/'],
+html.theme-light .text-amber-200:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-amber-200[class*='bg-amber-500/'],
+html.theme-light .text-amber-200[class*='bg-emerald-500/'],
+html.theme-light .text-amber-200[class*='bg-sky-500/'],
+html.theme-light .text-amber-200[class*='bg-blue-500/'],
+html.theme-light .text-amber-200[class*='bg-rose-500/'],
+html.theme-light .text-amber-200[class*='bg-violet-500/'],
+html.theme-light .text-amber-200[class*='bg-white/'],
+html.theme-light .text-amber-200[class*='bg-black/'],
+html.theme-light .text-amber-200[class*='bg-slate-500/'],
+html.theme-light .text-\[\#FBBF24\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#FBBF24\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-white/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-black/'],
+html.theme-light .text-\[\#FBBF24\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#F59E0B\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#F59E0B\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-white/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-black/'],
+html.theme-light .text-\[\#F59E0B\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#f59e0b\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#f59e0b\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-white/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-black/'],
+html.theme-light .text-\[\#f59e0b\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#D97706\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#D97706\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#D97706\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#D97706\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#D97706\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#D97706\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#D97706\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#D97706\][class*='bg-white/'],
+html.theme-light .text-\[\#D97706\][class*='bg-black/'],
+html.theme-light .text-\[\#D97706\][class*='bg-slate-500/'] { color: #92400e; }
+html.theme-light .text-amber-500:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-amber-500[class*='bg-amber-500/'],
+html.theme-light .text-amber-500[class*='bg-emerald-500/'],
+html.theme-light .text-amber-500[class*='bg-sky-500/'],
+html.theme-light .text-amber-500[class*='bg-blue-500/'],
+html.theme-light .text-amber-500[class*='bg-rose-500/'],
+html.theme-light .text-amber-500[class*='bg-violet-500/'],
+html.theme-light .text-amber-500[class*='bg-white/'],
+html.theme-light .text-amber-500[class*='bg-black/'],
+html.theme-light .text-amber-500[class*='bg-slate-500/'] { color: #b45309; }
+html.theme-light .text-\[\#059669\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#059669\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#059669\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#059669\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#059669\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#059669\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#059669\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#059669\][class*='bg-white/'],
+html.theme-light .text-\[\#059669\][class*='bg-black/'],
+html.theme-light .text-\[\#059669\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#34D399\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#34D399\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#34D399\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#34D399\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#34D399\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#34D399\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#34D399\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#34D399\][class*='bg-white/'],
+html.theme-light .text-\[\#34D399\][class*='bg-black/'],
+html.theme-light .text-\[\#34D399\][class*='bg-slate-500/'],
+html.theme-light .text-emerald-300:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-emerald-300[class*='bg-amber-500/'],
+html.theme-light .text-emerald-300[class*='bg-emerald-500/'],
+html.theme-light .text-emerald-300[class*='bg-sky-500/'],
+html.theme-light .text-emerald-300[class*='bg-blue-500/'],
+html.theme-light .text-emerald-300[class*='bg-rose-500/'],
+html.theme-light .text-emerald-300[class*='bg-violet-500/'],
+html.theme-light .text-emerald-300[class*='bg-white/'],
+html.theme-light .text-emerald-300[class*='bg-black/'],
+html.theme-light .text-emerald-300[class*='bg-slate-500/'],
+html.theme-light .text-emerald-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-emerald-400[class*='bg-amber-500/'],
+html.theme-light .text-emerald-400[class*='bg-emerald-500/'],
+html.theme-light .text-emerald-400[class*='bg-sky-500/'],
+html.theme-light .text-emerald-400[class*='bg-blue-500/'],
+html.theme-light .text-emerald-400[class*='bg-rose-500/'],
+html.theme-light .text-emerald-400[class*='bg-violet-500/'],
+html.theme-light .text-emerald-400[class*='bg-white/'],
+html.theme-light .text-emerald-400[class*='bg-black/'],
+html.theme-light .text-emerald-400[class*='bg-slate-500/'],
+html.theme-light .text-emerald-500:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-emerald-500[class*='bg-amber-500/'],
+html.theme-light .text-emerald-500[class*='bg-emerald-500/'],
+html.theme-light .text-emerald-500[class*='bg-sky-500/'],
+html.theme-light .text-emerald-500[class*='bg-blue-500/'],
+html.theme-light .text-emerald-500[class*='bg-rose-500/'],
+html.theme-light .text-emerald-500[class*='bg-violet-500/'],
+html.theme-light .text-emerald-500[class*='bg-white/'],
+html.theme-light .text-emerald-500[class*='bg-black/'],
+html.theme-light .text-emerald-500[class*='bg-slate-500/'],
+html.theme-light .text-\[\#0D9455\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#0D9455\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-white/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-black/'],
+html.theme-light .text-\[\#0D9455\][class*='bg-slate-500/'] { color: #047857; }
+html.theme-light .text-\[\#60A5FA\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#60A5FA\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-white/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-black/'],
+html.theme-light .text-\[\#60A5FA\][class*='bg-slate-500/'],
+html.theme-light .text-blue-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-blue-400[class*='bg-amber-500/'],
+html.theme-light .text-blue-400[class*='bg-emerald-500/'],
+html.theme-light .text-blue-400[class*='bg-sky-500/'],
+html.theme-light .text-blue-400[class*='bg-blue-500/'],
+html.theme-light .text-blue-400[class*='bg-rose-500/'],
+html.theme-light .text-blue-400[class*='bg-violet-500/'],
+html.theme-light .text-blue-400[class*='bg-white/'],
+html.theme-light .text-blue-400[class*='bg-black/'],
+html.theme-light .text-blue-400[class*='bg-slate-500/'],
+html.theme-light .text-\[\#7FB2FF\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#7FB2FF\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-white/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-black/'],
+html.theme-light .text-\[\#7FB2FF\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#3B82F6\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#3B82F6\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-white/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-black/'],
+html.theme-light .text-\[\#3B82F6\][class*='bg-slate-500/'] { color: #1d4ed8; }
+html.theme-light .text-sky-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-sky-400[class*='bg-amber-500/'],
+html.theme-light .text-sky-400[class*='bg-emerald-500/'],
+html.theme-light .text-sky-400[class*='bg-sky-500/'],
+html.theme-light .text-sky-400[class*='bg-blue-500/'],
+html.theme-light .text-sky-400[class*='bg-rose-500/'],
+html.theme-light .text-sky-400[class*='bg-violet-500/'],
+html.theme-light .text-sky-400[class*='bg-white/'],
+html.theme-light .text-sky-400[class*='bg-black/'],
+html.theme-light .text-sky-400[class*='bg-slate-500/'],
+html.theme-light .text-\[\#38BDF8\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#38BDF8\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-white/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-black/'],
+html.theme-light .text-\[\#38BDF8\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#0EA5E9\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#0EA5E9\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-white/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-black/'],
+html.theme-light .text-\[\#0EA5E9\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#0284C7\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#0284C7\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-white/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-black/'],
+html.theme-light .text-\[\#0284C7\][class*='bg-slate-500/'],
+html.theme-light .text-\[\#00C8FF\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#00C8FF\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-white/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-black/'],
+html.theme-light .text-\[\#00C8FF\][class*='bg-slate-500/'] { color: #0369a1; }
+html.theme-light .text-violet-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-violet-400[class*='bg-amber-500/'],
+html.theme-light .text-violet-400[class*='bg-emerald-500/'],
+html.theme-light .text-violet-400[class*='bg-sky-500/'],
+html.theme-light .text-violet-400[class*='bg-blue-500/'],
+html.theme-light .text-violet-400[class*='bg-rose-500/'],
+html.theme-light .text-violet-400[class*='bg-violet-500/'],
+html.theme-light .text-violet-400[class*='bg-white/'],
+html.theme-light .text-violet-400[class*='bg-black/'],
+html.theme-light .text-violet-400[class*='bg-slate-500/'],
+html.theme-light .text-violet-300:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-violet-300[class*='bg-amber-500/'],
+html.theme-light .text-violet-300[class*='bg-emerald-500/'],
+html.theme-light .text-violet-300[class*='bg-sky-500/'],
+html.theme-light .text-violet-300[class*='bg-blue-500/'],
+html.theme-light .text-violet-300[class*='bg-rose-500/'],
+html.theme-light .text-violet-300[class*='bg-violet-500/'],
+html.theme-light .text-violet-300[class*='bg-white/'],
+html.theme-light .text-violet-300[class*='bg-black/'],
+html.theme-light .text-violet-300[class*='bg-slate-500/'] { color: #6d28d9; }
+html.theme-light .text-purple-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-purple-400[class*='bg-amber-500/'],
+html.theme-light .text-purple-400[class*='bg-emerald-500/'],
+html.theme-light .text-purple-400[class*='bg-sky-500/'],
+html.theme-light .text-purple-400[class*='bg-blue-500/'],
+html.theme-light .text-purple-400[class*='bg-rose-500/'],
+html.theme-light .text-purple-400[class*='bg-violet-500/'],
+html.theme-light .text-purple-400[class*='bg-white/'],
+html.theme-light .text-purple-400[class*='bg-black/'],
+html.theme-light .text-purple-400[class*='bg-slate-500/'] { color: #7e22ce; }
+html.theme-light .text-indigo-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-indigo-400[class*='bg-amber-500/'],
+html.theme-light .text-indigo-400[class*='bg-emerald-500/'],
+html.theme-light .text-indigo-400[class*='bg-sky-500/'],
+html.theme-light .text-indigo-400[class*='bg-blue-500/'],
+html.theme-light .text-indigo-400[class*='bg-rose-500/'],
+html.theme-light .text-indigo-400[class*='bg-violet-500/'],
+html.theme-light .text-indigo-400[class*='bg-white/'],
+html.theme-light .text-indigo-400[class*='bg-black/'],
+html.theme-light .text-indigo-400[class*='bg-slate-500/'],
+html.theme-light .text-\[\#6875FF\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#6875FF\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-white/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-black/'],
+html.theme-light .text-\[\#6875FF\][class*='bg-slate-500/'] { color: #4338ca; }
+html.theme-light .text-rose-300:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-rose-300[class*='bg-amber-500/'],
+html.theme-light .text-rose-300[class*='bg-emerald-500/'],
+html.theme-light .text-rose-300[class*='bg-sky-500/'],
+html.theme-light .text-rose-300[class*='bg-blue-500/'],
+html.theme-light .text-rose-300[class*='bg-rose-500/'],
+html.theme-light .text-rose-300[class*='bg-violet-500/'],
+html.theme-light .text-rose-300[class*='bg-white/'],
+html.theme-light .text-rose-300[class*='bg-black/'],
+html.theme-light .text-rose-300[class*='bg-slate-500/'],
+html.theme-light .text-rose-400:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-rose-400[class*='bg-amber-500/'],
+html.theme-light .text-rose-400[class*='bg-emerald-500/'],
+html.theme-light .text-rose-400[class*='bg-sky-500/'],
+html.theme-light .text-rose-400[class*='bg-blue-500/'],
+html.theme-light .text-rose-400[class*='bg-rose-500/'],
+html.theme-light .text-rose-400[class*='bg-violet-500/'],
+html.theme-light .text-rose-400[class*='bg-white/'],
+html.theme-light .text-rose-400[class*='bg-black/'],
+html.theme-light .text-rose-400[class*='bg-slate-500/'],
+html.theme-light .text-\[\#FB7185\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#FB7185\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-white/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-black/'],
+html.theme-light .text-\[\#FB7185\][class*='bg-slate-500/'] { color: #be123c; }
+html.theme-light .text-\[\#DC2626\]:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-\[\#DC2626\][class*='bg-amber-500/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-emerald-500/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-sky-500/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-blue-500/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-rose-500/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-violet-500/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-white/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-black/'],
+html.theme-light .text-\[\#DC2626\][class*='bg-slate-500/'],
+html.theme-light .text-rose-500:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-rose-500[class*='bg-amber-500/'],
+html.theme-light .text-rose-500[class*='bg-emerald-500/'],
+html.theme-light .text-rose-500[class*='bg-sky-500/'],
+html.theme-light .text-rose-500[class*='bg-blue-500/'],
+html.theme-light .text-rose-500[class*='bg-rose-500/'],
+html.theme-light .text-rose-500[class*='bg-violet-500/'],
+html.theme-light .text-rose-500[class*='bg-white/'],
+html.theme-light .text-rose-500[class*='bg-black/'],
+html.theme-light .text-rose-500[class*='bg-slate-500/'] { color: #b91c1c; }
+html.theme-light .text-slate-300:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-slate-300[class*='bg-amber-500/'],
+html.theme-light .text-slate-300[class*='bg-emerald-500/'],
+html.theme-light .text-slate-300[class*='bg-sky-500/'],
+html.theme-light .text-slate-300[class*='bg-blue-500/'],
+html.theme-light .text-slate-300[class*='bg-rose-500/'],
+html.theme-light .text-slate-300[class*='bg-violet-500/'],
+html.theme-light .text-slate-300[class*='bg-white/'],
+html.theme-light .text-slate-300[class*='bg-black/'],
+html.theme-light .text-slate-300[class*='bg-slate-500/'],
+html.theme-light .text-slate-500:not([class*='bg-']):not([class*='from-']):not([class*='btn-']),
+html.theme-light .text-slate-500[class*='bg-amber-500/'],
+html.theme-light .text-slate-500[class*='bg-emerald-500/'],
+html.theme-light .text-slate-500[class*='bg-sky-500/'],
+html.theme-light .text-slate-500[class*='bg-blue-500/'],
+html.theme-light .text-slate-500[class*='bg-rose-500/'],
+html.theme-light .text-slate-500[class*='bg-violet-500/'],
+html.theme-light .text-slate-500[class*='bg-white/'],
+html.theme-light .text-slate-500[class*='bg-black/'],
+html.theme-light .text-slate-500[class*='bg-slate-500/'] { color: #475569; }

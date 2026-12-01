@@ -203,7 +203,7 @@ export function MarketsPage({
               <button
                 type="button"
                 onClick={() => toggleFav(focusedMarket.symbol)}
-                className="text-dim hover:text-[#F59E0B]"
+                className="min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-lg text-dim hover:text-[#F59E0B]"
                 aria-label="Favorite"
               >
                 <Star className={`w-4 h-4 ${isFav ? 'fill-[#F59E0B] text-[#F59E0B]' : ''}`} />
@@ -338,7 +338,7 @@ export function MarketsPage({
                 setConvUsdStr(String(preset));
                 setConvRawDraft(String(preset));
               }}
-              className={`px-2.5 py-1 rounded-lg text-[10.5px] font-num font-bold transition ${
+              className={`px-2.5 py-1.5 min-h-[30px] rounded-lg text-[10.5px] font-num font-bold transition ${
                 Math.round(convUsdNum) === preset ? 'btn-gold' : 'surface-soft text-dim hover:text-main'
               }`}
             >
@@ -419,7 +419,7 @@ export function MarketsPage({
                 if (convEditing === 'COIN') setConvEditing('USD');
               }}
               data-testid="conv-asset-select"
-              className="bg-transparent text-[10.5px] font-black text-[var(--gold)] outline-none cursor-pointer"
+              className="bg-transparent py-1 min-h-[28px] text-[10.5px] font-black text-[var(--gold)] outline-none cursor-pointer"
             >
               {converterOptions.map((o) => (
                 <option key={o.code} value={o.code} className="bg-[var(--panel)] text-main">
@@ -660,10 +660,10 @@ export function MarketsPage({
                             e.stopPropagation();
                             toggleFav(c.symbol);
                           }}
-                          className="text-dim hover:text-[#F59E0B]"
+                          className="min-w-[28px] min-h-[28px] p-1.5 grid place-items-center rounded-lg text-dim hover:text-[#F59E0B]"
                           aria-label="Favorite"
                         >
-                          <Star className={`w-3 h-3 ${isFav ? 'fill-[#F59E0B] text-[#F59E0B]' : ''}`} />
+                          <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-[#F59E0B] text-[#F59E0B]' : ''}`} />
                         </button>
                       </div>
                       <p className="text-[11px] text-dim truncate">{coinDisplayName(c.base, isFa)}</p>
@@ -931,7 +931,7 @@ export function MarketsPage({
                 key={c.symbol}
                 className="grid grid-cols-[auto_1.35fr_1.15fr_auto] md:grid-cols-[auto_1.25fr_1.3fr_.8fr_.95fr_.95fr_.75fr] items-center gap-3 md:gap-4 px-4 sm:px-6 py-3.5 hover:bg-[var(--soft)] transition"
               >
-                <button type="button" onClick={() => toggleFav(c.symbol)} className="text-dim hover:text-[var(--gold)]">
+                <button type="button" onClick={() => toggleFav(c.symbol)} aria-label="Favorite" className="min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-lg text-dim hover:text-[var(--gold)]">
                   <Star className={`w-4 h-4 ${isFav ? 'fill-[var(--gold)] text-[var(--gold)]' : ''}`} />
                 </button>
 

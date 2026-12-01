@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureUserDefaults } from '../auth.js';
+import { DOLLARINO_VERSION } from '../version.js';
 import { signJwt } from '../crypto.js';
 import { normalizeDexChainId } from '../dex/screener.js';
 import { closeCopyPositionV2, executeSmartCopySignalForRule, type CopyFollowRuleRow, type CopyPositionV2Row } from '../dex/smart-copy.js';
@@ -191,11 +192,27 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
     expect(getJson.settings.minLiquidityUsd).toBe(15000);
     expect(getJson.settings.maxOpenPositions).toBe(5);
 
-    const postRes = await worker.fetch(
+    // PT-13: out-of-range values are now REFUSED per-field (422, atomic) instead of being silently
+    // clamped — the non-admin cap of 25 is enforced as a validation error, not a quiet rewrite.
+    const refusedRes = await worker.fetch(
       new Request('https://dollarino.pages.dev/api/trading/sniper', {
         method: 'POST',
         headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ maxOpenPositions: 100, chains: ['sol', 'bnb', 'arb'] }),
+      }),
+      env
+    );
+    expect(refusedRes.status).toBe(422);
+    const refusedJson = (await refusedRes.json()) as { code: string; fieldErrors: Array<{ field: string; code: string }> };
+    expect(refusedJson.code).toBe('SNIPER_CONFIG_INVALID');
+    expect(refusedJson.fieldErrors.map((e) => e.field)).toEqual(['maxOpenPositions']);
+
+    // Valid values in the same payload shape are stored exactly, chains normalized as before.
+    const postRes = await worker.fetch(
+      new Request('https://dollarino.pages.dev/api/trading/sniper', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxOpenPositions: 25, chains: ['sol', 'bnb', 'arb'] }),
       }),
       env
     );
@@ -518,23 +535,23 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
     const extDir = path.join(repoRoot, 'apps/extension');
     const downloadsDir = path.join(repoRoot, 'apps/web/public/downloads');
 
-    // Chrome manifest keeps both version and version_name aligned to 11.7.2
+    // Chrome manifest keeps both version and version_name aligned to the release version
     const chromeManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
-    expect(chromeManifest.version).toBe('11.7.2');
-    expect(chromeManifest.version_name).toBe('11.7.2');
+    expect(chromeManifest.version).toBe(DOLLARINO_VERSION);
+    expect(chromeManifest.version_name).toBe(DOLLARINO_VERSION);
     expect(chromeManifest.permissions).toContain('sidePanel');
     expect(chromeManifest.side_panel?.default_path).toBe('sidepanel.html');
 
     // Edge manifest
     const edgeManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifests/manifest.edge.json'), 'utf8'));
-    expect(edgeManifest.version).toBe('11.7.2');
-    expect(edgeManifest.version_name).toBe('11.7.2');
+    expect(edgeManifest.version).toBe(DOLLARINO_VERSION);
+    expect(edgeManifest.version_name).toBe(DOLLARINO_VERSION);
     expect(edgeManifest.permissions).toContain('sidePanel');
     expect(edgeManifest.side_panel?.default_path).toBe('sidepanel.html');
 
     // Firefox MV3 manifest uses sidebar_action + background.scripts + gecko ID (and no sidePanel/version_name)
     const firefoxManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifests/manifest.firefox.json'), 'utf8'));
-    expect(firefoxManifest.version).toBe('11.7.2');
+    expect(firefoxManifest.version).toBe(DOLLARINO_VERSION);
     expect(firefoxManifest.sidebar_action?.default_panel).toBe('sidepanel.html');
     expect(firefoxManifest.background?.scripts).toContain('background.js');
     expect(firefoxManifest.browser_specific_settings?.gecko?.id).toBe('dollarino@dollarino.app');
@@ -640,7 +657,7 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
     expect(kbFlat).toContain('🛡 Trust Wallet');
     expect(kbFlat).toContain('🛠 ابزارها و پشتیبانی');
     expect(kbFlat).toContain('⚡ حالت حرفه‌ای');
-    expect(welcomeMessage('سارا', 'simple', 'https://dollarino.pages.dev')).toContain('V11.7.2');
+    expect(welcomeMessage('سارا', 'simple', 'https://dollarino.pages.dev')).toContain(`V${DOLLARINO_VERSION}`);
 
     const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -673,7 +690,7 @@ describe('Dollarino V11.9.1 Overhaul: Accounting, Paper Copy Simulator, Sniper C
         },
       });
       const textsStart = sent.filter((s) => s.method === 'sendMessage').map((s) => String(s.body.text));
-      expect(textsStart.some((t) => t.includes('پنل ساده دلارینو (V11.7.2 · همگام با سایت)'))).toBe(true);
+      expect(textsStart.some((t) => t.includes(`پنل ساده دلارینو (V${DOLLARINO_VERSION} · همگام با سایت)`))).toBe(true);
       expect(textsStart.some((t) => t.includes('برد اول ۰٪ · سپس ۳٪ از سود'))).toBe(true);
 
       // Demo balance preset ($100,000) + manual execution mode via callbacks

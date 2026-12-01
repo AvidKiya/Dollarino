@@ -13,6 +13,9 @@ import {
   executeSmartCopySignalForRule,
   exportUserCopyVaultKeys,
   inspectAndAddCustomWallet,
+  inspectCustomWalletInput,
+  parseCopyBacktestSettings,
+  CUSTOM_WALLET_ALLOWED_FIELDS,
   partialCloseCopyPositionV2,
   pollWatchedWalletsForNewTrades,
   reconcileCopyPositionsV2,
@@ -367,19 +370,28 @@ copyTradeRoutes.post('/smart-wallets/refresh', async (c) => {
 
 copyTradeRoutes.post('/smart-wallets/custom', async (c) => {
   const user = c.get('user');
-  const body = (await c.req.json().catch(() => ({}))) as {
-    walletAddress?: string;
-    chainId?: string;
-    displayName?: string;
-  };
-  if (!body.walletAddress?.trim()) {
-    return c.json({ error: 'آدرس کیف‌پول الزامی است.' }, 400);
+  // QA-008 reachability: the body is validated against an allow-list BEFORE anything is stored, so a
+  // caller cannot smuggle a receipt, a tx hash or a performance stat into a custom wallet. The
+  // rejection names the offending fields instead of dropping them silently.
+  const rawBody: unknown = await c.req.json().catch(() => ({}));
+  const parsed = inspectCustomWalletInput(rawBody);
+  if (!parsed.ok) {
+    return c.json(
+      {
+        ok: false,
+        code: parsed.rejectedFields.length > 0 ? 'EVIDENCE_FIELDS_NOT_SETTABLE' : 'INVALID_CUSTOM_WALLET_INPUT',
+        error: parsed.error,
+        rejectedFields: parsed.rejectedFields,
+        allowedFields: CUSTOM_WALLET_ALLOWED_FIELDS,
+      },
+      400
+    );
   }
   const res = await inspectAndAddCustomWallet(c.env, {
     userId: user.id,
-    walletAddress: body.walletAddress,
-    chainId: body.chainId,
-    displayName: body.displayName,
+    walletAddress: parsed.walletAddress,
+    chainId: parsed.chainId,
+    displayName: parsed.displayName,
   });
   if (!res.ok) {
     return c.json({ ok: false, error: res.error }, 400);
@@ -421,29 +433,16 @@ copyTradeRoutes.post('/smart-wallets/:id/backtest', async (c) => {
     .first<SmartWalletTraderRow>();
   if (!trader) return c.json({ error: 'کیف‌پول تریدر یافت نشد.' }, 404);
 
-  const body = (await c.req.json().catch(() => ({}))) as Partial<{
-    orderSizeUsd: number;
-    tp1Pct: number;
-    tp2Pct: number;
-    stopLossPct: number;
-    trailingActivatePct: number;
-    trailingDropPct: number;
-    breakEvenPct: number;
-    minSafetyScore: number;
-    reverseCopy: boolean;
-  }>;
+  // Untyped on purpose: the body arrives from an untrusted client and `parseCopyBacktestSettings` is
+  // the single gate that decides what a value means. Typing it as `Partial<{orderSizeUsd: number}>`
+  // would only pretend the coercion already happened safely.
+  const body: unknown = await c.req.json().catch(() => ({}));
 
-  const report = simulateWalletCopyBacktest(trader, {
-    orderSizeUsd: Number(body.orderSizeUsd ?? 25),
-    tp1Pct: Number(body.tp1Pct ?? 30),
-    tp2Pct: Number(body.tp2Pct ?? 75),
-    stopLossPct: Number(body.stopLossPct ?? 20),
-    trailingActivatePct: Number(body.trailingActivatePct ?? 25),
-    trailingDropPct: Number(body.trailingDropPct ?? 10),
-    breakEvenPct: Number(body.breakEvenPct ?? 18),
-    minSafetyScore: Number(body.minSafetyScore ?? 60),
-    reverseCopy: Boolean(body.reverseCopy),
-  });
+  // QA-008 root B: the request body is parsed with the SAME strict contract the evidence fee uses,
+  // so `''`, `null`, `false` and objects fall back to the documented defaults instead of being
+  // coerced to 0 — a zero gas fee or a zero take-profit that nobody asked for would silently inflate
+  // every net number in the report.
+  const report = simulateWalletCopyBacktest(trader, parseCopyBacktestSettings(body));
 
   return c.json({ ok: true, traderId: id, displayName: trader.display_name, report });
 });

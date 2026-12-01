@@ -15,7 +15,9 @@ export interface PendingTradeConfirmation {
   notionalUsd?: number;
   estimatedFeesUsd?: number;
   serviceFeeRatePct?: number;
+  exchangeFeeRatePctPerSide?: number;
   exchangeFeeRoundtripPct?: number;
+  maxSlippagePct?: number | null;
   feeNotice?: string;
   riskRewardRatio?: number;
   stopLoss?: string;
@@ -28,9 +30,11 @@ export interface PendingTradeConfirmation {
   signalAgeSec?: number | null;
   setupTimestamp?: number | null;
   scannerVersion?: string | null;
+  previewVersion?: string | null;
   staleWarning?: string | null;
   staleConsentRequired?: boolean;
   staleConsentChecked?: boolean;
+  staleConsentReviewId?: string | null;
   loadingPreview?: boolean;
   previewError?: string | null;
 }
@@ -72,20 +76,21 @@ export function ConfirmTradeSheet({
   const isFa = lang === 'fa';
   const isLong = order.direction === 'LONG';
   const needsStaleConsent = Boolean((order.isStaleSetup || order.staleConsentRequired) && onToggleStaleConsent);
-  const staleBlocked = needsStaleConsent && !order.staleConsentChecked;
+  const consentMatchesReview = !order.reviewId || !order.staleConsentReviewId || order.staleConsentReviewId === order.reviewId;
+  const staleBlocked = needsStaleConsent && !(order.staleConsentChecked && consentMatchesReview);
   const previewBlocked = Boolean(order.loadingPreview) || Boolean(order.previewError);
   const confirmDisabled = Boolean(busy) || previewBlocked || staleBlocked;
 
   return createPortal(
     <div
       dir={isFa ? 'rtl' : 'ltr'}
-      className="fixed inset-0 z-[220] bg-black/70 backdrop-blur-md p-4 grid place-items-center overflow-y-auto"
+      className="fixed inset-0 z-[220] bg-black/70 backdrop-blur-md p-2.5 sm:p-4 flex items-start sm:items-center justify-center overflow-y-auto"
       onClick={onCancel}
     >
       <div
         role="dialog"
         aria-modal="true"
-        className="pop-in w-full max-w-md panel !bg-[var(--panel)] rounded-[32px] p-6 shadow-2xl space-y-5"
+        className="pop-in my-auto w-full max-w-md panel !bg-[var(--panel)] rounded-[28px] sm:rounded-[32px] p-4 sm:p-6 shadow-2xl space-y-3.5 sm:space-y-5 max-h-[calc(100dvh-1.25rem)] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
@@ -211,16 +216,27 @@ export function ConfirmTradeSheet({
                 </span>
               </div>
             )}
+            {order.maxSlippagePct !== undefined && order.maxSlippagePct !== null && (
+              <div className="flex items-center justify-between">
+                <span className="text-dim">{isFa ? 'حداکثر لغزش مجاز قیمت (Slippage)' : 'Max Allowed Slippage'}</span>
+                <span dir="ltr" className="font-num font-bold text-sub">
+                  ≤ {order.maxSlippagePct}%
+                </span>
+              </div>
+            )}
           </div>
-          {(order.setupTimestamp || order.scannerVersion || order.signalAgeSec !== undefined) && (
-            <div className="pt-2 border-t hairline flex items-center justify-between text-[10px] text-dim">
+          {(order.setupTimestamp || order.scannerVersion || order.previewVersion || order.signalAgeSec !== undefined) && (
+            <div className="pt-2 border-t hairline flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-dim">
               <span className="inline-flex items-center gap-1">
                 <Clock className="w-3 h-3" />
                 {order.setupTimestamp
                   ? `${new Date(order.setupTimestamp).toLocaleTimeString(isFa ? 'fa-IR' : 'en-US')} (${formatAgeLabel(order.signalAgeSec, order.barsAgo, isFa)})`
                   : formatAgeLabel(order.signalAgeSec, order.barsAgo, isFa)}
               </span>
-              {order.scannerVersion && <span dir="ltr">Scanner v{order.scannerVersion}</span>}
+              <span dir="ltr" className="inline-flex items-center gap-1.5">
+                {order.scannerVersion && <span>Scanner v{order.scannerVersion}</span>}
+                {order.previewVersion && <span>· Preview {order.previewVersion}</span>}
+              </span>
             </div>
           )}
         </div>
@@ -235,7 +251,7 @@ export function ConfirmTradeSheet({
               <button
                 type="button"
                 onClick={onRetryPreview}
-                className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-[11px] font-bold transition"
+                className="px-3 py-2 min-h-[36px] rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-[11px] font-bold transition"
               >
                 {isFa ? 'محاسبه مجدد پیش‌نمایش' : 'Retry Preview'}
               </button>
@@ -255,12 +271,12 @@ export function ConfirmTradeSheet({
               </span>
             </div>
             {onToggleStaleConsent && (
-              <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1 border-t border-amber-500/25 min-h-[36px]">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1 border-t border-amber-500/25 min-h-[40px]">
                 <input
                   type="checkbox"
-                  checked={Boolean(order.staleConsentChecked)}
+                  checked={Boolean(order.staleConsentChecked && consentMatchesReview)}
                   onChange={(e) => onToggleStaleConsent(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-amber-400 shrink-0"
+                  className="mt-0.5 h-5 w-5 accent-amber-400 shrink-0"
                 />
                 <span className="text-[11px] font-bold text-amber-200 leading-relaxed">
                   {isFa
@@ -290,7 +306,11 @@ export function ConfirmTradeSheet({
         </p>
 
         <div className="grid grid-cols-[1fr_1.4fr] gap-2.5">
-          <button type="button" onClick={onCancel} className="btn-ghost py-3.5 rounded-2xl text-xs font-bold inline-flex items-center justify-center gap-1.5">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="btn-ghost py-3 min-h-[44px] rounded-2xl text-xs font-bold inline-flex items-center justify-center gap-1.5"
+          >
             <XCircle className="w-4 h-4 text-loss" />
             <span>{isFa ? 'نه، منصرف شدم' : 'Cancel'}</span>
           </button>
@@ -298,7 +318,7 @@ export function ConfirmTradeSheet({
             type="button"
             disabled={confirmDisabled}
             onClick={() => void onConfirm()}
-            className="btn-emerald py-3.5 rounded-2xl text-sm font-black inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="btn-emerald py-3 min-h-[44px] rounded-2xl text-sm font-black inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <CheckCircle2 className="w-4 h-4" />
             <span>{busy || order.loadingPreview ? '...' : isFa ? 'تایید می‌کنم' : 'Confirm'}</span>

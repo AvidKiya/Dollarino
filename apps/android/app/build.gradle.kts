@@ -2,8 +2,8 @@ plugins {
     id("com.android.application")
 }
 
-val dollarinoVersionName = providers.gradleProperty("DOLLARINO_VERSION").orElse("11.7.2")
-val dollarinoVersionCode = providers.gradleProperty("DOLLARINO_VERSION_CODE").map { it.toInt() }.orElse(110702)
+val dollarinoVersionName = providers.gradleProperty("DOLLARINO_VERSION").orElse("11.7.4")
+val dollarinoVersionCode = providers.gradleProperty("DOLLARINO_VERSION_CODE").map { it.toInt() }.orElse(110704)
 val dollarinoApiBase = providers.gradleProperty("DOLLARINO_API_BASE").orElse("https://dollarino.pages.dev")
 
 android {

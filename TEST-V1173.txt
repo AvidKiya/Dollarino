@@ -1,0 +1,255 @@
+
+> dollarino@11.7.3 test
+> npm test --workspace=packages/core && npm test --workspace=apps/web && npm test --workspace=apps/worker
+
+
+> @dollarino/core@1.0.0 test
+> vitest run
+
+
+[1m[30m[46m RUN [49m[39m[22m [36mv4.1.12 [39m[90m/home/user/Dollarino/packages/core[39m
+
+ [32m✓[39m src/__tests__/pt10-pt11-backtester-fills.test.ts [2m([22m[2m10 tests[22m[2m)[22m[32m 12[2mms[22m[39m
+ [32m✓[39m src/__tests__/core.test.ts [2m([22m[2m20 tests[22m[2m)[22m[33m 960[2mms[22m[39m
+     [33m[2m✓[22m[39m compiles and runs all SAMPLE_CUSTOM_STRATEGIES cleanly with chart plots and signals [33m 598[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m2 passed[39m[22m[90m (2)[39m
+[2m      Tests [22m [1m[32m30 passed[39m[22m[90m (30)[39m
+[2m   Start at [22m 23:25:05
+[2m   Duration [22m 1.61s[2m (transform 847ms, setup 0ms, import 990ms, tests 972ms, environment 0ms)[22m
+
+
+> @dollarino/web@1.0.0 test
+> vitest run
+
+
+[1m[30m[46m RUN [49m[39m[22m [36mv4.1.12 [39m[90m/home/user/Dollarino/apps/web[39m
+
+ [32m✓[39m src/__tests__/qa003-web-logic.test.ts [2m([22m[2m3 tests[22m[2m)[22m[32m 7[2mms[22m[39m
+ [32m✓[39m src/__tests__/qa004-d16-d19-react.test.tsx [2m([22m[2m5 tests[22m[2m)[22m[33m 804[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m2 passed[39m[22m[90m (2)[39m
+[2m      Tests [22m [1m[32m8 passed[39m[22m[90m (8)[39m
+[2m   Start at [22m 23:25:08
+[2m   Duration [22m 2.95s[2m (transform 680ms, setup 0ms, import 1.12s, tests 811ms, environment 1.02s)[22m
+
+
+> @dollarino/worker@1.0.0 test
+> vitest run
+
+
+[1m[30m[46m RUN [49m[39m[22m [36mv4.1.12 [39m[90m/home/user/Dollarino/apps/worker[39m
+
+ [32m✓[39m src/__tests__/v115-upgrade.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 12813[2mms[22m[39m
+     [33m[2m✓[22m[39m eliminates 402 subscription locks and provides lightweight ?lite=1 dashboard fast path [33m 4320[2mms[22m[39m
+     [33m[2m✓[22m[39m controls signal publishing independently between Telegram channels and Bot Users with instant cache invalidation [33m 734[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces strict Owner-only guards for D1 database management, fee credits, backup, restore, and wipe [33m 3720[2mms[22m[39m
+ [32m✓[39m src/__tests__/telegram-bot.test.ts [2m([22m[2m15 tests[22m[2m)[22m[33m 17704[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces pre-auth phone KYC gate, rejects third-party contacts, unlocks menus after own-contact verification, and issues web magic login [33m 463[2mms[22m[39m
+     [33m[2m✓[22m[39m links web account via /start LINK-CODE after phone KYC and configures KCEX + Trade Quantities [33m 427[2mms[22m[39m
+     [33m[2m✓[22m[39m supports Simple/Pro UI mode, 4-step Wizard, Trust Wallet address registration & DexScreener live search via Telegram [33m 666[2mms[22m[39m
+     [33m[2m✓[22m[39m supports Subscription TRC20 invoice, TXID verify, Super Admin 944021185 panel, CSV/JSON reports & admin permissions [33m 842[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces paid-only gating, collapsible colored inline menus, My AI training, and unified Online Support [33m 759[2mms[22m[39m
+     [33m[2m✓[22m[39m verifies HTTP Worker APIs for Extension Key Auth, UI Preferences, DexScreener AI/Trades, Trust Wallet & Admin Overview [33m 3830[2mms[22m[39m
+     [33m[2m✓[22m[39m renders RTL watermarked Profit & Signal Closed PNG cards, handles channel signals, copy-trader confirmation & anti-scam policy [33m 2544[2mms[22m[39m
+     [33m[2m✓[22m[39m supports v9.5 Telegram avatar proxy, instant AI scan-now fallback, price alerts CRUD, and AI->Human support escalation [33m 634[2mms[22m[39m
+     [33m[2m✓[22m[39m handles /wizard, /myai, Trust Wallet DApp keyboard button, web_auth__REF_ deep-link, and escapes AWAIT_SUPPORT_MSG cleanly on menu button taps [33m 322[2mms[22m[39m
+     [33m[2m✓[22m[39m v9.8: sends dual Mini App + Google PWA install buttons with reusable tg_login token, connects TON/Bitunix/optional-KCEX, and discovers multi-chain DEX pairs [33m 379[2mms[22m[39m
+     [33m[2m✓[22m[39m v9.8.1: delivers always-on 24/7 AI signals even when all users have bot STOPPED, plus AI analysis, news, alert, and platform promos to channel & bot [33m 414[2mms[22m[39m
+     [33m[2m✓[22m[39m v9.9: supports Dedicated Multi-Model AI Chat, Chart Image Vision & Setup Extraction in Web API and Telegram Bot + Creator Avid Kiya attribution [33m 846[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces strict single-engine mutual exclusion and 15m/30m radar & news cadence [33m 1153[2mms[22m[39m
+ [32m✓[39m src/__tests__/security-referral.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 10472[2mms[22m[39m
+     [33m[2m✓[22m[39m blocks direct web email signup by default, verifies Telegram Login Widget, and lets user edit profile while locking verified phone [33m 776[2mms[22m[39m
+     [33m[2m✓[22m[39m prevents self-referral IP farming, blocks $0 gift commission unlock, and processes legitimate tiered payout + refund [33m 3976[2mms[22m[39m
+     [33m[2m✓[22m[39m does not burn calls_today on non-LLM resolution, auto-repairs hilinkup "deep" model, and reports AI_DAILY_CAP_REACHED cleanly [33m 369[2mms[22m[39m
+     [33m[2m✓[22m[39m never returns fake price 100, isolates PAPER/LIVE daily loss, and activates auto-trading with 1 click in Telegram [33m 1325[2mms[22m[39m
+ [32m✓[39m src/__tests__/wave4-polish.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 9716[2mms[22m[39m
+     [33m[2m✓[22m[39m provides live Hyperliquid/Jupiter/GMX/dYdX markets, Agent Wallet encrypted connect, Perp orders & live positions [33m 1240[2mms[22m[39m
+     [33m[2m✓[22m[39m converts natural ideas to Pine/Python strategies, exposes last_ai_reason, and alerts Telegram on Copy-Vault key export [33m 4188[2mms[22m[39m
+ [32m✓[39m src/__tests__/v1195-live-verification-and-auth.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 11103[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. Blocks disposable emails, creates unverified user in free Demo mode, and locks ALL LIVE trading routes until verified [33m 2044[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. Verifies 6-digit Email OTP via Resend mock, unlocks LIVE trading, and supports Email OTP Password Reset [33m 675[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Prevents unverified wallet hijacking, enforces Telegram phone-KYC + anti-Sybil free-trade check, and masks Admin email secrets [33m 890[2mms[22m[39m
+     [33m[2m✓[22m[39m 4. Non-admin real user end-to-end: signup -> login -> link code -> non-admin Telegram Bot menu, phone KYC & strict admin denial [33m 3926[2mms[22m[39m
+[90mstderr[2m | src/__tests__/v116-dapp-upgrade.test.ts[2m > [22m[2mV11.6 Trust Wallet DApp Integration, ECDSA Verification & Live 24/7 Execution[2m > [22m[2msupports Web3 EIP-191 signup/login, complete-profile, username/email login, TOTP 2FA challenge, and masks google_client_secret in admin overview
+[22m[39m[auth] 401 invalid jwt
+
+ [32m✓[39m src/__tests__/v116-dapp-upgrade.test.ts [2m([22m[2m8 tests[22m[2m)[22m[33m 10834[2mms[22m[39m
+     [33m[2m✓[22m[39m verifies ECDSA ecrecover personal_sign, rejects mismatched signatures & blocks nonce replay [33m 770[2mms[22m[39m
+     [33m[2m✓[22m[39m registers 1-click Hyperliquid ApproveAgent via /api/dex/perp-approve-agent and builds live EVM & Solana swaps [33m 503[2mms[22m[39m
+     [33m[2m✓[22m[39m executes real on-chain Copy-Vault swap in Listing Sniper when LIVE + AUTO and funded [33m 524[2mms[22m[39m
+     [33m[2m✓[22m[39m rejects LIVE LIMIT manual order without Agent Key/Exchange instead of using paper_balance, while allowing PAPER LIMIT [33m 1657[2mms[22m[39m
+     [33m[2m✓[22m[39m removes default copy-traders, issues banking invoices, restores paper_balance on DEX/sniper close, and closes perp orders [33m 869[2mms[22m[39m
+     [33m[2m✓[22m[39m supports Web3 EIP-191 signup/login, complete-profile, username/email login, TOTP 2FA challenge, and masks google_client_secret in admin overview [33m 1649[2mms[22m[39m
+     [33m[2m✓[22m[39m settles debt first and credits overflow to fee_prepaid_credit_usd, cancels PENDING_SIGN DEX trades, and batch-closes all 4 position sources [33m 847[2mms[22m[39m
+ [32m✓[39m src/__tests__/v10-upgrade.test.ts [2m([22m[2m9 tests[22m[2m)[22m[33m 10106[2mms[22m[39m
+     [33m[2m✓[22m[39m charges 0% on PAPER & LIVE losses and records exact 5% server fee strictly on LIVE profit [33m 1002[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces $10 USD minimum live Trust Wallet balance while keeping $10,000 Demo Simulator free [33m 464[2mms[22m[39m
+     [33m[2m✓[22m[39m ships 25+ free TradingView indicators, free alert CRUD, webhook ingestion & config reset-defaults [33m 306[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces 5% profit-fee grace limit, late penalty, LIVE lock & prepaid credit auto-deduct [33m 1391[2mms[22m[39m
+     [33m[2m✓[22m[39m supports fresh owner bootstrap, real chronological dashboard equityCurve, Hyperliquid agent routing, and production readiness checks [33m 841[2mms[22m[39m
+     [33m[2m✓[22m[39m V10.2 enforces non-withdrawable referral fee-credits gated by unique wallet, >=$10 balance, and real LIVE trading [33m 1385[2mms[22m[39m
+ [32m✓[39m src/__tests__/v11-upgrade.test.ts [2m([22m[2m9 tests[22m[2m)[22m[33m 11037[2mms[22m[39m
+     [33m[2m✓[22m[39m persists Risk Terms Acceptance, allows customizable $50-$10M Paper Wallet, and isolates Copy Follow from multi-engine execution [33m 1295[2mms[22m[39m
+     [33m[2m✓[22m[39m grants 3 free profitable LIVE trades (0%), charges 3% thereafter, and keeps open LIVE trades manageable even when locked [33m 1392[2mms[22m[39m
+     [33m[2m✓[22m[39m restricts TradingView Webhooks & signal broadcast channels strictly to Admins/Owner while allowing PM personal bots for regular users [33m 474[2mms[22m[39m
+     [33m[2m✓[22m[39m runs Central Treasury Bank Wallet (BIP39 Mnemonic Vault, Trust Wallet Connect, $10+ deposits & Admin approval) [33m 709[2mms[22m[39m
+     [33m[2m✓[22m[39m discovers New Listings & Booming Meme Coins via LISTING_SNIPER and deduplicates events over 24h [33m 812[2mms[22m[39m
+     [33m[2m✓[22m[39m parses live ArzDigital & AlanChand Persian-numeral USDT/IRT pages and computes dynamic capital-capped settings [33m 383[2mms[22m[39m
+     [33m[2m✓[22m[39m V11.3 strictly isolates PAPER vs LIVE wallet balances, trades, stats, and rejects unready LIVE bot start [33m 1033[2mms[22m[39m
+     [33m[2m✓[22m[39m V11.4 enforces strict pre-trade onboarding gate (mode + risk terms), full sniper workbench settings, and ArzDigital Tether rate priority [33m 819[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt01-global-budget-cap.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 9132[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-01 core reproduction: global bot_budget_usd=10 never allows Copy Trade orderSize=20 to lock > $10 [33m 1149[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-01 cross-engine all-five & concurrency: copy + sniper + AI/manual/LIMIT never breach global cap and release cleanly on cancel/close [33m 2453[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-01 pending LIMIT reservation + idempotency + single-release lock across engines [33m 1445[2mms[22m[39m
+ [32m✓[39m src/__tests__/v1194-overhaul.test.ts [2m([22m[2m6 tests[22m[2m)[22m[33m 8835[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. Reflects entry fees in trades.realized_pnl immediately, reconciles equity, and handles SPOT optional SL/TP cleanly [33m 761[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. Charges 3% LIVE profit-share fee on manual close and batch close past free tier [33m 880[2mms[22m[39m
+     [33m[2m✓[22m[39m 5. Enforces Admin security guards (RBAC wallet, settings blocklist, redacted restore protection, atomic fee decision, GET /users) [33m 2328[2mms[22m[39m
+     [33m[2m✓[22m[39m 6. Persists public live-proof snapshot in runtime_snapshots and keeps ensureUserCopyVault race-safe [33m 669[2mms[22m[39m
+ [32m✓[39m src/__tests__/qa002-fixes-verification.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 8546[2mms[22m[39m
+     [33m[2m✓[22m[39m D02 & D05: Validates MARKET/LIMIT SL, TP, leverage bounds & provides side-effect-free /orders/preview [33m 1467[2mms[22m[39m
+     [33m[2m✓[22m[39m D04: Reconciles PAPER round-trip open -> TP1 partial -> final close without losing dust margin [33m 685[2mms[22m[39m
+     [33m[2m✓[22m[39m QA-002 D01/D02/D15/D17/D20/FTU-03: enforces strict bootstrap-owner, manual/limit validation, sanitized OHLC candles, Persian My-AI parsing & JSON body guards [33m 2460[2mms[22m[39m
+ [32m✓[39m src/__tests__/qa004-d19-lock.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 7602[2mms[22m[39m
+     [33m[2m✓[22m[39m rejects single-field tampering across tp2, tp3, tp1, stopLoss, price, leverage, mode, marketType, margin, fees, and scannerVersion (even with executeNow=false) [33m 1721[2mms[22m[39m
+     [33m[2m✓[22m[39m rejects account/config drift (margin_pct, market_type, paper_balance) between review and execute with 409 and creates zero trades [33m 334[2mms[22m[39m
+     [33m[2m✓[22m[39m requires explicit staleConsentAccepted=true for stale signals and still blocks invalidated SL even with consent [33m 593[2mms[22m[39m
+     [33m[2m✓[22m[39m DEV-007 D19: binds previewVersion, feeRate, maxSlippagePct, and per-review staleConsentReviewId into lock contract [33m 1315[2mms[22m[39m
+ [32m✓[39m src/__tests__/section10-security-and-surfaces.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 7462[2mms[22m[39m
+     [33m[2m✓[22m[39m adds strict security headers and no-store cache protection on private API responses [33m 3486[2mms[22m[39m
+ [32m✓[39m src/__tests__/v1191-overhaul.test.ts [2m([22m[2m6 tests[22m[2m)[22m[33m 7185[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. Normalizes DEX chains consistently and enforces Sniper defaults (70/$15k/5) and non-admin cap (25) [33m 1653[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Executes Copy Trade PAPER_SIMULATOR open/close with paper_balance & wallet_ledger updates [33m 306[2mms[22m[39m
+     [33m[2m✓[22m[39m 4. Enforces Site Maintenance Lock (503 for users, open for Admin), User Popups Ack, Trust Playbook & Admin 3% Fee Report [33m 887[2mms[22m[39m
+     [33m[2m✓[22m[39m 6. Telegram Bot V11.9.1 Simple Mode Site-Parity Dashboard, Mode/Demo Controls, 5-Bucket Positions & Multi-Browser Extensions [33m 634[2mms[22m[39m
+ [32m✓[39m src/__tests__/section9-telegram-admin.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 7429[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces granular hasPerm in Telegram admin-menu, blocks self-block, secures atomic tx_approve, and neutralizes CSV formula injection [33m 917[2mms[22m[39m
+     [33m[2m✓[22m[39m prevents Telegram cross-user signal/copy-trade hijacking, double-spend wallet payment, gift-code race, and unverified LIVE starts [33m 726[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces owner-only RBAC on infra/treasury/DB routes, returns overview serverFees contract, handles atomic order/fee review, and preserves data integrity on restore/wipe/delete [33m 1682[2mms[22m[39m
+ [32m✓[39m src/__tests__/v116-overhaul.test.ts [2m([22m[2m2 tests[22m[2m)[22m[33m 5428[2mms[22m[39m
+     [33m[2m✓[22m[39m returns quantitative AI verdict, executes PAPER direct-buy with Sniper settings & restores balance [33m 1485[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt12-pt13-order-schema-sniper-config.test.ts [2m([22m[2m11 tests[22m[2m)[22m[33m 7673[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-12: LONG with TP2<TP1 and its SHORT mirror are refused before queueing [33m 324[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-12: zero / negative / NaN prices are refused with field-level violations, no reservation left behind [33m 304[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-12 queue→fill: a market already through the stored SL cancels the order instead of filling it [33m 305[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-12 queue→fill: a legacy row (schema_version NULL) is re-validated with the SAME schema and still fills when healthy [33m 410[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-12 queue→fill: a healthy touch still fills and opens the trade (gate does not over-block) [33m 492[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-12: TP/SL edits on an open position reuse the schema (SL may trail to break-even, but never cross TP1) [33m 649[2mms[22m[39m
+ [32m✓[39m src/__tests__/v117-overhaul.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 8023[2mms[22m[39m
+     [33m[2m✓[22m[39m issues unified Profit Cards across PERP + DEX + COPY, all 8 periods (incl. 3M/6M/TRADE), renders PNGs in 16:9 & 9:16, and supports Admin Revoke & Bot Monitor [33m 1773[2mms[22m[39m
+     [33m[2m✓[22m[39m exposes 3M/6M/Single-Trade & 9:16 Story cards and granular notification/currency settings in Telegram Bot [33m 797[2mms[22m[39m
+     [33m[2m✓[22m[39m supports Google OAuth Admin configuration + health check, 5m Sniper Pro filters & Pine v5 primitives API [33m 521[2mms[22m[39m
+     [33m[2m✓[22m[39m V11.7.1: bot/start persists default engine from empty active_engines_json, builds Solana Vault Fund TX, and computes % TP/SL [33m 458[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt03-myai-direction-and-guard.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 7052[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-03 core reproduction: parses "فقط معاملات لانگ روی BTC تایم فریم 1h حد ضرر 2 درصد حد سود 4 درصد اهرم 3" as LONG_ONLY [33m 503[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-03 handles Arabic Yeh/Kaf, ZWNJ, Persian synonyms, English short-only, negation & contradictory inputs [33m 608[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-03 enforces directionMode as a hard guard at compiler/evaluator and order execution levels [33m 616[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-03 blocks ambiguous activation across API, execution & Telegram and syncs direction upon clarification [33m 1101[2mms[22m[39m
+ [32m✓[39m src/__tests__/v1172-release.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 7336[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. Admin/Owner account delete resets all data/balances/wallets to 0 while preserving account, credentials & admin role [33m 2030[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. Admin/Owner accounts have zero fees, zero rate limits, and bypass $10 live minimum [33m 711[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Automatically assigns Owner/Admin referral code when signing up without referral code (Telegram + Providers + Helper) [33m 491[2mms[22m[39m
+ [32m✓[39m src/__tests__/section8-services-pricing-auth.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 6287[2mms[22m[39m
+     [33m[2m✓[22m[39m supports WALLET fee-credit gift codes (debt-first + prepaid credit without wallet inflation) and atomic usage limit [33m 432[2mms[22m[39m
+     [33m[2m✓[22m[39m syncs /server-fees/prepay receiver, prevents treasury vs fee-ledger double-credit, preserves open LIVE bots on REJECT/LOCK, and blocks PAPER_SIMULATOR referral unlock [33m 1450[2mms[22m[39m
+     [33m[2m✓[22m[39m hardens /register has_custom_password, /profile username 409 & password checks, /upgrade-demo disposable email, and full /account deletion cleanup [33m 704[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt07-strategy-validation-lifecycle.test.ts [2m([22m[2m9 tests[22m[2m)[22m[33m 7174[2mms[22m[39m
+     [33m[2m✓[22m[39m a validated strategy activates, becomes ACTIVE, and arms the STRATEGY engine [33m 448[2mms[22m[39m
+     [33m[2m✓[22m[39m editing validated code resets the verdict to DRAFT, disarms the account, and reports STRATEGY_CODE_CHANGED [33m 670[2mms[22m[39m
+     [33m[2m✓[22m[39m concurrent validate + activate converge on exactly one ACTIVE verdict bound to the stored code hash [33m 548[2mms[22m[39m
+     [33m[2m✓[22m[39m deleting a strategy clears the account key and leaves no ACTIVE verdict behind [33m 349[2mms[22m[39m
+ [32m✓[39m src/__tests__/section1-demo-accounting-and-engines.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 7509[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. Serializes concurrent PAPER trade entries, prevents slot-cap burst & preserves paper_balance + margin_used === $10,000 [33m 1298[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. Exposes myAiTrained=false on dashboard and blocks untrained MY_AI from opening trades in Bot DO [33m 715[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Queues autonomous entries as PENDING_CONFIRM in MANUAL_CONFIRM mode and executes once via POST /signals/:id/confirm [33m 761[2mms[22m[39m
+     [33m[2m✓[22m[39m 5. Returns liveAccounting on /live-ticks with 0 repeat D1 reads, reflects locked equity in recommended-preview, and resets open paper positions on closeOpenPaper [33m 421[2mms[22m[39m
+ [32m✓[39m src/__tests__/section6-copy-smart-vault.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 6785[2mms[22m[39m
+     [33m[2m✓[22m[39m handles CLOSE_50 + CLOSE in PAPER_SIMULATOR without losing partial margin/PnL or drifting multi-position rule margin, and blocks concurrent double close [33m 1709[2mms[22m[39m
+     [33m[2m✓[22m[39m guards CONFIRM & DISMISS against double-execution/double-margin-release and enforces LIVE onboarding/verification gates [33m 511[2mms[22m[39m
+     [33m[2m✓[22m[39m does not trigger false break-even/trailing stop when 0, reconciles after rule deletion via LEFT JOIN, and handles site-trader confirm-publish [33m 322[2mms[22m[39m
+ [32m✓[39m src/__tests__/qa003-fixes.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 7409[2mms[22m[39m
+     [33m[2m✓[22m[39m D01: blocks /api/admin/* without TOTP, blocks admin /2fa/disable, allows regular user /2fa/disable [33m 376[2mms[22m[39m
+     [33m[2m✓[22m[39m D17: handles spaceless Persian MyAI input & surfaces riskWarnings in /api/my-ai/chat [33m 570[2mms[22m[39m
+     [33m[2m✓[22m[39m D23: computes true cashflow-adjusted paper ROI after wallet reset and balance changes [33m 894[2mms[22m[39m
+     [33m[2m✓[22m[39m D22: exposes transparent platform (0%) vs simulated exchange (0.05%/side) fees in preview and closedTrades [33m 422[2mms[22m[39m
+     [33m[2m✓[22m[39m D19: scanner emits setup metadata/hash and execute rejects mismatched, SL-invalidated, or unconfirmed stale setups [33m 837[2mms[22m[39m
+ [32m✓[39m src/__tests__/section7-portfolio-cards-reports.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 6739[2mms[22m[39m
+     [33m[2m✓[22m[39m merges all 5 engines in /dashboard charts & profitFactor without double-counting smartCopy partial pnl_usd in unrealized_pnl_usd [33m 539[2mms[22m[39m
+     [33m[2m✓[22m[39m prevents PAPER DEX/Copy leakage into LIVE profit cards, includes closed PERP in LIVE cards, verifies signatures/revocation, and enforces 3% fee after 3 free LIVE wins [33m 1921[2mms[22m[39m
+ [32m✓[39m src/__tests__/trust-wallet-redesign.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 6483[2mms[22m[39m
+     [33m[2m✓[22m[39m toggles Manual Approval vs 24/7 Full Auto-Trade cleanly and reports wallet permissions [33m 1253[2mms[22m[39m
+     [33m[2m✓[22m[39m requires connected Trust Wallet / Perp Agent before launching LIVE bot mode [33m 372[2mms[22m[39m
+     [33m[2m✓[22m[39m generates direct Trust Wallet DApp handoff auto-login links and saves all 4 chain addresses atomically [33m 650[2mms[22m[39m
+ [32m✓[39m src/__tests__/d1-read-optimization.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 6235[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Eliminates repeat D1 queries via getBatchSystemSettings, resolveTelegramBotToken, live-ticks?poll=1 & dashboard?lite=1 caches [33m 675[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt05-myai-unified-readiness.test.ts [2m([22m[2m8 tests[22m[2m)[22m[33m 6291[2mms[22m[39m
+     [33m[2m✓[22m[39m refuses MY_AI on the bulk engine selector with the SAME code as /my-ai/activate, and never arms the flag [33m 390[2mms[22m[39m
+     [33m[2m✓[22m[39m refuses the single-engine toggle to enable an untrained MY_AI (400, same code) [33m 310[2mms[22m[39m
+     [33m[2m✓[22m[39m arms a TRAINED agent on every surface and keeps the stored flag, engine list and strategy_key in agreement [33m 383[2mms[22m[39m
+     [33m[2m✓[22m[39m concurrent all-five selections from two callers converge on one consistent state (no half-armed MY_AI) [33m 308[2mms[22m[39m
+     [33m[2m✓[22m[39m reset clears the stored intent and returns the untrained readiness verdict [33m 324[2mms[22m[39m
+ [32m✓[39m src/__tests__/clean-admin-bootstrap.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 5857[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. Ships clean-slate secrets/handles while keeping standard public auth toggles enabled & Wallet EIP-191 working [33m 481[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Ships zero default admin credentials (D01), supports atomic one-time bootstrap token + TOTP + password/JWT security (D03, D11) [33m 1551[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt02-sniper-candidate-validation.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 5765[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-02 rejects chain/address mismatches, unverified quotes, unknown safety, honeypot/high tax & client tampering [33m 358[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-02 scan-now issues candidateId with provenance/TTL; stale quote & tampering fail, valid candidateId executes in PAPER & LIVE [33m 999[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-02 enforces sniper_networks_json and re-verifies sniper signal confirmation server-side [33m 310[2mms[22m[39m
+ [32m✓[39m src/__tests__/section3-terminal-markets.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 5822[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. LIMIT orders validate price & SL/TP direction, never fall through to MARKET, wake DO, and preserve market_type + margin_pct on fill [33m 1110[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. POST /positions/:id/partial-close executes fractional close (50%), credits paper balance + ledger, then closes remainder cleanly [33m 572[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. SPOT SHORT rejected, pending order DELETE cancels PENDING cleanly, Market Overview & Alerts & USDT-IRT rate work [33m 302[2mms[22m[39m
+ [32m✓[39m src/__tests__/official-ecosystem-171.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 5645[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. Strictly separates 01 Signals, 02 Results, 07 News, and Official Main Channel routing [33m 917[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt04-myai-percent-vs-atr.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 5809[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-04 MYAI-PERCENT-CONTRACT: enforces exact 2% SL & explicit TP splits across different ATR regimes, unlike ATR mode [33m 359[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-04 preserves exact 2% SL under entry gaps in both backtester and live execution order placement [33m 512[2mms[22m[39m
+     [33m[2m✓[22m[39m PT-04 supports PERCENT vs ATR mode switching, rejects bad TP splits, reports ATR distance honestly, and syncs bot_configs [33m 638[2mms[22m[39m
+ [32m✓[39m src/__tests__/pine-v6-supercharts.test.ts [2m([22m[2m6 tests[22m[2m)[22m[33m 5564[2mms[22m[39m
+     [33m[2m✓[22m[39m compiles and runs all built-in Pine v5/v6 and Python sample templates cleanly [33m 958[2mms[22m[39m
+     [33m[2m✓[22m[39m returns 1w candles & indicators from /api/trading/market/overview [33m 395[2mms[22m[39m
+ [32m✓[39m src/__tests__/section5-dex-sniper-trust.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 5592[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. reconciles Perp DEX TP/SL atomically once, records exit_price/pnl_usd/closed_at & LIVE server fee [33m 549[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. handles PAPER mode atomically in /trustwallet/dex-trades, aligns ?mode= filter, & guards /confirm [33m 311[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. enforces LIVE gates on /trustwallet/dex-trades & sniper, sets peak_price_usd, and caps PENDING_SIGN spam [33m 842[2mms[22m[39m
+ [32m✓[39m src/__tests__/section2-promode-actions-and-popups.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 6290[2mms[22m[39m
+     [33m[2m✓[22m[39m 1. PATCH /positions/:id/tpsl validates direction ordering, permits breakeven SL, clears TP2/TP3 when null, and invalidates cache [33m 461[2mms[22m[39m
+     [33m[2m✓[22m[39m 2. POST /bot/stop (settleOpen: true) & POST /bot/kill-switch settle CEX, DEX, Copy V2, Perp & pending orders atomically [33m 862[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Popups appear on /dashboard, disappear immediately after POST /popups/:id/ack, and notifications clear on read [33m 711[2mms[22m[39m
+ [32m✓[39m src/__tests__/section4-ai-myai-backtest.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 6098[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces untrained My AI guard, supports Persian chat training, backtesting, multi-engine activation & reset [33m 940[2mms[22m[39m
+     [33m[2m✓[22m[39m supports AI assistant chat, model switching, BYOAI SSRF guard & CRUD, Chart AI normalization, and Pine Script backtest [33m 508[2mms[22m[39m
+ [32m✓[39m src/__tests__/v105-upgrade.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 5564[2mms[22m[39m
+     [33m[2m✓[22m[39m stores encrypted Telegram Bot Token in D1, configures webhook, masks secrets in /overview, and resolves D1 token before Env [33m 435[2mms[22m[39m
+     [33m[2m✓[22m[39m discovers profitable site traders automatically, promotes in 1 click, and auto-publishes into /api/public/copy-traders [33m 523[2mms[22m[39m
+ [32m✓[39m src/__tests__/wave5-onchain-crypto.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 6126[2mms[22m[39m
+     [33m[2m✓[22m[39m enforces 2FA Telegram PIN and executes direct EVM & Solana Copy-Vault withdrawals [33m 1306[2mms[22m[39m
+[90mstderr[2m | src/__tests__/arena-ai-upgrade.test.ts[2m > [22m[2mArena AI + DeepSeek Full Stack Upgrade Suite[2m > [22m[2mfails over cleanly from Slot 1 to Arena AI in Dedicated Chat with live telemetry context + extracts setup
+[22m[39m[AI gateway failover] paie_3198665eeb3d005b23324c55 deepseek-chat upstream unavailable
+
+ [32m✓[39m src/__tests__/arena-ai-upgrade.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 5395[2mms[22m[39m
+     [33m[2m✓[22m[39m configures DeepSeek + Arena AI via Admin Panel, discovers live models, and recovers 429 retries [33m 921[2mms[22m[39m
+ [32m✓[39m src/__tests__/security-hardening-audit.test.ts [2m([22m[2m7 tests[22m[2m)[22m[33m 5623[2mms[22m[39m
+     [33m[2m✓[22m[39m prevents vault/export-keys password bypass, restricts extension keys from sensitive routes, and verifies passwords properly [33m 725[2mms[22m[39m
+     [33m[2m✓[22m[39m prevents concurrent position double-close credit duplication and atomic gift-code race [33m 695[2mms[22m[39m
+ [32m✓[39m src/__tests__/v119-overhaul.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 4913[2mms[22m[39m
+     [33m[2m✓[22m[39m starts fresh users with all trading engines OFF by default and rejects empty activeEngines on /bot/start [33m 404[2mms[22m[39m
+ [32m✓[39m src/__tests__/v1193-live-auth-chart-fixes.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 4579[2mms[22m[39m
+     [33m[2m✓[22m[39m 3. Ratchets dex_trades stop_loss_usd via sniper_trailing_enabled and closes on trailing pull-back [33m 312[2mms[22m[39m
+ [32m✓[39m src/__tests__/mobile-android-push.test.ts [2m([22m[2m2 tests[22m[2m)[22m[33m 4576[2mms[22m[39m
+     [33m[2m✓[22m[39m registers Android device, mirrors trade/TP/Telegram alerts into mobile inbox + FCM, and supports feed/ack/test [33m 367[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt06-klines-data-quality.test.ts [2m([22m[2m8 tests[22m[2m)[22m[33m 4018[2mms[22m[39m
+ [32m✓[39m src/__tests__/smart-copy-v2.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 844[2mms[22m[39m
+ [32m✓[39m src/__tests__/pt08-pt09-copy-simulation.test.ts [2m([22m[2m8 tests[22m[2m)[22m[32m 11[2mms[22m[39m
+[90mstderr[2m | src/__tests__/deploy-parity.test.ts[2m > [22m[2mDeploy parity: UI version == Worker version (no stale-Worker 404s)[2m > [22m[2mkeeps onboarding route available for the risk-terms flow that broke in production
+[22m[39m[auth] 401 missing token { hasCustom: [33mfalse[39m, hasAuth: [33mfalse[39m, hasCookie: [33mfalse[39m }
+
+ [32m✓[39m src/__tests__/deploy-parity.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 480[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m49 passed[39m[22m[90m (49)[39m
+[2m      Tests [22m [1m[32m252 passed[39m[22m[90m (252)[39m
+[2m   Start at [22m 23:25:11
+[2m   Duration [22m 202.01s[2m (transform 5.29s, setup 0ms, import 54.68s, tests 340.97s, environment 5ms)[22m
+
+TEST_EXIT=0

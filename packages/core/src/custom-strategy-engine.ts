@@ -147,6 +147,14 @@ export interface CustomStrategyEvalResult {
   overlay: boolean;
   errors: string[];
   warnings: string[];
+  /** PT-07: line-addressable diagnostics (undefined identifiers, syntax, unsupported features). */
+  diagnostics?: Array<{
+    severity: 'error' | 'warning';
+    line: number | null;
+    column: number | null;
+    message: string;
+    code: string;
+  }>;
   signals: StrategySignalOutput[];
   plots: CustomPlotSeries[];
   markers: CustomChartMarker[];
@@ -4988,15 +4996,76 @@ export function evaluateVisualStrategy(
   );
 }
 
+/** PT-07: one structured diagnostic entry per compile/validation problem. */
+export interface CustomStrategyDiagnostic {
+  severity: 'error' | 'warning';
+  /** 1-based line number when the message carries one, otherwise null. */
+  line: number | null;
+  column: number | null;
+  message: string;
+  /** Machine-readable class so a UI can group diagnostics instead of regexing text. */
+  code:
+    | 'UNDEFINED_IDENTIFIER'
+    | 'SYNTAX'
+    | 'UNBALANCED_BRACKET'
+    | 'UNCLOSED_STRING'
+    | 'EXPRESSION'
+    | 'UNSUPPORTED'
+    | 'EMPTY_CODE'
+    | 'NaN_SERIES'
+    | 'OTHER';
+}
+
+function classifyDiagnostic(message: string): CustomStrategyDiagnostic['code'] {
+  const m = message.toLowerCase();
+  if (m.includes('undefined identifier')) return 'UNDEFINED_IDENTIFIER';
+  if (m.includes('unclosed string')) return 'UNCLOSED_STRING';
+  if (m.includes("unclosed '") || m.includes('unexpected \'') || m.includes('unexpected token')) return 'UNBALANCED_BRACKET';
+  if (m.includes('unsupported') || m.includes('not supported')) return 'UNSUPPORTED';
+  if (m.includes('nan')) return 'NaN_SERIES';
+  if (m.includes('empty')) return 'EMPTY_CODE';
+  if (m.includes('expression')) return 'EXPRESSION';
+  if (m.includes('syntax')) return 'SYNTAX';
+  return 'OTHER';
+}
+
+/**
+ * PT-07: turn the flat error/warning strings into line-addressable diagnostics.
+ * `Line 12: Undefined identifier 'foo'` -> { severity:'error', line:12, code:'UNDEFINED_IDENTIFIER' }.
+ */
+export function buildStrategyDiagnostics(
+  errors: string[] = [],
+  warnings: string[] = []
+): CustomStrategyDiagnostic[] {
+  const parse = (msg: string, severity: 'error' | 'warning'): CustomStrategyDiagnostic => {
+    const lineMatch = msg.match(/\bline\s+(\d+)/i);
+    const colMatch = msg.match(/\bcol(?:umn)?\s+(\d+)/i);
+    return {
+      severity,
+      line: lineMatch?.[1] ? Number(lineMatch[1]) : null,
+      column: colMatch?.[1] ? Number(colMatch[1]) : null,
+      message: msg,
+      code: classifyDiagnostic(msg),
+    };
+  };
+  return [...errors.map((e) => parse(e, 'error')), ...warnings.map((w) => parse(w, 'warning'))];
+}
+
 export function evaluateCustomStrategy(
   language: CustomStrategyLanguage,
   code: string,
   candles: Candle[],
   timeframe: Timeframe | string = '15m'
 ): CustomStrategyEvalResult {
-  if (language === 'pine') return evaluatePineStrategy(code, candles, timeframe);
-  if (language === 'python') return evaluatePythonStrategy(code, candles, timeframe);
-  return evaluateVisualStrategy(code, candles, timeframe);
+  const res =
+    language === 'pine'
+      ? evaluatePineStrategy(code, candles, timeframe)
+      : language === 'python'
+        ? evaluatePythonStrategy(code, candles, timeframe)
+        : evaluateVisualStrategy(code, candles, timeframe);
+  // PT-07: `valid` is already false whenever an identifier is undefined (see recordUndefinedIdent),
+  // and the diagnostics give the editor a line-addressable reason instead of a silent pass.
+  return { ...res, diagnostics: buildStrategyDiagnostics(res.errors, res.warnings) };
 }
 
 /* ============================================================================

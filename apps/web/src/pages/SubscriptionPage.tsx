@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { getLook, resolveThemedAsset } from '../lib/themed-assets';
+import { ThemedImg } from '../components/ThemedImg';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -222,7 +224,7 @@ export function SubscriptionPage({
     <div className="space-y-6 pb-8">
       {/* Hero Banner: Free Forever + First 3 Live Trades 0% + Only 3% On Real Profit */}
       <div className="relative overflow-hidden rounded-3xl border border-emerald-400/30 shadow-xl min-h-[190px] flex items-center">
-        <img
+        <ThemedImg
           src="/images/treasury-bank-banner.webp"
           alt="Dollarino Treasury & 3% Profit Model"
           decoding="async"
@@ -463,7 +465,7 @@ export function SubscriptionPage({
           dir="ltr"
           className="relative rounded-3xl overflow-hidden border hairline shadow-lg bg-[#061233] min-h-[250px] sm:min-h-[270px] flex items-stretch justify-end"
         >
-          <img
+          <ThemedImg
             src="/images/referral-invite-banner.webp?v=1166"
             alt="Dollarino Referral Banner"
             loading="lazy"
@@ -519,7 +521,7 @@ export function SubscriptionPage({
                       await new Promise<void>((res) => {
                         img.onload = () => res();
                         img.onerror = () => res();
-                        img.src = '/images/referral-invite-banner.webp?v=1166';
+                        img.src = resolveThemedAsset('/images/referral-invite-banner.webp?v=1166', getLook());
                       });
                       ctx.fillStyle = '#061233';
                       ctx.fillRect(0, 0, 1200, 630);

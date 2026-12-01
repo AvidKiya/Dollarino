@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { LOOK_EVENT } from './lib/themed-assets';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -77,6 +78,8 @@ function applyLookToRoot(look: LookId) {
   root.style.colorScheme = isLight ? 'light' : 'dark';
   localStorage.setItem('dollarino_look', look);
   localStorage.setItem('dollarino_theme', isLight ? 'light' : 'dark');
+  // QA-007 light mode: let themed artwork (<ThemedImg>) re-resolve without a remount.
+  window.dispatchEvent(new CustomEvent(LOOK_EVENT, { detail: look }));
 }
 
 export function App() {

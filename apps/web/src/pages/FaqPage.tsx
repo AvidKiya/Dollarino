@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import { ChevronDown, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
@@ -270,7 +271,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         {tutorials.map((tut) => (
           <div key={tut.title} className="panel rounded-[26px] overflow-hidden border hairline flex flex-col">
             <div className="relative h-36 overflow-hidden">
-              <img src={tut.img} alt={tut.title} className="w-full h-full object-cover" />
+              <ThemedImg src={tut.img} alt={tut.title} className="w-full h-full object-cover" />
               <div className="absolute inset-0 bg-gradient-to-t from-[#081022] via-[#081022]/35 to-transparent flex items-end p-4">
                 <div>
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-black">

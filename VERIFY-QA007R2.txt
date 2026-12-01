@@ -1,0 +1,27 @@
+== QA-007 R2 verification gates (2026-11-30) ==
+
+--- typecheck (core, worker, web) ---
+> @dollarino/web@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+typecheck exit=0
+
+--- version guard ---
+
+✓ All surfaces on 11.7.3
+
+--- D1 migrations applied locally (state-pt113) ---
+"applied": 61
+--- migration files in repo ---
+61
+
+--- android asset bundle ---
+11
+
+--- light artwork variants shipped ---
+31
+
+--- git identity (D14) ---
+134b055d632eac25444ef41716857db277c53844
+v11.7.3-qa007-r2
+606

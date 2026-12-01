@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import {
   Activity,
   Award,
@@ -525,7 +526,7 @@ export function LandingLiveProofHub({
             </div>
 
             <div className="relative rounded-[24px] overflow-hidden border hairline shadow-xl">
-              <img
+              <ThemedImg
                 src="/images/landing-digital-audit-30d.webp"
                 alt="Dollarino 30-Day Digital Wallet Audit"
                 className="w-full h-60 sm:h-72 object-cover"
@@ -928,7 +929,7 @@ export function LandingLiveProofHub({
             </div>
 
             <div className="relative rounded-[24px] overflow-hidden border hairline shadow-xl">
-              <img
+              <ThemedImg
                 src="/images/landing-signals-ecosystem.webp"
                 alt="Dollarino Official Signals & Results Ecosystem"
                 className="w-full h-56 sm:h-64 object-cover"

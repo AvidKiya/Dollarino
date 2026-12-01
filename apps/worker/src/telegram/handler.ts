@@ -41,7 +41,10 @@ import { DOLLARINO_VERSION } from '../version.js';
 import type { AuthUser, Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
-import { buildMyAiStructuredSummary, DEFAULT_TRAINED_RULES, extractRulesFromConversation, type TrainedAIRules } from '../routes/my-ai.js';
+import { extractRulesFromConversation } from '../routes/my-ai.js';
+// PT-05: shared MY_AI rule contract + single readiness invariant (no duplicate parsing here).
+import { buildMyAiStructuredSummary, DEFAULT_TRAINED_RULES, type TrainedAIRules } from '../engine/my-ai-rules.js';
+import { resolveMyAiReadiness } from '../engine/my-ai-readiness.js';
 import { buildVerifiedCardCanonicalPayload, invalidateLiveTicksCache } from '../routes/trading.js';
 import {
   atomicCreditPaperBalance,
@@ -3868,17 +3871,10 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         await bot.sendMessage(chatId, gp.text, { inlineKeyboard: gp.inlineKeyboard });
         return { ok: true };
       }
-      const ag = await env.DB.prepare(
-        `SELECT system_rules_json, training_notes, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
-      )
-        .bind(user.id)
-        .first<{ system_rules_json: string; training_notes: string; last_trained_at: string | null }>()
-        .catch(() => null);
-      let rules: TrainedAIRules = DEFAULT_TRAINED_RULES;
-      try {
-        if (ag?.system_rules_json) rules = { ...DEFAULT_TRAINED_RULES, ...JSON.parse(ag.system_rules_json) };
-      } catch { /* default */ }
-      const isTrained = Boolean(ag && (ag.last_trained_at || String(ag.training_notes || '').trim().length > 0));
+      // PT-05: Telegram uses the SAME readiness invariant as the API and the executor.
+      const agReadiness = await resolveMyAiReadiness(env.DB, user.id);
+      const rules: TrainedAIRules = agReadiness.rules;
+      const isTrained = agReadiness.isTrained;
       if (rules.needsClarification) {
         await bot.answerCallbackQuery(cq.id, 'ابتدا دستور مبهم را شفاف‌سازی کنید.', true);
         await bot.sendMessage(

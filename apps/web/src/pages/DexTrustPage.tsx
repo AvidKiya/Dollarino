@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import {
   ArrowLeft,
   ArrowRight,
@@ -312,7 +313,7 @@ export function DexTrustPage({
       <section className="panel rounded-[28px] p-5 md:p-6 space-y-4 border border-amber-500/25 overflow-hidden">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
           <div className="flex flex-col sm:flex-row sm:items-center gap-4 flex-1 min-w-0">
-            <img
+            <ThemedImg
               src="/images/trust-wallet-connect-banner.webp"
               alt="Dollarino & Trust Wallet Multi-Chain Hub"
               className="w-full sm:w-44 h-28 rounded-2xl object-cover shrink-0 border hairline shadow-lg"

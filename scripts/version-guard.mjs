@@ -27,6 +27,9 @@ function assertTrue(label, file, predicate) {
 
 const versionChecks = [
   grab('Worker runtime version', 'apps/worker/src/version.ts', /DOLLARINO_VERSION\s*=\s*'([^']+)'/),
+  // QA-008 R3: the root package.json feeds `build-android.mjs`; if it lags, the Android bundle is
+  // stamped with the previous release. Guarded here so the drift is caught before packaging.
+  grab('Root package.json version', 'package.json', /"version"\s*:\s*"([^"]+)"/),
   grab('Web APP_VERSION', 'apps/web/src/lib/version.ts', /APP_VERSION\s*=\s*'([^']+)'/),
   grab('PWA cache name', 'apps/web/public/sw.js', /dollarino-pwa-v([\d.]+)/),
   grab('Chrome extension manifest', 'apps/extension/manifest.json', /"version"\s*:\s*"([^"]+)"/),

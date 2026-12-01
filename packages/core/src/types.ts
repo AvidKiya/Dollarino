@@ -228,6 +228,10 @@ export interface BacktestTrade {
   tp3Hit: boolean;
   riskFreeTriggered: boolean;
   trailingTriggered?: boolean;
+  /** PT-10: how the exit actually filled (ideal trigger price vs realistic gap fill). */
+  exitFillKind?: 'IDEAL' | 'GAP_THROUGH' | 'GAP_FAVORABLE' | 'UNFILLED_STOP' | 'MIXED';
+  /** PT-10: extra loss (positive) or price improvement (negative) vs the ideal trigger price, in USD. */
+  gapSlippageUsd?: number;
 }
 
 export interface BacktestMetrics {
@@ -256,6 +260,25 @@ export interface BacktestMetrics {
   maxConsecutiveLosses: number;
   riskFreeCount: number;
   sharpeEstimate: number;
+  /** PT-10: number of partial/full exits filled at a gapped bar open instead of the ideal stop. */
+  gapThroughExits?: number;
+  /** PT-10: number of take-profit fills improved by a favourable gap open. */
+  gapFavorableFills?: number;
+  /** PT-10: bars where a triggered STOP_LIMIT could not fill (risk stayed open). */
+  unfilledStopBars?: number;
+}
+
+/** PT-10/PT-11: the explicit, documented fill contract a backtest result was produced under. */
+export interface BacktestFillPolicy {
+  stopOrderType: 'STOP_MARKET' | 'STOP_LIMIT';
+  tpOrderType: 'LIMIT' | 'MARKET_IF_TOUCHED';
+  intraBarConflict: 'STOP_LOSS_FIRST';
+  adverseGapFill: 'FIRST_AVAILABLE_PRICE' | 'NO_FILL_UNTIL_TRADED_BACK';
+  favorableGapFill: 'BAR_OPEN_PRICE_IMPROVEMENT';
+  entryTiming: 'NEXT_BAR_OPEN_AFTER_CLOSED_SIGNAL';
+  preEntryMarkToMarket: false;
+  feeRateBps: number;
+  slippageBps: number;
 }
 
 export interface MonthlyPerformanceRow {
@@ -283,4 +306,6 @@ export interface BacktestResult {
   equityCurve: Array<{ time: number; equity: number; drawdownPct: number }>;
   monthlyBreakdown: MonthlyPerformanceRow[];
   dayOfWeekStats: DayOfWeekStat[];
+  /** PT-10/PT-11: the fill & timeline contract this result was produced under. */
+  fillPolicy?: BacktestFillPolicy;
 }

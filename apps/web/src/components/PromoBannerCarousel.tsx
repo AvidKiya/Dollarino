@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import { ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
@@ -174,7 +175,7 @@ export function PromoBannerCarousel({
         className={`banner-slide relative bg-gradient-to-br ${style.glow} p-4 sm:p-5 md:p-6 flex flex-col md:flex-row md:items-center gap-4 md:gap-6`}
       >
         <div className="relative w-full md:w-64 lg:w-72 h-36 sm:h-40 rounded-2xl overflow-hidden shrink-0 border hairline shadow-lg">
-          <img
+          <ThemedImg
             src={current.image_url || '/images/smart-wallet-radar.webp'}
             alt={isFa ? current.title_fa : current.title_en}
             className="w-full h-full object-cover transition-transform duration-700 hover:scale-105"
@@ -213,17 +214,21 @@ export function PromoBannerCarousel({
                 >
                   {isFa ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
                 </button>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   {banners.map((b, i) => (
                     <button
                       key={b.id}
                       type="button"
                       onClick={() => setIdx(i)}
-                      className={`h-2 rounded-full transition-all duration-300 ${
-                        i === safeIdx ? 'w-6 bg-[var(--gold)]' : 'w-2 bg-white/25 hover:bg-white/45'
-                      }`}
+                      className="min-w-[28px] min-h-[28px] px-1 py-2 inline-flex items-center justify-center rounded-full"
                       aria-label={`Slide ${i + 1}`}
-                    />
+                    >
+                      <span
+                        className={`block h-2 rounded-full transition-all duration-300 ${
+                          i === safeIdx ? 'w-6 bg-[var(--gold)]' : 'w-2 bg-white/25 hover:bg-white/45'
+                        }`}
+                      />
+                    </button>
                   ))}
                 </div>
                 <button

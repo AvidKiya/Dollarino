@@ -510,4 +510,190 @@ describe('QA-004 D19: Complete Locked Setup Hash, Account Drift, and Explicit St
     expect(tradeRow?.mode).toBe('PAPER');
     expect(tradeRow?.symbol).toBe('BTCUSDT');
   });
+
+  it('DEV-007 D19: binds previewVersion, feeRate, maxSlippagePct, and per-review staleConsentReviewId into lock contract', async () => {
+    const jwt = await seedPaperUser('dev007_d19_contract', '10000', 25);
+    const setupTs = Date.now();
+    const signal = {
+      symbol: 'BTCUSDT',
+      direction: 'LONG' as const,
+      timeframe: '15m' as const,
+      price: '95000',
+      stopLoss: '93000',
+      tp1: '97500',
+      tp2: '99500',
+      tp3: '102000',
+      leverage: 5,
+    };
+
+    // 1. Two consecutive /orders/preview calls produce distinct previewVersions while sharing the same scannerVersion
+    const reqPayload = {
+      symbol: signal.symbol,
+      direction: signal.direction,
+      orderType: 'MARKET',
+      marketType: 'FUTURES',
+      marginPct: 25,
+      leverage: signal.leverage,
+      stopLoss: signal.stopLoss,
+      tp1: signal.tp1,
+      tp2: signal.tp2,
+      tp3: signal.tp3,
+      timeframe: signal.timeframe,
+      setupTimestamp: setupTs,
+      scannerVersion: '11.7.2',
+      lockedEntryPrice: signal.price,
+      maxSlippagePct: 0.5,
+    };
+
+    const pvRes1 = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/preview', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(reqPayload),
+      }),
+      env
+    );
+    const pvRes2 = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/orders/preview', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(reqPayload),
+      }),
+      env
+    );
+    expect(pvRes1.status).toBe(200);
+    expect(pvRes2.status).toBe(200);
+    const pv1 = (await pvRes1.json()) as {
+      preview: {
+        setupHash: string;
+        previewVersion: string;
+        scannerVersion: string;
+        serviceFeeRatePct: number;
+        exchangeFeeRatePctPerSide: number;
+        maxSlippagePct: number;
+        tradingMode: 'PAPER' | 'LIVE';
+        marketType: 'SPOT' | 'FUTURES';
+        marginPct: number;
+        marginUsd: number;
+        estimatedFeesUsd: number;
+      };
+    };
+    const pv2 = (await pvRes2.json()) as typeof pv1;
+    expect(pv1.preview.scannerVersion).toBe('11.7.2');
+    expect(pv2.preview.scannerVersion).toBe('11.7.2');
+    expect(pv1.preview.previewVersion).not.toBe(pv2.preview.previewVersion);
+    expect(pv1.preview.setupHash).not.toBe(pv2.preview.setupHash);
+    expect(pv2.preview.serviceFeeRatePct).toBe(0);
+    expect(pv2.preview.exchangeFeeRatePctPerSide).toBe(0.05);
+    expect(pv2.preview.maxSlippagePct).toBe(0.5);
+
+    const locked2 = {
+      reviewId: 'rev_btc_2',
+      setupTimestamp: setupTs,
+      barsAgo: 0,
+      setupHash: pv2.preview.setupHash,
+      expectedEntryPrice: signal.price,
+      expectedStopLoss: signal.stopLoss,
+      expectedTp1: signal.tp1,
+      expectedTp2: signal.tp2,
+      expectedTp3: signal.tp3,
+      expectedLeverage: signal.leverage,
+      tradingMode: pv2.preview.tradingMode,
+      marketType: pv2.preview.marketType,
+      marginPct: pv2.preview.marginPct,
+      marginUsd: pv2.preview.marginUsd,
+      estimatedFeesUsd: pv2.preview.estimatedFeesUsd,
+      serviceFeeRatePct: pv2.preview.serviceFeeRatePct,
+      exchangeFeeRatePctPerSide: pv2.preview.exchangeFeeRatePctPerSide,
+      maxSlippagePct: pv2.preview.maxSlippagePct,
+      previewVersion: pv2.preview.previewVersion,
+      scannerVersion: pv2.preview.scannerVersion,
+    };
+
+    // 2. Negative contract mutations: previewVersion / serviceFeeRatePct / exchangeFeeRatePctPerSide / maxSlippagePct
+    const contractMutations: Array<{ label: string; patch: Record<string, unknown>; expectFeeFlag?: boolean }> = [
+      { label: 'stale_previewVersion_from_pv1', patch: { previewVersion: pv1.preview.previewVersion } },
+      { label: 'removed_previewVersion', patch: { previewVersion: '' } },
+      { label: 'tampered_serviceFeeRatePct', patch: { serviceFeeRatePct: 3 }, expectFeeFlag: true },
+      { label: 'tampered_exchangeFeeRatePctPerSide', patch: { exchangeFeeRatePctPerSide: 0.1 }, expectFeeFlag: true },
+      { label: 'tampered_maxSlippagePct', patch: { maxSlippagePct: 2.5 } },
+    ];
+    for (const cm of contractMutations) {
+      const mRes = await worker.fetch(
+        new Request('https://dollarino.test/api/trading/signals/execute', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'scanner',
+            executeNow: true,
+            signal,
+            lockedSetup: { ...locked2, ...cm.patch },
+          }),
+        }),
+        env
+      );
+      expect(mRes.status, `contract mutation ${cm.label}`).toBe(409);
+      const mJson = (await mRes.json()) as { code?: string; changed?: { feeRateMismatch?: boolean } };
+      expect(mJson.code, `contract mutation ${cm.label}`).toBe('SETUP_CHANGED_CONFIRM_REQUIRED');
+      if (cm.expectFeeFlag) {
+        expect(mJson.changed?.feeRateMismatch).toBe(true);
+      }
+    }
+
+    // 3. Enforced slippage limit: 0.8% drift exceeds locked maxSlippagePct (0.5%) even when candle is fresh (barsAgo=0)
+    mockLivePrice = 95760; // +0.8% vs 95000
+    const slippageBlockedRes = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/signals/execute', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'scanner', executeNow: true, signal, lockedSetup: locked2 }),
+      }),
+      env
+    );
+    expect(slippageBlockedRes.status).toBe(409);
+    const slipJson = (await slippageBlockedRes.json()) as {
+      code?: string;
+      details?: { slippageExceeded?: boolean; maxSlippagePct?: number };
+    };
+    expect(slipJson.code).toBe('STALE_SIGNAL_REVALIDATION_REQUIRED');
+    expect(slipJson.details?.slippageExceeded).toBe(true);
+    expect(slipJson.details?.maxSlippagePct).toBe(0.5);
+
+    // 4. Stale consent from a different reviewId must be rejected (409)
+    const crossReviewRes = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/signals/execute', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'scanner',
+          executeNow: true,
+          signal,
+          lockedSetup: {
+            ...locked2,
+            allowStale: true,
+            staleConsentAccepted: true,
+            staleConsentReviewId: 'rev_old_1',
+          },
+        }),
+      }),
+      env
+    );
+    expect(crossReviewRes.status).toBe(409);
+    expect(((await crossReviewRes.json()) as { code?: string }).code).toBe('STALE_SIGNAL_REVALIDATION_REQUIRED');
+
+    // 5. Positive valid execution within locked maxSlippagePct (0.5%) with exact locked setup -> 200 PAPER trade
+    mockLivePrice = 95100; // +0.105% <= 0.5%
+    const okRes = await worker.fetch(
+      new Request('https://dollarino.test/api/trading/signals/execute', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'scanner', executeNow: true, signal, lockedSetup: locked2 }),
+      }),
+      env
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { ok?: boolean; tradeId?: string };
+    expect(okJson.ok).toBe(true);
+    expect(okJson.tradeId).toBeTruthy();
+  });
 });

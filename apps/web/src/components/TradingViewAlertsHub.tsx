@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import {
   Activity,
   BellRing,
@@ -144,7 +145,7 @@ export function TradingViewAlertsHub({
     <div className="space-y-4">
       {/* Header Banner */}
       <div className="panel rounded-3xl p-5 flex flex-col md:flex-row items-center gap-4 border hairline">
-        <img
+        <ThemedImg
           src="/images/transparent/tv-chart-3d.webp"
           alt="TradingView Free Alerts"
           decoding="async"

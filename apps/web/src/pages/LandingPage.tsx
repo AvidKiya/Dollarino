@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import {
   ArrowLeft,
   Award,
@@ -685,7 +686,7 @@ export function LandingPage({
             {/* Right Column: Live Market Preview + 4 Beginner-Friendly Helpers */}
             <div className="surface-soft rounded-[28px] p-4 sm:p-5 border hairline space-y-4 shadow-xl">
               <div className="relative rounded-2xl overflow-hidden border hairline h-40 sm:h-44">
-                <img
+                <ThemedImg
                   src="/images/landing-supercharts-pine.webp"
                   alt="Dollarino Live Trading Assistant & Chart"
                   className="w-full h-full object-cover"
@@ -1245,7 +1246,7 @@ export function LandingPage({
               </div>
             </div>
             <div className="relative z-10 flex flex-col items-center justify-center gap-3">
-              <img
+              <ThemedImg
                 src="/images/transparent/rocket-profit-3d.webp"
                 alt="Dollarino Profit Sharing"
                 loading="lazy"
@@ -1414,7 +1415,7 @@ export function LandingPage({
             <div className="panel glow-card-anim rounded-[30px] overflow-hidden flex flex-col justify-between border border-amber-500/25">
               <div>
                 <div className="relative h-44 sm:h-48 overflow-hidden">
-                  <img
+                  <ThemedImg
                     src="/images/smart-wallet-radar.webp"
                     alt="Copy Experienced Crypto Traders"
                     className="w-full h-full object-cover"
@@ -1478,7 +1479,7 @@ export function LandingPage({
             <div className="panel glow-card-anim rounded-[30px] overflow-hidden flex flex-col justify-between border border-emerald-500/25">
               <div>
                 <div className="relative h-44 sm:h-48 overflow-hidden">
-                  <img
+                  <ThemedImg
                     src="/images/antirug-shield-dapp.webp"
                     alt="Anti-Scam Shield and Trust Wallet"
                     className="w-full h-full object-cover"
