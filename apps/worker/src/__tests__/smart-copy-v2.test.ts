@@ -11,6 +11,7 @@ import {
   listOnchainApiProviders,
   resolveOnchainApiKey,
   saveOnchainApiProviderKey,
+  COPY_BACKTEST_SIMULATOR_VERSION,
   simulateWalletCopyBacktest,
   type SmartWalletTraderRow,
 } from '../dex/smart-copy.js';
@@ -108,7 +109,7 @@ describe('Smart On-Chain & Multi-Chain Copy-Trading V2', () => {
     expect(exported.solanaSecretBase58.length).toBeGreaterThan(60);
   });
 
-  it('simulates 7-day wallet copy backtest with anti-rug safety filter, TP/SL, and reverse copy', () => {
+  it('simulates 7-day wallet copy backtest under the PT-08/PT-09 honest contract (costs, ordering, provenance)', () => {
     const mockTrader: SmartWalletTraderRow = {
       id: 'swt_mock',
       source_type: 'AUTO_TOP10',
@@ -148,10 +149,52 @@ describe('Smart On-Chain & Multi-Chain Copy-Trading V2', () => {
       reverseCopy: false,
     });
 
+    // Safety filter unchanged: the 22-score rug coin is skipped, two samples simulated.
     expect(sim.skippedUnsafeCount).toBe(1);
     expect(sim.tradesSimulated).toBe(2);
-    // Trade 1 hits TP2 (30*0.4 + 75*0.6 = 57%), Trade 3 triggers Break-Even (+1.5%)
-    expect(sim.netProfitUsd).toBeGreaterThan(50);
-    expect(sim.winRatePct).toBe(100);
+    // The skipped rug coin is still listed (transparently, as SKIPPED_RUG_GUARD) but not simulated.
+    expect(sim.samples).toHaveLength(3);
+    expect(sim.samples.filter((x) => x.outcome === 'SKIPPED_RUG_GUARD')).toHaveLength(1);
+    const simulated = sim.samples.filter((x) => x.outcome !== 'SKIPPED_RUG_GUARD');
+    expect(simulated).toHaveLength(2);
+
+    // PT-08: none of these samples carry a source transaction, so NOTHING here may be sold as
+    // historical performance — the old test silently presented model output as a track record.
+    expect(sim.status).toBe('OK_UNVERIFIED');
+    expect(sim.historySource).toBe('UNVERIFIED_MODEL');
+    expect(sim.isHistoricalPerformance).toBe(false);
+    expect(sim.verifiedTradeCount).toBe(0);
+    // Counts raw samples lacking an on-chain document (skipped ones included).
+    expect(sim.unverifiedTradeCount).toBe(3);
+    expect(sim.samples.every((x) => x.verified === false && x.sourceTxHash === null)).toBe(true);
+    // QA007/PT-08: the contract version moved when "verified" started requiring a receipt.
+    expect(sim.simulatorVersion).toBe(COPY_BACKTEST_SIMULATOR_VERSION);
+    expect(sim.simulatorVersion).toMatch(/^2\.1\.0-qa007-pt08$/);
+    expect(sim.verification?.receiptRequired).toBe(true);
+
+    // PT-08: costs are explicit and deducted — BONK grosses 57% (30*0.4 + 75*0.6) and nets 54.4%.
+    expect(sim.costs.roundTripCostPct).toBe(2.6);
+    const bonk = simulated.find((x) => x.symbol === 'BONK')!;
+    expect(bonk.grossPct).toBeCloseTo(57, 5);
+    expect(bonk.pnlPct).toBeCloseTo(54.4, 5);
+    expect(bonk.outcome).toBe('TP2_HIT');
+
+    // PT-09 (COPY-EXTREMA-ORDER-AMBIGUITY): WIF touched the break-even level (22 >= 18) AND breached
+    // the stop (-25 <= -20) with NO ordering information in the source data. The old simulator
+    // answered "+1.5% BREAK_EVEN" — an order of events the data never contained. The new contract
+    // marks the sample ambiguous and resolves it ADVERSE-FIRST: the stop, never the fantasy.
+    const wif = simulated.find((x) => x.symbol === 'WIF')!;
+    expect(wif.outcome).toBe('STOP_LOSS');
+    expect(wif.pnlPct).toBeCloseTo(-22.6, 5);
+    expect(wif.orderAssumption).toBe('ADVERSE_FIRST_CONSERVATIVE');
+    expect(wif.orderAmbiguous).toBe(true);
+    expect(sim.ambiguousOrderCount).toBe(1);
+    expect(sim.samples.some((x) => x.outcome === 'BREAK_EVEN')).toBe(false);
+
+    // Win-rate now reflects reality: one winner, one stopped-out loss.
+    expect(sim.winRatePct).toBe(50);
+    expect(sim.netProfitUsd).toBeCloseTo(bonk.pnlUsd + wif.pnlUsd, 5);
+    expect(sim.netProfitUsd).toBeLessThan(40); // cost-aware, never the old cost-free fantasy
+    expect(sim.assumptions.length).toBeGreaterThan(0);
   });
 });

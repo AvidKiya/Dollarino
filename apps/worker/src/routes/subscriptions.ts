@@ -20,6 +20,7 @@ import {
   verifyBlockchainTxOnchain,
 } from '../services/server-fee.js';
 import { invalidateSettingsCache } from '../services/settings-cache.js';
+import { sameWalletOnChain } from '../dex/chain-address-identity.js';
 import {
   applyConfirmedTreasuryCredit,
   autoDetectUserTransferOnchain,
@@ -483,8 +484,13 @@ async function verifyTronscanUsdtTrc20(
     }
     const transfers = Array.isArray(data.trc20TransferInfo) ? data.trc20TransferInfo : [];
     const match = transfers.find((t) => {
-      const sameContract = (t.contract_address || '').toLowerCase() === USDT_TRC20_CONTRACT.toLowerCase();
-      const sameWallet = (t.to_address || '').toLowerCase() === expectedWallet.toLowerCase();
+      // QA-009 (QA009-D defect class, payment path): TRON addresses are base58check, so letter case IS
+      // identity. Both sides used to be lowercased, which would auto-credit a subscription paid to a
+      // DIFFERENT wallet whose address differed only in case. Comparison is chain-aware now; a value
+      // that is not a valid TRON address simply does not match, so the payment falls back to manual
+      // review instead of being credited.
+      const sameContract = sameWalletOnChain('tron', t.contract_address, USDT_TRC20_CONTRACT);
+      const sameWallet = sameWalletOnChain('tron', t.to_address, expectedWallet);
       const dec = Number(t.decimals ?? 6);
       const amt = Number(t.amount_str || 0) / Math.pow(10, dec);
       return sameContract && sameWallet && amt >= Math.max(0.5, minAmountUsd - 0.5);

@@ -7,12 +7,18 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extDir = path.join(root, 'apps', 'extension');
 const downloadsDir = path.join(root, 'apps', 'web', 'public', 'downloads');
-const exportsDir = '/home/user/exports';
+// QA-010 / QA010-D14KIT: the artifact directory is a parameter (env or argv), not a hardcoded absolute
+// path, so this tool can be exercised on a throwaway copy of the tree without touching real artifacts.
+const exportsDir = process.env.DOLLARINO_EXPORTS || '/home/user/exports';
 const tmpStageRoot = path.join(root, '.tmp_ext_build');
 const versionMatch = fs
   .readFileSync(path.join(root, 'apps', 'worker', 'src', 'version.ts'), 'utf8')
   .match(/DOLLARINO_VERSION\s*=\s*'([^']+)'/);
-const extVersion = versionMatch?.[1] || '11.7.2';
+if (!versionMatch?.[1]) {
+  // Never fall back to a stale version: that is how a release gets mis-named artifacts.
+  throw new Error('cannot read DOLLARINO_VERSION from apps/worker/src/version.ts — refusing to guess a version');
+}
+const extVersion = versionMatch[1];
 
 const INCLUDE_ITEMS = [
   'app.js',

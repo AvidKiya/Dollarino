@@ -18,6 +18,7 @@ import {
   isValidTon,
   isValidTron,
 } from '../routes/trustwallet.js';
+import { assetSqlMatch, compositeAssetKey } from '../dex/chain-address-identity.js';
 import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { resolveUserCapitalSummary } from '../services/capital-budget.js';
 import {
@@ -682,9 +683,16 @@ export async function verifyAndResolveSniperCandidateForExecution(params: {
           error: 'شبکه ارسالی با کاندیدای ثبت‌شده سرور مطابقت ندارد.',
         };
       }
+      // QA-010 / QA009-ASSET (same defect class, in TypeScript rather than SQL): the client echo of the
+      // candidate address was compared with `.toLowerCase()` on both sides. For a Solana mint that
+      // accepted a DIFFERENT token as "the same candidate" — the client could name an asset the server
+      // never registered. `compositeAssetKey` compares (canonical network, address) instead: EVM hex case
+      // still folds to one key, base58 does not, and an unkeyable value is a mismatch, never a match.
+      const serverCandidateKey = compositeAssetKey(found.candidate.chainId, found.candidate.tokenAddress);
+      const clientCandidateKey = compositeAssetKey(found.candidate.chainId, clientCandidate.tokenAddress);
       if (
         clientCandidate.tokenAddress &&
-        String(clientCandidate.tokenAddress).trim().toLowerCase() !== found.candidate.tokenAddress.toLowerCase()
+        (clientCandidateKey === null || clientCandidateKey !== serverCandidateKey)
       ) {
         return {
           ok: false,
@@ -1145,12 +1153,21 @@ async function executeSniperBuyForCandidateLocked(params: {
   }
 
   if (!bypassDedupe) {
+    // QA-010 / QA009-ASSET: the 24h de-duplication used `LOWER(token_address) = LOWER(?)` with no chain
+    // term. A case-flipped Solana mint was treated as already sniped (a real new listing got refused
+    // with ALREADY_SNIPED_24H) and the same hex on two EVM networks counted as one asset. The composite
+    // predicate below keeps `chain_id` (already part of idx_dex_trades_token) in the match.
+    const dedupeAssetMatch = assetSqlMatch(
+      { chainColumn: 'chain_id', addressColumn: 'token_address' },
+      pick.chainId,
+      pick.tokenAddress
+    );
     const recentBuy = await env.DB.prepare(
       `SELECT id FROM dex_trades
-       WHERE user_id = ? AND LOWER(token_address) = LOWER(?) AND opened_at >= datetime('now', '-24 hours')
+       WHERE user_id = ? AND ${dedupeAssetMatch.sql} AND opened_at >= datetime('now', '-24 hours')
        LIMIT 1`
     )
-      .bind(userId, pick.tokenAddress)
+      .bind(userId, ...dedupeAssetMatch.params)
       .first<{ id: string }>()
       .catch(() => null);
     if (recentBuy) return { ok: false, reason: 'ALREADY_SNIPED_24H' };

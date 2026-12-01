@@ -67,7 +67,7 @@ mobileRoutes.post('/devices/register', async (c) => {
   const fcmToken = body.fcmToken ? String(body.fcmToken).trim().slice(0, 512) : null;
   const pushProvider = fcmToken ? 'fcm' : 'poll';
   const appVersion = String(body.appVersion || DOLLARINO_VERSION).slice(0, 32);
-  const appBuild = Number.isFinite(Number(body.appBuild)) ? Number(body.appBuild) : 110702;
+  const appBuild = Number.isFinite(Number(body.appBuild)) ? Number(body.appBuild) : 110703;
   const deviceModel = body.deviceModel ? String(body.deviceModel).slice(0, 100) : null;
   const osVersion = body.osVersion ? String(body.osVersion).slice(0, 48) : null;
   const locale = body.locale === 'en' ? 'en' : 'fa';

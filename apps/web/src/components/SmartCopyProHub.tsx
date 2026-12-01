@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
+  AlertTriangle,
   ArrowUpDown,
   Bot,
   BrainCircuit,
@@ -12,6 +13,7 @@ import {
   ExternalLink,
   Filter,
   Flame,
+  FlaskConical,
   KeyRound,
   PauseCircle,
   Plus,
@@ -42,14 +44,60 @@ import type {
   SmartWalletTraderItem,
 } from '../lib/types';
 
+/**
+ * PT-08/PT-09: the copy simulator no longer returns bare performance numbers. Every report states
+ * WHERE its data came from, whether it may be called historical performance at all, which ordering
+ * assumption was needed, and what the round-trip cost was — and the UI must show exactly that.
+ */
 interface BacktestReport {
+  status: 'OK_VERIFIED' | 'OK_UNVERIFIED' | 'INSUFFICIENT_HISTORY';
+  dataProvenance: string;
+  historySource: 'ONCHAIN_VERIFIED' | 'UNVERIFIED_MODEL' | 'NONE';
+  isHistoricalPerformance: boolean;
+  walletStatsProvenance: string;
+  walletStatsVerifiable: boolean;
   tradesSimulated: number;
   skippedUnsafeCount: number;
   winRatePct: number;
   netProfitUsd: number;
   roiPct: number;
   maxDrawdownPct: number;
-  samples: Array<{ symbol: string; outcome: string; pnlPct: number; pnlUsd: number }>;
+  verifiedTradeCount: number;
+  unverifiedTradeCount: number;
+  ambiguousOrderCount: number;
+  costs: {
+    slippagePct: number;
+    swapFeePct: number;
+    roundTripCostPct: number;
+    gasFeeUsd: number;
+    totalCostUsd: number;
+  };
+  assumptions: string[];
+  warnings: string[];
+  simulatorVersion: string;
+  /** QA007/PT-08: the evidence policy behind `verifiedTradeCount` and why it is not verified. */
+  verification?: {
+    policyVersion: string;
+    receiptRequired: boolean;
+    codes: Record<string, number>;
+    /** QA-008: a Persian reason for every code in `codes`, so the enum is never the only explanation. */
+    codeReasonsFa?: Record<string, string>;
+    reasonFa: string | null;
+  };
+  samples: Array<{
+    symbol: string;
+    outcome: string;
+    pnlPct: number;
+    pnlUsd: number;
+    grossPct: number;
+    sourceTxHash: string | null;
+    verified: boolean;
+    orderAssumption: string;
+    orderAmbiguous: boolean;
+    costPct: number;
+    costUsd: number;
+    note: string;
+  }>;
 }
 
 interface CopyVaultPayload {
@@ -81,6 +129,47 @@ interface CopyVaultPayload {
 }
 
 const CHAIN_TABS = ['ALL', 'solana', 'base', 'bsc', 'ethereum', 'arbitrum', 'ton', 'tron'] as const;
+
+/**
+ * QA007/PT-08 — one origin for every "is this trader real?" decision in this component.
+ *
+ * QA saw curated demo seeds (`Solana Alpha Whale #1`, Base Smart Money, Raydium) wearing a green
+ * «واقعی» badge in the browser, because the badge was built from `is_bot_filtered === 1` and the
+ * list was sorted by ROI. `is_bot_filtered` says "we filtered bots out", not "this track record is
+ * proven". The badge, the ranking and the copy of the numbers now all read the same two fields the
+ * API already sent: `statsVerifiable` and the resolved `statsProvenance`.
+ */
+const DEMO_PROVENANCES = new Set(['DEMO_SEED', 'SYNTHETIC_DEMO']);
+
+export function isDemoTrader(tr: {
+  isDemoSeed?: boolean;
+  statsProvenance?: string;
+  stats_provenance?: string | null;
+}): boolean {
+  if (tr.isDemoSeed === true) return true;
+  const prov = String(tr.statsProvenance || tr.stats_provenance || '').trim().toUpperCase();
+  return DEMO_PROVENANCES.has(prov);
+}
+
+export function isVerifiedTrader(tr: {
+  statsVerifiable?: boolean;
+  statsProvenance?: string;
+  isDemoSeed?: boolean;
+}): boolean {
+  return tr.statsVerifiable === true && !isDemoTrader(tr);
+}
+
+/** Ranking bucket: verified history first, unverified real wallets next, demo material last. */
+export function traderEvidenceRank(tr: {
+  statsVerifiable?: boolean;
+  isDemoSeed?: boolean;
+  statsProvenance?: string;
+  stats_provenance?: string | null;
+}): number {
+  if (isVerifiedTrader(tr)) return 0;
+  if (isDemoTrader(tr)) return 2;
+  return 1;
+}
 
 const DEFAULT_RULE_FORM = {
   executionMode: 'TRUST_ONE_CLICK' as 'PAPER_SIMULATOR' | 'TRUST_ONE_CLICK' | 'AUTO_COPY_VAULT' | 'AUTO_EVM_ALLOWANCE',
@@ -139,6 +228,9 @@ export function SmartCopyProHub({
     'roi_30d_desc' | 'roi_30d_asc' | 'roi_24h_desc' | 'roi_7d_desc' | 'pnl_desc' | 'pnl_asc' | 'win_rate_desc' | 'safety_desc'
   >('roi_30d_desc');
   const [searchTerm, setSearchTerm] = useState('');
+  // QA007/PT-08: demo/seed material is hidden from the ranked leaderboard by default. Turning it on
+  // shows it clearly labelled and always AFTER the real wallets — it never competes with them.
+  const [showDemoTraders, setShowDemoTraders] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -322,6 +414,14 @@ export function SmartCopyProHub({
       top_tokens_json: '[]',
       recent_trades_json: '[]',
       last_synced_at: new Date().toISOString(),
+      // QA007/PT-08: this row is built in the browser from a curated VIP pick — the numbers below
+      // are illustrative, there is no receipt behind them, so it must never claim to be verified.
+      stats_provenance: 'DEMO_SEED',
+      statsProvenance: 'DEMO_SEED',
+      statsVerifiable: false,
+      isDemoSeed: true,
+      hasSyntheticSamples: true,
+      verified_tx_count: 0,
     });
     onClearExternalTrader?.();
   }, [externalSiteTrader, onClearExternalTrader, openRuleModal]);
@@ -514,10 +614,54 @@ export function SmartCopyProHub({
                 <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[9px] font-black">
                   {catLabel}
                 </span>
-                {tr.is_bot_filtered === 1 && (
-                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-jade text-[9px] font-black inline-flex items-center gap-0.5">
+                {/* QA007/PT-08: badge from evidence, never from is_bot_filtered. */}
+                {isVerifiedTrader(tr) ? (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-jade text-[9px] font-black inline-flex items-center gap-0.5"
+                    data-testid="trader-badge-verified"
+                    title={
+                      isFa
+                        ? 'همهٔ نمونه‌ها رسید تأییدشدهٔ درون‌زنجیره‌ای دارند (شبکه، کیف‌پول، بلاک، زمان، خرید/فروش و کارمزد).'
+                        : 'Every sample carries a receipt-verified on-chain document.'
+                    }
+                  >
                     <CheckCircle2 className="w-2.5 h-2.5" />
                     <span>{isFa ? 'واقعی' : 'Verified'}</span>
+                  </span>
+                ) : isDemoTrader(tr) ? (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-slate-500/20 text-sub text-[9px] font-black inline-flex items-center gap-0.5"
+                    data-testid="trader-badge-demo"
+                    title={
+                      isFa
+                        ? 'دادهٔ نمایشی/دانهٔ نمونه: این اعداد سابقهٔ معاملاتی واقعی این کیف‌پول نیستند.'
+                        : 'Demo seed data: these numbers are not this wallet\u2019s real track record.'
+                    }
+                  >
+                    <FlaskConical className="w-2.5 h-2.5" />
+                    <span>{isFa ? 'نمایشی' : 'Demo'}</span>
+                  </span>
+                ) : (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 dark:text-amber-400 text-[9px] font-black inline-flex items-center gap-0.5"
+                    data-testid="trader-badge-unverified"
+                    title={
+                      isFa
+                        ? 'تأییدنشده: هش یا رسید معتبری برای این نمونه‌ها وجود ندارد؛ اعداد خروجی مدل‌اند.'
+                        : 'Unverified: no receipt-backed evidence for these samples.'
+                    }
+                  >
+                    <AlertTriangle className="w-2.5 h-2.5" />
+                    <span>{isFa ? 'تأییدنشده' : 'Unverified'}</span>
+                  </span>
+                )}
+                {tr.is_bot_filtered === 1 && (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-blue-500/12 text-sub text-[9px] font-bold"
+                    data-testid="trader-badge-botfilter"
+                    title={isFa ? 'پالایش ربات انجام شده — این دلیل بر تأیید عملکرد نیست.' : 'Bot filtering applied — not proof of performance.'}
+                  >
+                    {isFa ? 'پالایش ربات' : 'bot-filtered'}
                   </span>
                 )}
               </div>
@@ -531,7 +675,24 @@ export function SmartCopyProHub({
             </span>
           </div>
 
-          <div className="grid grid-cols-4 surface-soft rounded-2xl border hairline divide-x divide-[var(--line)] rtl:divide-x-reverse text-center text-[11px] overflow-hidden">
+          <div
+            className={`grid grid-cols-4 surface-soft rounded-2xl border hairline divide-x divide-[var(--line)] rtl:divide-x-reverse text-center text-[11px] overflow-hidden ${
+              isVerifiedTrader(tr) ? '' : 'opacity-85 saturate-[0.85]'
+            }`}
+            data-testid="trader-stats-grid"
+            data-provenance={String(tr.statsProvenance || tr.stats_provenance || 'UNKNOWN')}
+            title={
+              isVerifiedTrader(tr)
+                ? undefined
+                : isDemoTrader(tr)
+                  ? isFa
+                    ? 'این اعداد دانهٔ نمایشی‌اند، نه سابقهٔ راستی‌آزمایی‌شدهٔ این کیف‌پول.'
+                    : 'Demo seed numbers, not a verified track record for this wallet.'
+                  : isFa
+                    ? 'این اعداد تأییدنشده‌اند: رسید درون‌زنجیره‌ای برای نمونه‌ها وجود ندارد.'
+                    : 'Unverified numbers: no on-chain receipt behind these samples.'
+            }
+          >
             <div className="py-2 px-1">
               <div dir="ltr" className="font-num font-black text-jade">
                 {roi24h >= 0 ? '+' : ''}
@@ -558,6 +719,28 @@ export function SmartCopyProHub({
               <div className="text-[9px] text-dim mt-0.5">{isFa ? 'سود کل' : 'PnL'}</div>
             </div>
           </div>
+
+          {!isVerifiedTrader(tr) && (
+            <p
+              className={`text-[10px] leading-4 rounded-lg px-2 py-1 border ${
+                isDemoTrader(tr)
+                  ? 'border-slate-500/35 bg-slate-500/10 text-sub'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+              }`}
+              data-testid="trader-provenance-note"
+            >
+              {isDemoTrader(tr)
+                ? isFa
+                  ? 'دادهٔ نمایشی (DEMO): سود/نرخ برد زیر ساختهٔ نمونه است و در رتبه‌بندی واقعی لحاظ نمی‌شود.'
+                  : 'DEMO data: the profit/win-rate below is illustrative and is excluded from the real ranking.'
+                : isFa
+                  ? 'تأییدنشده: بدون رسید درون‌زنجیره‌ای، این اعداد خروجی مدل‌اند نه عملکرد واقعی.'
+                  : 'Unverified: without an on-chain receipt these numbers are model output, not real performance.'}
+              {typeof tr.verified_tx_count === 'number' && (
+                <span dir="ltr" className="font-num"> · verified tx: {tr.verified_tx_count}</span>
+              )}
+            </p>
+          )}
 
           <div className="flex items-center justify-between text-[10px] text-dim">
             <span>
@@ -737,6 +920,8 @@ export function SmartCopyProHub({
               ? 'SNIPER'
               : 'SWING');
       if (styleFilter !== 'ALL' && cat !== styleFilter) return false;
+      // QA007/PT-08: demo/seed wallets stay out of the real leaderboard unless explicitly asked for.
+      if (!showDemoTraders && isDemoTrader(tr)) return false;
       if (q) {
         const hay = `${tr.display_name} ${tr.wallet_address} ${tr.style_tag} ${tr.chain_id} ${(tr.wallet_holdings || []).map((h) => h.symbol).join(' ')} ${tr.top_tokens_json}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -746,6 +931,10 @@ export function SmartCopyProHub({
     return [...filtered].sort((a, b) => {
       const a24 = a.roi_24h_pct ?? Number(a.roi_7d_pct || 0) * 0.24;
       const b24 = b.roi_24h_pct ?? Number(b.roi_7d_pct || 0) * 0.24;
+      // QA007/PT-08: evidence first. A demo seed with a huge ROI can never outrank a receipt-verified
+      // wallet, and demo rows always sit at the bottom of the list.
+      const evidenceDiff = traderEvidenceRank(a) - traderEvidenceRank(b);
+      if (evidenceDiff !== 0) return evidenceDiff;
       switch (sortBy) {
         case 'roi_30d_asc':
           return Number(a.roi_30d_pct || 0) - Number(b.roi_30d_pct || 0);
@@ -766,7 +955,7 @@ export function SmartCopyProHub({
           return Number(b.roi_30d_pct || 0) - Number(a.roi_30d_pct || 0);
       }
     });
-  }, [top10, styleFilter, sortBy, searchTerm]);
+  }, [top10, styleFilter, sortBy, searchTerm, showDemoTraders]);
 
   return (
     <div className="panel rounded-[28px] p-4 sm:p-6 space-y-5 border border-brand/25 min-w-0 overflow-hidden">
@@ -815,12 +1004,14 @@ export function SmartCopyProHub({
             </div>
             <div className="panel rounded-2xl p-3 space-y-1">
               <p className="font-black text-jade">
-                {isFa ? '۲) باکس مارجین ایزوله + بک‌تست' : '2) Margin Box + Backtest'}
+                {isFa ? '۲) باکس مارجین ایزوله + شبیه‌سازی' : '2) Margin Box + Simulation'}
               </p>
               <p className="text-dim leading-relaxed">
                 {isFa
-                  ? 'هر تریدر باکس بودجه و سقف ضرر روزانه جداگانه دارد. پیش از شروع با دکمه «بک‌تست ۷ روزه» TP1/2/3، SL و فیلتر ضدراگ را بسنجید.'
-                  : 'Each trader has an isolated margin box & daily loss cap. Run the 7-day backtest before activating.'}
+                  // QA-010 / PT-08 + VD-13: renamed from «بک‌تست ۷ روزه» and given its provenance inline —
+                  // the numbers come from a simulation over demo data, not from verified wallet history.
+                  ? 'هر تریدر باکس بودجه و سقف ضرر روزانه جداگانه دارد. پیش از شروع با «شبیه‌سازی ۷ روزه» TP1/2/3، SL و فیلتر ضدراگ را بسنجید (تخمینی با دادهٔ نمایشی، نه تاریخچهٔ تأییدشدهٔ کیف).'
+                  : 'Each trader has an isolated margin box & daily loss cap. Run the 7-day simulation before activating (estimated, on demo data — not verified wallet history).'}
               </p>
             </div>
             <div className="panel rounded-2xl p-3 space-y-1">
@@ -960,6 +1151,26 @@ export function SmartCopyProHub({
                     { value: 'safety_desc', label: isFa ? 'بالاترین امتیاز ایمنی' : 'Highest Safety' },
                   ]}
                 />
+
+                <button
+                  type="button"
+                  onClick={() => setShowDemoTraders((v) => !v)}
+                  aria-pressed={showDemoTraders}
+                  data-testid="toggle-demo-traders"
+                  className={`h-10 px-3 rounded-xl border text-[11px] sm:text-xs font-bold inline-flex items-center gap-1.5 transition ${
+                    showDemoTraders
+                      ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                      : 'hairline surface-soft text-dim hover:text-main'
+                  }`}
+                  title={
+                    isFa
+                      ? 'نمونه‌های نمایشی/دانهٔ تست در رتبه‌بندی واقعی رقابت نمی‌کنند.'
+                      : 'Demo seeds never compete in the real ranking.'
+                  }
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  <span>{showDemoTraders ? (isFa ? 'نمایشی: روشن' : 'Demo: on') : isFa ? 'نمایشی: خاموش' : 'Demo: off'}</span>
+                </button>
 
                 <button
                   type="button"
@@ -2259,12 +2470,16 @@ export function SmartCopyProHub({
                 </div>
               </div>
 
-              {/* 7-Day What-If Backtest Preview */}
+              {/* 7-Day What-If Simulation Preview (QA-010: named for what it is — an estimate on demo data) */}
               <div className="surface-soft rounded-2xl p-4 space-y-3 border border-brand/25 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-black text-main">
                     <BrainCircuit className="w-4 h-4 text-brand" />
-                    <span>{isFa ? 'شبیه‌ساز ۷ روزه با همین تنظیمات شما (What-If Backtest)' : '7-Day What-If Backtest Preview'}</span>
+                    <span>
+                      {isFa
+                        ? 'شبیه‌سازی تخمینی ۷ روزه با همین تنظیمات شما (What-If، دادهٔ نمایشی)'
+                        : '7-Day What-If Simulation (estimated, demo data)'}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -2278,6 +2493,133 @@ export function SmartCopyProHub({
 
                 {backtestReport && (
                   <div className="space-y-2.5">
+                    {/* PT-08: the verdict about the DATA comes before any number is shown. */}
+                    <div
+                      className={`px-3 py-2 rounded-xl border text-[10px] leading-5 ${
+                        backtestReport.isHistoricalPerformance
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-jade'
+                          : 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                      }`}
+                      dir="auto"
+                      data-testid="copy-backtest-provenance"
+                    >
+                      <span className="font-black">
+                        {backtestReport.isHistoricalPerformance
+                          ? isFa
+                            ? 'عملکرد تاریخی تاییدشده (آن‌چین)'
+                            : 'Verified historical performance (on-chain)'
+                          : isFa
+                            ? 'این نتیجه عملکرد تاریخی واقعی نیست'
+                            : 'This is NOT real historical performance'}
+                      </span>
+                      <span className="opacity-85">
+                        {' · '}
+                        {isFa ? 'وضعیت' : 'status'}: <b dir="ltr">{backtestReport.status}</b>
+                        {' · '}
+                        {isFa ? 'منبع داده' : 'data'}: <b dir="ltr">{backtestReport.dataProvenance}</b>
+                        {' · '}
+                        {isFa ? 'تاریخچه' : 'history'}: <b dir="ltr">{backtestReport.historySource}</b>
+                        {' · '}
+                        {isFa ? 'شبیه‌ساز' : 'simulator'}: <b dir="ltr">{backtestReport.simulatorVersion}</b>
+                      </span>
+                      <span className="block opacity-85">
+                        {isFa ? 'آمار کیف‌پول' : 'Wallet stats'}: <b dir="ltr">{backtestReport.walletStatsProvenance}</b>
+                        {' · '}
+                        {backtestReport.walletStatsVerifiable
+                          ? isFa
+                            ? 'قابل راستی‌آزمایی'
+                            : 'verifiable'
+                          : isFa
+                            ? 'قابل راستی‌آزمایی نیست'
+                            : 'not verifiable'}
+                        {' · '}
+                        {isFa ? 'معامله تاییدشده/تاییدنشده' : 'verified/unverified trades'}:{' '}
+                        <b dir="ltr">
+                          {backtestReport.verifiedTradeCount}/{backtestReport.unverifiedTradeCount}
+                        </b>
+                      </span>
+                      {/* QA007/PT-08: a hash is not a document — say which evidence rule was applied
+                          and, when it failed, exactly why. */}
+                      {backtestReport.verification && (
+                        <span className="block opacity-85" data-testid="copy-backtest-verification">
+                          {isFa ? 'سیاست راستی‌آزمایی' : 'verification policy'}:{' '}
+                          <b dir="ltr">
+                            {backtestReport.verification.policyVersion}
+                            {backtestReport.verification.receiptRequired ? ' (receipt-required)' : ''}
+                          </b>
+                          {Object.keys(backtestReport.verification.codes || {}).length > 0 && (
+                            <>
+                              {' · '}
+                              {isFa ? 'کدها' : 'codes'}:{' '}
+                              <b dir="ltr">
+                                {Object.entries(backtestReport.verification.codes)
+                                  .map(([k, v]) => `${k}:${v}`)
+                                  .join(', ')}
+                              </b>
+                              {/* QA-008: an enum on its own is not an explanation. Every code that
+                                  failed is listed with its Persian reason, so the reader learns WHY
+                                  the history stayed unverified — not just that it did. */}
+                              {Object.entries(backtestReport.verification.codes).map(([code, count]) => {
+                                const reason = backtestReport.verification?.codeReasonsFa?.[code];
+                                if (!reason || reason === code) return null;
+                                return (
+                                  <span key={code} className="block mt-0.5" dir="rtl">
+                                    <b dir="ltr">{code}</b>
+                                    {isFa ? ` (${count} نمونه): ` : ` (${count} sample(s)): `}
+                                    {reason}
+                                  </span>
+                                );
+                              })}
+                            </>
+                          )}
+                          {backtestReport.verification.reasonFa && (
+                            <span className="block mt-0.5 font-bold" dir="rtl">
+                              {backtestReport.verification.reasonFa}
+                            </span>
+                          )}
+                        </span>
+                      )}
+                      {backtestReport.status === 'INSUFFICIENT_HISTORY' && (
+                        <span className="block font-bold">
+                          {isFa
+                            ? 'تاریخچه معاملاتی کافی برای این کیف‌پول وجود ندارد؛ هیچ عددی به‌عنوان عملکرد نمایش داده نمی‌شود.'
+                            : 'Not enough trade history for this wallet; no number is presented as performance.'}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* PT-08/09: costs and the ordering assumption are shown next to the result. */}
+                    <div className="px-3 py-2 rounded-xl panel text-[10px] text-dim leading-5" dir="auto">
+                      <span className="font-black text-main">{isFa ? 'هزینه رفت‌وبرگشت' : 'Round-trip cost'}:</span>{' '}
+                      <b dir="ltr" className="text-amber-300">
+                        {backtestReport.costs.roundTripCostPct}%
+                      </b>
+                      {isFa ? ' (اسلیپیج' : ' (slippage'} <b dir="ltr">{backtestReport.costs.slippagePct}%</b>
+                      {isFa ? ' + کارمزد سواپ' : ' + swap fee'} <b dir="ltr">{backtestReport.costs.swapFeePct}%</b>)
+                      {' · '}
+                      {isFa ? 'کل هزینه' : 'total cost'}: <b dir="ltr">${backtestReport.costs.totalCostUsd}</b>
+                      {' · '}
+                      {isFa ? 'گس هر معامله' : 'gas/trade'}: <b dir="ltr">${backtestReport.costs.gasFeeUsd}</b>
+                      {backtestReport.ambiguousOrderCount > 0 && (
+                        <span className="block text-amber-300 font-bold">
+                          {isFa
+                            ? `ترتیب برخورد TP/SL در ${backtestReport.ambiguousOrderCount} نمونه از داده منبع قابل اثبات نبود؛ بدبینانه‌ترین حالت (ADVERSE_FIRST_CONSERVATIVE) اعمال شد.`
+                            : `TP/SL hit order could not be proven for ${backtestReport.ambiguousOrderCount} sample(s); the most adverse ordering was assumed.`}
+                        </span>
+                      )}
+                      {backtestReport.assumptions.length > 0 && (
+                        <span className="block opacity-85">
+                          {isFa ? 'فرض‌های شبیه‌ساز' : 'Simulator assumptions'}:{' '}
+                          <span dir="ltr">{backtestReport.assumptions.join(' · ')}</span>
+                        </span>
+                      )}
+                      {backtestReport.warnings.map((w, i) => (
+                        <span key={i} className="block text-amber-300">
+                          ⚠ {w}
+                        </span>
+                      ))}
+                    </div>
+
                     <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
                       <div className="panel rounded-xl p-2">
                         <span className="text-[10px] text-dim block">{isFa ? 'سود خالص' : 'Net PnL'}</span>
@@ -2308,12 +2650,17 @@ export function SmartCopyProHub({
                       {backtestReport.samples.map((s, idx) => (
                         <span
                           key={idx}
+                          title={`${s.note} · assumption=${s.orderAssumption} · gross=${s.grossPct}% · cost=${s.costPct}%/${s.costUsd}USD${
+                            s.sourceTxHash ? ` · tx=${s.sourceTxHash}` : ''
+                          }`}
                           className={`px-2 py-1 rounded-lg text-[10px] font-bold ${
                             s.pnlUsd > 0 ? 'bg-emerald-500/15 text-jade' : s.pnlUsd < 0 ? 'bg-rose-500/15 text-loss' : 'panel text-dim'
                           }`}
                         >
+                          {s.verified ? '✓ ' : s.orderAmbiguous ? '? ' : ''}
                           {s.symbol}: {s.outcome} ({s.pnlPct >= 0 ? '+' : ''}
-                          {s.pnlPct}%)
+                          {s.pnlPct}% {isFa ? 'خالص' : 'net'} / {s.grossPct >= 0 ? '+' : ''}
+                          {s.grossPct}% {isFa ? 'ناخالص' : 'gross'})
                         </span>
                       ))}
                     </div>
@@ -2436,6 +2783,31 @@ export function SmartCopyProHub({
                     ))}
                   </tbody>
                 </table>
+                {/*
+                  QA-010 / VD-13: this table quotes 7d/30d ROI, win rate and realized PnL per trader with no
+                  statement of where those numbers come from — the same honesty gap the public banner had.
+                  The provenance is now printed under the table, per trader, from the SAME two fields the
+                  list badges already use (`statsVerifiable` + resolved `statsProvenance`), so the comparison
+                  can never read as verified wallet history when it is not.
+                */}
+                <div className="mt-2 space-y-1" data-testid="copy-compare-provenance">
+                  {comparedTraders.map((t) => (
+                    <p key={t.id} className="text-[10px] leading-4 text-dim" dir="auto">
+                      <span className="font-black text-main">{t.display_name}: </span>
+                      {isVerifiedTrader(t)
+                        ? isFa
+                          ? 'آمار قابل راستی‌آزمایی (منشأ: تاریخچهٔ تأییدشده)'
+                          : 'Verifiable stats (source: verified history)'
+                        : isDemoTrader(t)
+                          ? isFa
+                            ? 'دادهٔ نمایشی — شبیه‌سازی تخمینی، نه تاریخچهٔ تأییدشدهٔ کیف'
+                            : 'Demo data — estimated simulation, not verified wallet history'
+                          : isFa
+                            ? 'تاریخچهٔ تأییدنشده — شبیه‌سازی تخمینی با دادهٔ نمایشی'
+                            : 'Unverified history — estimated simulation on demo data'}
+                    </p>
+                  ))}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 pt-2">

@@ -71,10 +71,16 @@ export function setStoredToken(token: string | null) {
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /**
+   * PT-12/PT-13/PT-07: the full machine-readable refusal body, so a UI can point at the exact
+   * field (`fieldErrors`, `violations`, validation `gate`) instead of showing one bare sentence.
+   */
+  payload?: Record<string, unknown>;
+  constructor(message: string, status: number, code?: string, payload?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.code = code;
+    this.payload = payload;
   }
 }
 
@@ -108,7 +114,9 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
         'API_UNREACHABLE'
       );
     }
-    throw new ApiError(`Server error (${res.status}): ${text.slice(0, 120)}`, res.status);
+    throw new ApiError(`Server error (${res.status}): ${text.slice(0, 120)}`, res.status, undefined, {
+      raw: text.slice(0, 400),
+    });
   }
 
   if (!res.ok) {
@@ -142,17 +150,18 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
           })
         );
       }
-      throw new ApiError(rawMsg, 503, 'SITE_MAINTENANCE');
+      throw new ApiError(rawMsg, 503, 'SITE_MAINTENANCE', errObj as Record<string, unknown>);
     }
     if (res.status === 404 && /route not found/i.test(rawMsg)) {
       const serverBuild = errObj.workerVersion ? ` (Worker ${errObj.workerVersion} / UI ${APP_VERSION})` : '';
       throw new ApiError(
         `${rawMsg}${serverBuild}`,
         res.status,
-        errObj.code || 'ROUTE_NOT_FOUND'
+        errObj.code || 'ROUTE_NOT_FOUND',
+        errObj as Record<string, unknown>
       );
     }
-    throw new ApiError(rawMsg, res.status, errObj.code);
+    throw new ApiError(rawMsg, res.status, errObj.code, errObj as Record<string, unknown>);
   }
   return json as T;
 }

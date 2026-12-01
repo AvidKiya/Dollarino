@@ -1,8 +1,8 @@
 import type { Candle, Direction, InstrumentSpec, Timeframe } from '@dollarino/core';
 import { sha256Hex } from '../crypto.js';
 import type { ExchangePosition, FuturesBalance, IExchangeAdapter, Market24hStats, OrderResult, PlaceOrderParams } from './base.js';
-import { findMarketSpec, normalizeCanonicalSymbol } from './markets.js';
-import { fetchPublicKlines, fetchPublicMarket24h, fetchPublicOrderBook, fetchPublicTickerPrice } from './paper.js';
+import { findMarketSpec, normalizeCanonicalSymbol, type CandleDataQuality } from './markets.js';
+import { fetchPublicKlines, fetchPublicKlinesWithQuality, fetchPublicMarket24h, fetchPublicOrderBook, fetchPublicTickerPrice } from './paper.js';
 
 export class BitunixFuturesAdapter implements IExchangeAdapter {
   readonly provider = 'bitunix' as const;
@@ -64,6 +64,15 @@ export class BitunixFuturesAdapter implements IExchangeAdapter {
 
   async getKlines(symbol: string, timeframe: Timeframe, limit = 200): Promise<Candle[]> {
     return fetchPublicKlines(symbol, timeframe, limit);
+  }
+
+  /** PT-06: validated candles + provenance/quality report. */
+  async getKlinesWithQuality(
+    symbol: string,
+    timeframe: Timeframe,
+    limit = 200
+  ): Promise<{ candles: Candle[]; dataQuality: CandleDataQuality }> {
+    return fetchPublicKlinesWithQuality(symbol, timeframe, limit);
   }
 
   async getOrderBook(symbol: string, limit = 15) {

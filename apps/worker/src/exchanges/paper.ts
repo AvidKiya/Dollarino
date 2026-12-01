@@ -1,6 +1,13 @@
 import type { Candle, Direction, InstrumentSpec, MarketType, Timeframe } from '@dollarino/core';
 import type { ExchangePosition, FuturesBalance, IExchangeAdapter, Market24hStats, OrderResult, PlaceOrderParams } from './base.js';
-import { fetchBitunixKlinesFallback, findMarketSpec, normalizeCanonicalSymbol, sanitizeCandlesOHLC } from './markets.js';
+import {
+  fetchBitunixKlinesFallback,
+  findMarketSpec,
+  normalizeCanonicalSymbol,
+  sanitizeCandlesOHLC,
+  sanitizeCandlesOHLCWithReport,
+  type CandleDataQuality,
+} from './markets.js';
 import { buildToobitRequest, normalizeProxyBaseUrl, type ToobitProxyConfig } from './proxy.js';
 
 export async function fetchPublicMarket24h(symbol: string, proxyConfig?: ToobitProxyConfig): Promise<Market24hStats> {
@@ -262,11 +269,47 @@ export async function fetchPublicOrderBook(symbol: string, limit = 15, proxyConf
 }
 
 export async function fetchPublicKlines(symbol: string, tf: Timeframe, limit = 200, proxyConfig?: ToobitProxyConfig): Promise<Candle[]> {
-  const raw = await fetchPublicKlinesRaw(symbol, tf, limit, proxyConfig);
-  return sanitizeCandlesOHLC(raw);
+  const { candles } = await fetchPublicKlinesWithQuality(symbol, tf, limit, proxyConfig);
+  return candles;
 }
 
-async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, proxyConfig?: ToobitProxyConfig): Promise<Candle[]> {
+const TIMEFRAME_MS: Record<string, number> = {
+  '1m': 60_000, '3m': 180_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000,
+  '1h': 3_600_000, '2h': 7_200_000, '4h': 14_400_000, '1d': 86_400_000, '1w': 604_800_000,
+};
+
+/**
+ * PT-06: the single validated candle boundary for EVERY provider.
+ *
+ * Raw provider rows are never handed to a strategy, the AI, a backtest or a chart. They are
+ * validated against `low <= min(open, close) <= max(open, close) <= high`, repaired or dropped, and
+ * the caller receives a report stating the source, how many candles were repaired/dropped/merged and
+ * up to eight concrete violations, so a fallback or a silent repair is always visible.
+ */
+export async function fetchPublicKlinesWithQuality(
+  symbol: string,
+  tf: Timeframe,
+  limit = 200,
+  proxyConfig?: ToobitProxyConfig
+): Promise<{ candles: Candle[]; dataQuality: CandleDataQuality }> {
+  const probe: { source?: string } = {};
+  const raw = await fetchPublicKlinesRaw(symbol, tf, limit, proxyConfig, probe);
+  const { candles, dataQuality } = sanitizeCandlesOHLCWithReport(raw, {
+    source: probe.source || 'NONE',
+    requestedLimit: limit,
+    timeframeMs: TIMEFRAME_MS[String(tf)] ?? 900_000,
+  });
+  return { candles, dataQuality };
+}
+
+async function fetchPublicKlinesRaw(
+  symbol: string,
+  tf: Timeframe,
+  limit = 200,
+  proxyConfig?: ToobitProxyConfig,
+  /** PT-06: out-param recording WHICH provider actually answered (data provenance). */
+  probe?: { source?: string }
+): Promise<Candle[]> {
   const clean = normalizeCanonicalSymbol(symbol);
   const toobitSym = clean.endsWith('USDT') ? `${clean.slice(0, -4)}-SWAP-USDT` : clean;
 
@@ -277,6 +320,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
       if (res.ok) {
         const rows = await res.json() as Array<[number, string, string, string, string, string]>;
         if (Array.isArray(rows) && rows.length > 5) {
+          if (probe) probe.source = 'TOOBIT_PROXY';
           return rows.map((r) => ({
             timestamp: Number(r[0]),
             open: Number(r[1]),
@@ -291,7 +335,10 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
   }
 
   const bitunixRows = await fetchBitunixKlinesFallback(clean, tf, limit);
-  if (bitunixRows.length > 5) return bitunixRows;
+  if (bitunixRows.length > 5) {
+    if (probe) probe.source = 'BITUNIX';
+    return bitunixRows;
+  }
 
   try {
     const res = await fetch(
@@ -301,6 +348,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
     if (res.ok) {
       const rows = await res.json() as Array<[number, string, string, string, string, string]>;
       if (Array.isArray(rows) && rows.length > 5) {
+        if (probe) probe.source = 'BINANCE_FUTURES';
         return rows.map((r) => ({
           timestamp: Number(r[0]),
           open: Number(r[1]),
@@ -324,6 +372,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
       if (res.ok) {
         const rows = await res.json() as Array<[number, string, string, string, string, string]>;
         if (Array.isArray(rows) && rows.length > 5) {
+          if (probe) probe.source = 'BINANCE_SPOT';
           return rows.map((r) => ({
             timestamp: Number(r[0]),
             open: Number(r[1]),
@@ -356,6 +405,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
         };
         const rows = Array.isArray(byJson.result?.list) ? byJson.result.list : [];
         if (rows.length > 5) {
+          if (probe) probe.source = `BYBIT_${cat.toUpperCase()}`;
           return rows
             .map((r) => ({
               timestamp: Number(r[0]),
@@ -388,6 +438,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
         const okxJson = (await okxRes.json()) as { data?: Array<[string, string, string, string, string, string]> };
         const rows = Array.isArray(okxJson.data) ? okxJson.data : [];
         if (rows.length > 5) {
+          if (probe) probe.source = 'OKX';
           return rows
             .map((r) => ({
               timestamp: Number(r[0]),
@@ -425,6 +476,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
           const klJson = (await klRes.json()) as { data?: Array<[string, string, string, string, string, string, string?]> };
           const rows = Array.isArray(klJson.data) ? klJson.data : [];
           if (rows.length > 5) {
+            if (probe) probe.source = 'BITGET';
             return rows
               .map((r) => ({
                 timestamp: Number(r[0]),
@@ -451,6 +503,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
     if (gRes.ok) {
       const rows = (await gRes.json()) as Array<{ t?: number; o?: string; h?: string; l?: string; c?: string; sum?: string; v?: number }>;
       if (Array.isArray(rows) && rows.length > 5) {
+        if (probe) probe.source = 'GATEIO';
         return rows
           .map((r) => ({
             timestamp: Number(r.t || 0) * 1000,
@@ -476,6 +529,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
     if (mxRes.ok) {
       const rows = (await mxRes.json()) as Array<[number, string, string, string, string, string]>;
       if (Array.isArray(rows) && rows.length > 5) {
+        if (probe) probe.source = 'MEXC_SPOT';
         return rows.map((r) => ({
           timestamp: Number(r[0]),
           open: Number(r[1]),
@@ -489,6 +543,7 @@ async function fetchPublicKlinesRaw(symbol: string, tf: Timeframe, limit = 200, 
   } catch { /* fall through */ }
 
   // Never synthesize fake sine-wave candles; return empty array when no real exchange feed has history
+  if (probe) probe.source = 'NONE';
   return [];
 }
 
@@ -564,6 +619,15 @@ export class PaperExchangeAdapter implements IExchangeAdapter {
 
   async getKlines(symbol: string, timeframe: Timeframe, limit = 200): Promise<Candle[]> {
     return fetchPublicKlines(symbol, timeframe, limit, this.proxyConfig);
+  }
+
+  /** PT-06: validated candles + provenance/quality report for charts, AI, strategies and backtests. */
+  async getKlinesWithQuality(
+    symbol: string,
+    timeframe: Timeframe,
+    limit = 200
+  ): Promise<{ candles: Candle[]; dataQuality: CandleDataQuality }> {
+    return fetchPublicKlinesWithQuality(symbol, timeframe, limit, this.proxyConfig);
   }
 
   async getOrderBook(symbol: string, limit = 15) {

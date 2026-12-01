@@ -59,6 +59,17 @@ function parseLevels(raw: string, fallbackPrice: string) {
   };
 }
 
+/** PT-06: the slice of the worker's CandleDataQuality report the lab displays. */
+interface KlineDataQualityUi {
+  source: string;
+  receivedCount: number;
+  validCount: number;
+  repairedCount: number;
+  droppedCount: number;
+  duplicateCount: number;
+  lastCandleOpen: boolean;
+}
+
 export function RadarLabPage({
   lang,
   data,
@@ -145,12 +156,15 @@ export function RadarLabPage({
       scannerVersion?: string | null;
       setupPreview?: {
         tradingMode: 'PAPER' | 'LIVE';
+        marketType?: 'SPOT' | 'FUTURES';
         marginPct: number;
         marginUsd: number;
         notionalUsd: number;
         estimatedFeesUsd: number;
         serviceFeeRatePct: number;
+        exchangeFeeRatePctPerSide?: number;
         exchangeFeeRoundtripPct: number;
+        maxSlippagePct?: number;
       } | null;
       signal?: DollarinoSignal | null;
       formatted: string | null;
@@ -158,12 +172,15 @@ export function RadarLabPage({
   >([]);
   const [notice, setNotice] = useState('');
   const activeReviewIdRef = useRef<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
   const [pendingScanSetup, setPendingScanSetup] = useState<{
     reviewId: string;
     scanItem: (typeof scanResults)[number];
     formatted: string;
     signal?: DollarinoSignal | null;
     lockedSetup?: {
+      reviewId?: string;
+      staleConsentReviewId?: string | null;
       setupTimestamp?: number | null;
       barsAgo?: number | null;
       setupHash?: string | null;
@@ -180,12 +197,23 @@ export function RadarLabPage({
       marginPct?: number | null;
       marginUsd?: number | null;
       estimatedFeesUsd?: number | null;
+      serviceFeeRatePct?: number | null;
+      exchangeFeeRatePctPerSide?: number | null;
+      maxSlippagePct?: number | null;
       previewVersion?: string | null;
       scannerVersion?: string | null;
     };
     order: PendingTradeConfirmation;
   } | null>(null);
   const [execBusy, setExecBusy] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      activeReviewIdRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -217,6 +245,8 @@ export function RadarLabPage({
   const [btLev, setBtLev] = useState(Number(data.config.max_leverage || 5));
   const [btLoading, setBtLoading] = useState(false);
   const [btResult, setBtResult] = useState<BacktestResult | null>(null);
+  /** PT-06: provenance/repair report of the candles the last backtest actually consumed. */
+  const [btDataQuality, setBtDataQuality] = useState<KlineDataQualityUi | null>(null);
   const [compareResult, setCompareResult] = useState<BacktestResult | null>(null);
 
   // Top-10 Coin × Multi-Timeframe Matrix Auto-Scanner
@@ -342,6 +372,10 @@ export function RadarLabPage({
       return;
     }
 
+    previewAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    previewAbortRef.current = abortCtrl;
+
     setPendingScanSetup((cur) => {
       if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
       return {
@@ -361,7 +395,9 @@ export function RadarLabPage({
         notionalUsd?: number;
         estimatedFeesUsd?: number;
         serviceFeeRatePct?: number;
+        exchangeFeeRatePctPerSide?: number;
         exchangeFeeRoundtripPct?: number;
+        maxSlippagePct?: number;
         riskRewardRatio?: number;
         referencePrice?: number;
         leverage?: number;
@@ -369,6 +405,7 @@ export function RadarLabPage({
         tp1?: string;
         tp2?: string | null;
         tp3?: string | null;
+        scannerVersion?: string;
         previewVersion?: string;
         setupHash?: string;
         approved?: boolean;
@@ -376,6 +413,7 @@ export function RadarLabPage({
       };
     }>('/api/trading/orders/preview', {
       method: 'POST',
+      signal: abortCtrl.signal,
       body: JSON.stringify({
         symbol: r.symbol,
         direction: params.direction,
@@ -391,9 +429,11 @@ export function RadarLabPage({
         setupTimestamp: r.setupTimestamp ?? null,
         scannerVersion: r.scannerVersion ?? null,
         lockedEntryPrice: params.entryPrice,
+        maxSlippagePct: r.setupPreview?.maxSlippagePct ?? 1.5,
       }),
     })
       .then((res) => {
+        if (abortCtrl.signal.aborted || activeReviewIdRef.current !== reviewId) return;
         const pv = res.preview;
         setPendingScanSetup((cur) => {
           if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
@@ -414,21 +454,28 @@ export function RadarLabPage({
             ...cur,
             lockedSetup: {
               ...cur.lockedSetup,
+              reviewId,
               setupHash: pv.setupHash ?? cur.lockedSetup?.setupHash ?? null,
               tradingMode: pv.tradingMode ?? cur.lockedSetup?.tradingMode ?? null,
               marketType: pv.marketType ?? cur.lockedSetup?.marketType ?? null,
               marginPct: pv.marginPct ?? cur.lockedSetup?.marginPct ?? null,
               marginUsd: pv.marginUsd,
               estimatedFeesUsd: pv.estimatedFeesUsd ?? cur.lockedSetup?.estimatedFeesUsd ?? null,
+              serviceFeeRatePct: pv.serviceFeeRatePct ?? cur.lockedSetup?.serviceFeeRatePct ?? 0,
+              exchangeFeeRatePctPerSide:
+                pv.exchangeFeeRatePctPerSide ?? cur.lockedSetup?.exchangeFeeRatePctPerSide ?? 0.05,
+              maxSlippagePct: pv.maxSlippagePct ?? cur.lockedSetup?.maxSlippagePct ?? 1.5,
               expectedStopLoss: pv.stopLoss ?? cur.lockedSetup?.expectedStopLoss ?? null,
               expectedTp1: pv.tp1 ?? cur.lockedSetup?.expectedTp1 ?? null,
               expectedTp2: pv.tp2 ?? cur.lockedSetup?.expectedTp2 ?? null,
               expectedTp3: pv.tp3 ?? cur.lockedSetup?.expectedTp3 ?? null,
               expectedLeverage: pv.leverage ?? cur.lockedSetup?.expectedLeverage ?? null,
               previewVersion: pv.previewVersion ?? null,
+              scannerVersion: pv.scannerVersion ?? cur.lockedSetup?.scannerVersion ?? null,
             },
             order: {
               ...cur.order,
+              reviewId,
               tradingMode: pv.tradingMode ?? cur.order.tradingMode,
               marketType: pv.marketType ?? cur.order.marketType,
               leverage: pv.leverage ?? cur.order.leverage,
@@ -436,7 +483,12 @@ export function RadarLabPage({
               notionalUsd: pv.notionalUsd ?? cur.order.notionalUsd,
               estimatedFeesUsd: pv.estimatedFeesUsd ?? cur.order.estimatedFeesUsd,
               serviceFeeRatePct: pv.serviceFeeRatePct ?? cur.order.serviceFeeRatePct,
+              exchangeFeeRatePctPerSide:
+                pv.exchangeFeeRatePctPerSide ?? cur.order.exchangeFeeRatePctPerSide,
               exchangeFeeRoundtripPct: pv.exchangeFeeRoundtripPct ?? cur.order.exchangeFeeRoundtripPct,
+              maxSlippagePct: pv.maxSlippagePct ?? cur.order.maxSlippagePct,
+              previewVersion: pv.previewVersion ?? cur.order.previewVersion,
+              scannerVersion: pv.scannerVersion ?? cur.order.scannerVersion,
               riskRewardRatio: pv.riskRewardRatio ?? cur.order.riskRewardRatio,
               loadingPreview: false,
               previewError: null,
@@ -445,6 +497,8 @@ export function RadarLabPage({
         });
       })
       .catch((err) => {
+        if (abortCtrl.signal.aborted || activeReviewIdRef.current !== reviewId) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setPendingScanSetup((cur) => {
           if (!cur || cur.reviewId !== reviewId || activeReviewIdRef.current !== reviewId) return cur;
           return {
@@ -466,6 +520,8 @@ export function RadarLabPage({
 
   const openScannedConfirm = (r: (typeof scanResults)[number]) => {
     if (!r.formatted && !r.signal) return;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     const sig = r.signal ?? null;
     const rawStr = r.formatted || '';
     const lv = parseLevels(rawStr, String(r.price));
@@ -494,6 +550,8 @@ export function RadarLabPage({
       formatted: rawStr || (sig ? formatDollarinoSignal(sig) : ''),
       signal: sig,
       lockedSetup: {
+        reviewId,
+        staleConsentReviewId: null,
         setupTimestamp: r.setupTimestamp ?? null,
         barsAgo: r.barsAgo ?? null,
         setupHash: r.setupHash ?? null,
@@ -510,6 +568,10 @@ export function RadarLabPage({
         marginPct: r.setupPreview?.marginPct ?? (data.config.margin_pct ?? 50),
         marginUsd: r.setupPreview?.marginUsd ?? null,
         estimatedFeesUsd: r.setupPreview?.estimatedFeesUsd ?? null,
+        serviceFeeRatePct: r.setupPreview?.serviceFeeRatePct ?? 0,
+        exchangeFeeRatePctPerSide: r.setupPreview?.exchangeFeeRatePctPerSide ?? 0.05,
+        maxSlippagePct: r.setupPreview?.maxSlippagePct ?? 1.5,
+        previewVersion: null,
         scannerVersion: r.scannerVersion ?? null,
       },
       order: {
@@ -524,7 +586,10 @@ export function RadarLabPage({
         notionalUsd: r.setupPreview?.notionalUsd,
         estimatedFeesUsd: r.setupPreview?.estimatedFeesUsd,
         serviceFeeRatePct: r.setupPreview?.serviceFeeRatePct ?? 0,
+        exchangeFeeRatePctPerSide: r.setupPreview?.exchangeFeeRatePctPerSide ?? 0.05,
         exchangeFeeRoundtripPct: r.setupPreview?.exchangeFeeRoundtripPct ?? 0.1,
+        maxSlippagePct: r.setupPreview?.maxSlippagePct ?? 1.5,
+        previewVersion: null,
         stopLoss,
         tp1,
         tp2,
@@ -533,6 +598,7 @@ export function RadarLabPage({
         isStaleSetup: isStale,
         staleConsentRequired: isStale,
         staleConsentChecked: false,
+        staleConsentReviewId: null,
         barsAgo: r.barsAgo ?? null,
         signalAgeSec: r.signalAgeSec ?? null,
         setupTimestamp: r.setupTimestamp ?? null,
@@ -556,8 +622,12 @@ export function RadarLabPage({
   };
 
   const executeScannedSignal = async (setup: NonNullable<typeof pendingScanSetup>) => {
+    if (activeReviewIdRef.current !== setup.reviewId) return;
     if (setup.order.loadingPreview || setup.order.previewError) return;
-    if ((setup.order.isStaleSetup || setup.order.staleConsentRequired) && !setup.order.staleConsentChecked) {
+    const consentMatches =
+      Boolean(setup.order.staleConsentChecked) &&
+      (!setup.order.staleConsentReviewId || setup.order.staleConsentReviewId === setup.reviewId);
+    if ((setup.order.isStaleSetup || setup.order.staleConsentRequired) && !consentMatches) {
       return;
     }
     setNotice('');
@@ -572,11 +642,14 @@ export function RadarLabPage({
           source: 'scanner',
           lockedSetup: {
             ...setup.lockedSetup,
-            allowStale: Boolean(setup.order.staleConsentChecked),
-            staleConsentAccepted: Boolean(setup.order.staleConsentChecked),
+            reviewId: setup.reviewId,
+            allowStale: consentMatches,
+            staleConsentAccepted: consentMatches,
+            staleConsentReviewId: consentMatches ? setup.reviewId : null,
           },
         }),
       });
+      if (activeReviewIdRef.current !== setup.reviewId) return;
       setNotice(
         res.ok
           ? isFa ? `معامله اسکنر (${res.tradeId}) باز شد` : `Scanner trade ${res.tradeId} opened`
@@ -586,17 +659,24 @@ export function RadarLabPage({
       setPendingScanSetup(null);
       await onRefresh();
     } catch (e) {
+      if (activeReviewIdRef.current !== setup.reviewId) return;
       if (e instanceof ApiError && e.code === 'STALE_SIGNAL_REVALIDATION_REQUIRED') {
         setPendingScanSetup((cur) => {
           if (!cur || cur.reviewId !== setup.reviewId) return cur;
           return {
             ...cur,
-            lockedSetup: { ...cur.lockedSetup, allowStale: false, staleConsentAccepted: false },
+            lockedSetup: {
+              ...cur.lockedSetup,
+              allowStale: false,
+              staleConsentAccepted: false,
+              staleConsentReviewId: null,
+            },
             order: {
               ...cur.order,
               isStaleSetup: true,
               staleConsentRequired: true,
               staleConsentChecked: false,
+              staleConsentReviewId: null,
               staleWarning: e.message,
             },
           };
@@ -675,9 +755,12 @@ export function RadarLabPage({
       };
       const htf = htfMap[btTf] ?? '1h';
       const [ltfRes, htfRes] = await Promise.all([
-        apiFetch<{ candles: Candle[] }>(`/api/trading/market/klines?symbol=${btSymbol}&timeframe=${btTf}&limit=900`),
-        apiFetch<{ candles: Candle[] }>(`/api/trading/market/klines?symbol=${btSymbol}&timeframe=${htf}&limit=350`),
+        apiFetch<{ candles: Candle[]; dataQuality?: KlineDataQualityUi }>(`/api/trading/market/klines?symbol=${btSymbol}&timeframe=${btTf}&limit=900`),
+        apiFetch<{ candles: Candle[]; dataQuality?: KlineDataQualityUi }>(`/api/trading/market/klines?symbol=${btSymbol}&timeframe=${htf}&limit=350`),
       ]);
+      // PT-06: record WHERE the backtest data came from and what the validity boundary repaired,
+      // so a backtest can never be presented as cleaner than its input data.
+      setBtDataQuality(ltfRes.dataQuality ?? null);
       if (!Array.isArray(ltfRes.candles) || ltfRes.candles.length < 40) {
         setNotice(isFa ? `داده کندل کافی برای ${btSymbol} (${btTf}) موجود نیست.` : `Insufficient candles for ${btSymbol} (${btTf}).`);
         return;
@@ -922,7 +1005,7 @@ export function RadarLabPage({
                       key={cat}
                       type="button"
                       onClick={() => setScannerCategory(cat)}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition ${
+                      className={`px-2.5 py-1.5 min-h-[30px] rounded-lg font-bold transition ${
                         scannerCategory === cat ? 'bg-sky-500/20 text-brand border border-sky-500/35' : 'surface-soft text-dim hover:text-main'
                       }`}
                     >
@@ -1073,7 +1156,7 @@ export function RadarLabPage({
                   {topMovers.map((c) => {
                     const ch = Number(c.changePct24h || 0);
                     return (
-                      <button key={c.symbol} type="button" onClick={() => onTradeSymbol(c.symbol)} className="w-full flex items-center gap-2 text-xs hover:opacity-80">
+                      <button key={c.symbol} type="button" onClick={() => onTradeSymbol(c.symbol)} className="w-full min-h-[28px] py-1 flex items-center gap-2 text-xs hover:opacity-80">
                         <span className="font-bold text-main w-12 text-start">{c.base}</span>
                         <div className="flex-1 h-2 rounded-full bg-[var(--soft)] border hairline overflow-hidden">
                           <div className={`h-full rounded-full ${ch >= 0 ? 'bg-jade' : 'bg-rose-500'}`} style={{ width: `${Math.min(100, Math.abs(ch) * 10)}%` }} />
@@ -1325,6 +1408,21 @@ export function RadarLabPage({
 
           {btResult && (
             <div className="space-y-5 pt-4 border-t hairline">
+              {btDataQuality && (
+                <div className="px-3 py-2 rounded-xl bg-white/5 hairline text-[10px] text-white/60 leading-5" dir="auto">
+                  <span className="font-black text-white/80">{isFa ? 'منبع داده کندل:' : 'Candle data source:'}</span>{' '}
+                  <span className="font-bold text-brand">{btDataQuality.source}</span>
+                  {' · '}{isFa ? 'کندل معتبر' : 'valid candles'}: <span className="text-main font-bold">{btDataQuality.validCount}</span>
+                  {(btDataQuality.repairedCount > 0 || btDataQuality.droppedCount > 0 || btDataQuality.duplicateCount > 0) && (
+                    <span className="text-amber-300">
+                      {' · '}{isFa ? 'اصلاح‌شده' : 'repaired'}: {btDataQuality.repairedCount}
+                      {' · '}{isFa ? 'حذف‌شده' : 'dropped'}: {btDataQuality.droppedCount}
+                      {' · '}{isFa ? 'تکراری' : 'duplicate'}: {btDataQuality.duplicateCount}
+                    </span>
+                  )}
+                  {btDataQuality.lastCandleOpen && <span className="text-amber-300">{' · '}{isFa ? 'کندل آخر هنوز باز است' : 'last candle still forming'}</span>}
+                </div>
+              )}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-center">
                 {[
                   { l: isFa ? 'بازده خالص' : 'Net Return', v: `${btResult.metrics.netReturnPct >= 0 ? '+' : ''}${btResult.metrics.netReturnPct.toFixed(2)}%`, c: btResult.metrics.netReturnPct >= 0 ? 'text-jade' : 'text-loss' },
@@ -1595,25 +1693,26 @@ export function RadarLabPage({
         order={pendingScanSetup?.order ?? null}
         busy={execBusy}
         onToggleStaleConsent={(checked) => {
-          setPendingScanSetup((cur) =>
-            cur
-              ? {
-                  ...cur,
-                  lockedSetup: {
-                    ...cur.lockedSetup,
-                    allowStale: checked,
-                    staleConsentAccepted: checked,
-                  },
-                  order: {
-                    ...cur.order,
-                    staleConsentChecked: checked,
-                  },
-                }
-              : cur
-          );
+          setPendingScanSetup((cur) => {
+            if (!cur || activeReviewIdRef.current !== cur.reviewId) return cur;
+            return {
+              ...cur,
+              lockedSetup: {
+                ...cur.lockedSetup,
+                allowStale: checked,
+                staleConsentAccepted: checked,
+                staleConsentReviewId: checked ? cur.reviewId : null,
+              },
+              order: {
+                ...cur.order,
+                staleConsentChecked: checked,
+                staleConsentReviewId: checked ? cur.reviewId : null,
+              },
+            };
+          });
         }}
         onRetryPreview={() => {
-          if (!pendingScanSetup) return;
+          if (!pendingScanSetup || activeReviewIdRef.current !== pendingScanSetup.reviewId) return;
           fetchLockedPreview(pendingScanSetup.reviewId, pendingScanSetup.scanItem, {
             direction: pendingScanSetup.order.direction,
             marketType: (pendingScanSetup.order.marketType || 'FUTURES') as 'SPOT' | 'FUTURES',
@@ -1627,9 +1726,13 @@ export function RadarLabPage({
           });
         }}
         onConfirm={() => {
-          if (pendingScanSetup) void executeScannedSignal(pendingScanSetup);
+          if (pendingScanSetup && activeReviewIdRef.current === pendingScanSetup.reviewId) {
+            void executeScannedSignal(pendingScanSetup);
+          }
         }}
         onCancel={() => {
+          previewAbortRef.current?.abort();
+          previewAbortRef.current = null;
           activeReviewIdRef.current = null;
           setPendingScanSetup(null);
         }}

@@ -1563,7 +1563,7 @@ export function TvSuperChart({
                 key={x}
                 type="button"
                 onClick={() => onChangeTimeframe(x)}
-                className={`px-2 py-1 rounded-lg font-num font-bold transition ${
+                className={`min-h-[28px] px-2 py-1 rounded-lg font-num font-bold inline-flex items-center justify-center transition ${
                   timeframe === x ? 'btn-gold shadow-xs' : 'text-dim hover:text-main'
                 }`}
               >
@@ -1573,7 +1573,7 @@ export function TvSuperChart({
             <button
               type="button"
               onClick={() => setShowMoreTf((v) => !v)}
-              className="px-1.5 py-1 rounded-lg text-dim hover:text-main inline-flex items-center"
+              className="min-w-[28px] min-h-[28px] px-1.5 py-1 rounded-lg text-dim hover:text-main inline-flex items-center justify-center"
               title={isFa ? 'همه تایم‌فریم‌ها' : 'All timeframes'}
             >
               <ChevronDown className="w-3.5 h-3.5" />
@@ -1588,7 +1588,7 @@ export function TvSuperChart({
                       onChangeTimeframe(x);
                       setShowMoreTf(false);
                     }}
-                    className={`py-1.5 rounded-lg text-[11px] font-num font-bold ${
+                    className={`min-h-[28px] py-1.5 rounded-lg text-[11px] font-num font-bold ${
                       timeframe === x ? 'btn-gold' : 'surface-soft text-dim hover:text-main'
                     }`}
                   >
@@ -1604,7 +1604,7 @@ export function TvSuperChart({
             <button
               type="button"
               onClick={() => setChartEngine('quant')}
-              className={`px-2 py-1 rounded-lg text-[10.5px] font-black transition ${
+              className={`min-h-[28px] px-2 py-1 rounded-lg text-[10.5px] font-black inline-flex items-center transition ${
                 chartEngine === 'quant' ? 'btn-cobalt text-white' : 'text-dim hover:text-main'
               }`}
             >
@@ -1613,7 +1613,7 @@ export function TvSuperChart({
             <button
               type="button"
               onClick={() => setChartEngine('tv_widget')}
-              className={`px-2 py-1 rounded-lg text-[10.5px] font-black transition ${
+              className={`min-h-[28px] px-2 py-1 rounded-lg text-[10.5px] font-black inline-flex items-center transition ${
                 chartEngine === 'tv_widget' ? 'btn-gold' : 'text-dim hover:text-main'
               }`}
             >
@@ -1760,7 +1760,7 @@ export function TvSuperChart({
           <button
             type="button"
             onClick={takeScreenshot}
-            className="p-1.5 rounded-xl bg-[var(--panel)] border hairline text-dim hover:text-main transition"
+            className="min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-xl bg-[var(--panel)] border hairline text-dim hover:text-main transition"
             title={isFa ? 'ذخیره تصویر چارت (PNG)' : 'Download Chart Screenshot'}
           >
             <Camera className="w-3.5 h-3.5" />
@@ -1769,7 +1769,7 @@ export function TvSuperChart({
           <button
             type="button"
             onClick={() => setFullscreen((v) => !v)}
-            className="p-1.5 rounded-xl bg-[var(--panel)] border hairline text-dim hover:text-main transition"
+            className="min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-xl bg-[var(--panel)] border hairline text-dim hover:text-main transition"
             title={isFa ? 'تمام‌صفحه (Esc)' : 'Fullscreen (Esc)'}
           >
             {fullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
@@ -1805,7 +1805,7 @@ export function TvSuperChart({
                   setActiveTool(tool.id);
                 }}
                 title={isFa ? tool.labelFa : tool.labelEn}
-                className={`w-7.5 h-7.5 p-1.5 rounded-lg grid place-items-center transition ${
+                className={`min-w-[30px] min-h-[30px] p-1.5 rounded-lg grid place-items-center transition ${
                   active ? 'btn-gold shadow-xs' : 'text-dim hover:text-main hover:bg-[var(--panel)]'
                 }`}
               >
@@ -1820,7 +1820,7 @@ export function TvSuperChart({
             type="button"
             onClick={() => setMagnetOn((v) => !v)}
             title={isFa ? 'آهنربای کندل (Magnet OHLC)' : 'Magnet OHLC Snap'}
-            className={`p-1.5 rounded-lg transition ${magnetOn ? 'btn-cobalt' : 'text-dim hover:text-main'}`}
+            className={`min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-lg transition ${magnetOn ? 'btn-cobalt' : 'text-dim hover:text-main'}`}
           >
             <Magnet className="w-3.5 h-3.5" />
           </button>
@@ -1829,7 +1829,7 @@ export function TvSuperChart({
             type="button"
             onClick={() => setShowDrawings((v) => !v)}
             title={isFa ? 'نمایش / مخفی کردن رسم‌ها' : 'Show / Hide Drawings'}
-            className={`p-1.5 rounded-lg transition ${showDrawings ? 'text-main' : 'text-dim opacity-50'}`}
+            className={`min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-lg transition ${showDrawings ? 'text-main' : 'text-dim opacity-50'}`}
           >
             {showDrawings ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
           </button>
@@ -1843,7 +1843,7 @@ export function TvSuperChart({
               saveDrawingsForSymbol(symbol, next);
             }}
             title={isFa ? 'واگرد آخرین رسم' : 'Undo Last Drawing'}
-            className="p-1.5 rounded-lg text-dim hover:text-main disabled:opacity-30 transition"
+            className="min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-lg text-dim hover:text-main disabled:opacity-30 transition"
           >
             <Undo2 className="w-3.5 h-3.5" />
           </button>
@@ -1857,7 +1857,7 @@ export function TvSuperChart({
               setSelectedDrawingId(null);
             }}
             title={isFa ? 'پاک کردن همه رسم‌های این نماد' : 'Clear All Drawings'}
-            className="p-1.5 rounded-lg text-dim hover:text-loss disabled:opacity-30 transition"
+            className="min-w-[30px] min-h-[30px] p-1.5 grid place-items-center rounded-lg text-dim hover:text-loss disabled:opacity-30 transition"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>

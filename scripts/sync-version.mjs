@@ -14,6 +14,7 @@
 //   - apps/extension/manifests/manifest.edge.json
 //   - apps/extension/manifests/manifest.firefox.json
 //   - apps/android/app/build.gradle.kts      (DOLLARINO_VERSION / VERSION_CODE)
+//   - package.json                           (root version — read by build-android.mjs)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +56,12 @@ function patch(file, transform) {
 patch(WORKER_VERSION_FILE, (s) =>
   s.replace(/(DOLLARINO_VERSION\s*=\s*')[^']+(')/, `$1${version}$2`)
 );
+
+// QA-008 R3: the ROOT package.json was not a sync target, so it stayed behind on every bump — and
+// `scripts/build-android.mjs` reads the Android bundle version from it. That produced an
+// android-bundle-meta.json pinned to the PREVIOUS release while every other surface moved on, which
+// only surfaced as a test failure. It is synced here so the whole tree moves together.
+patch('package.json', (s) => s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${version}$2`));
 
 patch('apps/web/src/lib/version.ts', (s) =>
   s

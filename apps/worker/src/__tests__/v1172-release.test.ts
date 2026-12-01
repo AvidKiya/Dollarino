@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createTestMiniflare, type MiniflareInstance } from './helpers/miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureUserDefaults, normalizePhoneInput, resolveEffectiveReferralCode } from '../auth.js';
+import { DOLLARINO_VERSION } from '../version.js';
 import { signJwt } from '../crypto.js';
 import type { Env } from '../env.js';
 import worker from '../index.js';
@@ -397,7 +398,7 @@ describe('Dollarino V11.7.2 Release — Admin Reset/Exemption, Auto Admin Referr
       side_panel?: { default_path: string };
       action?: { default_popup?: string };
     };
-    expect(manifest.version).toBe('11.7.2');
+    expect(manifest.version).toBe(DOLLARINO_VERSION);
     expect(manifest.permissions).toContain('sidePanel');
     expect(manifest.side_panel?.default_path).toBe('sidepanel.html');
     expect(manifest.action?.default_popup).toBeUndefined();
@@ -413,6 +414,6 @@ describe('Dollarino V11.7.2 Release — Admin Reset/Exemption, Auto Admin Referr
     expect(healthRes.status).toBe(200);
     expect(healthRes.headers.get('X-Frame-Options')).toBeNull();
     const healthJson = (await healthRes.json()) as { version: string };
-    expect(healthJson.version).toBe('11.7.2');
+    expect(healthJson.version).toBe(DOLLARINO_VERSION);
   });
 });

@@ -5,6 +5,7 @@ import { hmacSha256Hex, resolveCardHmacSecret } from '../crypto.js';
 import { buildVerifiedCardCanonicalPayload } from '../routes/trading.js';
 import { getRuntimeSnapshot, setRuntimeSnapshot } from './d1-cache.js';
 import { fetchTrustWalletLivePortfolio } from './trustwallet-universe.js';
+import { buildWalletLookupMatch } from './wallet-identity-keys.js';
 
 export interface PublicStrategyBacktestItem {
   strategyKey: StrategyKey;
@@ -687,20 +688,22 @@ export async function lookupPublicWalletOrCardAudit(
         (u) => u.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toLowerCase() === suffix
       ) ?? null;
   } else {
+    // QA-010 sweep (same class as QA009-TONSQL, opposite direction): "who owns this wallet?" used to
+    // compare each column against ONE exact string, so a TON account stored in the raw spelling was not
+    // found when the friendly spelling was pasted. The predicate is now built by the identity module: the
+    // canonical key columns first, then every legacy spelling of the incoming identity.
+    const walletMatch = buildWalletLookupMatch(q);
     targetUser = await db
       .prepare(
         `SELECT id, trust_wallet_address, trust_wallet_solana, trust_wallet_ton, trust_wallet_tron, trust_wallet_verified, created_at
          FROM users
          WHERE COALESCE(is_blocked, 0) = 0
            AND (
-             LOWER(COALESCE(trust_wallet_address, '')) = LOWER(?)
-             OR COALESCE(trust_wallet_solana, '') = ?
-             OR COALESCE(trust_wallet_ton, '') = ?
-             OR COALESCE(trust_wallet_tron, '') = ?
+             ${walletMatch.sql}
            )
          LIMIT 1`
       )
-      .bind(q, q, q, q)
+      .bind(...walletMatch.params)
       .first<AuditUserRow>()
       .catch(() => null);
   }

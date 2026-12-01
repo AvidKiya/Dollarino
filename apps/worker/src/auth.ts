@@ -21,6 +21,10 @@ import {
   verifyTotpCode,
 } from './crypto.js';
 import { buildClientFingerprints, enforceRateLimit, getClientIp } from './security.js';
+// QA-010 / QA009-TONSQL: every statement that writes a wallet column must write its canonical identity
+// key (migration 0062) in the SAME statement. A key left behind after a clear is worse than no key at all:
+// the shared-wallet fraud predicate would keep matching an account that no longer holds that wallet.
+import { walletIdentityKeyForSlot } from './dex/chain-address-identity.js';
 import {
   generateSixDigitOtp,
   getLiveAccountVerificationStatus,
@@ -587,6 +591,10 @@ export async function resetPrivilegedUserAccountToFreshState(db: D1Database, use
          trust_wallet_tron = NULL,
          trust_wallet_solana = NULL,
          trust_wallet_ton = NULL,
+         trust_wallet_evm_key = NULL,
+         trust_wallet_tron_key = NULL,
+         trust_wallet_solana_key = NULL,
+         trust_wallet_ton_key = NULL,
          trust_wallet_verified = 0,
          trust_wallet_connected_at = NULL,
          risk_terms_accepted_at = NULL,
@@ -2392,7 +2400,9 @@ authRoutes.post('/wallet/verify', async (c) => {
   if (!row) {
     // Clear any stale unverified read-only copy of this address on other accounts before binding cleanly
     await c.env.DB.prepare(
-      `UPDATE users SET trust_wallet_address = NULL WHERE LOWER(trust_wallet_address) = LOWER(?) AND COALESCE(trust_wallet_verified, 0) = 0`
+      // QA-010 / QA009-TONSQL: the canonical key column (migration 0062) is cleared with the address, so a
+      // cleared wallet can never keep matching the shared-wallet fraud predicate through its key.
+      `UPDATE users SET trust_wallet_address = NULL, trust_wallet_evm_key = NULL WHERE LOWER(trust_wallet_address) = LOWER(?) AND COALESCE(trust_wallet_verified, 0) = 0`
     )
       .bind(address)
       .run()
@@ -2410,12 +2420,16 @@ authRoutes.post('/wallet/verify', async (c) => {
     const effectiveRefCode = await resolveEffectiveReferralCode(c.env.DB, body.referralCode, id);
 
     await c.env.DB.prepare(
+      // QA-010 / QA009-TONSQL: the four canonical key columns are inserted with their addresses, so a
+      // wallet-auth account is identifiable by canonical identity from the first row (not only by the
+      // legacy exact-text fallback).
       `INSERT INTO users (
          id, email, username, display_name, auth_provider, password_hash, role,
          trust_wallet_address, trust_wallet_solana, trust_wallet_tron, trust_wallet_ton,
+         trust_wallet_evm_key, trust_wallet_solana_key, trust_wallet_tron_key, trust_wallet_ton_key,
          trust_wallet_verified, trust_wallet_connected_at, profile_completed,
          has_custom_password, referral_code, referred_by, signup_ip_hash, signup_ua_hash
-       ) VALUES (?, ?, ?, ?, 'wallet', ?, ?, ?, ?, ?, ?, 1, datetime('now'), 0, 0, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, 'wallet', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'), 0, 0, ?, ?, ?, ?)`
     )
       .bind(
         id,
@@ -2428,6 +2442,10 @@ authRoutes.post('/wallet/verify', async (c) => {
         body.solanaAddress?.trim() || null,
         body.tronAddress?.trim() || null,
         body.tonAddress?.trim() || null,
+        walletIdentityKeyForSlot('evm', address),
+        walletIdentityKeyForSlot('solana', body.solanaAddress?.trim() || null),
+        walletIdentityKeyForSlot('tron', body.tronAddress?.trim() || null),
+        walletIdentityKeyForSlot('ton', body.tonAddress?.trim() || null),
         myRefCode,
         effectiveRefCode,
         fp.ipHash,
@@ -2452,11 +2470,16 @@ authRoutes.post('/wallet/verify', async (c) => {
   } else {
     if (row.is_blocked) return c.json({ error: 'Account is suspended by admin' }, 403);
     await c.env.DB.prepare(
+      // QA-010 / QA009-TONSQL: a COALESCE that changes the text must change the key with it; binding the
+      // key from the same value keeps the pair consistent (a null value leaves both untouched).
       `UPDATE users
        SET trust_wallet_verified = 1,
            trust_wallet_solana = COALESCE(?, trust_wallet_solana),
            trust_wallet_tron = COALESCE(?, trust_wallet_tron),
            trust_wallet_ton = COALESCE(?, trust_wallet_ton),
+           trust_wallet_solana_key = COALESCE(?, trust_wallet_solana_key),
+           trust_wallet_tron_key = COALESCE(?, trust_wallet_tron_key),
+           trust_wallet_ton_key = COALESCE(?, trust_wallet_ton_key),
            last_active_at = datetime('now')
        WHERE id = ?`
     )
@@ -2464,6 +2487,9 @@ authRoutes.post('/wallet/verify', async (c) => {
         body.solanaAddress?.trim() || null,
         body.tronAddress?.trim() || null,
         body.tonAddress?.trim() || null,
+        walletIdentityKeyForSlot('solana', body.solanaAddress?.trim() || null),
+        walletIdentityKeyForSlot('tron', body.tronAddress?.trim() || null),
+        walletIdentityKeyForSlot('ton', body.tonAddress?.trim() || null),
         row.id
       )
       .run();

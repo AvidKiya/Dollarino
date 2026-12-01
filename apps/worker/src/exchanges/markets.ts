@@ -603,44 +603,182 @@ export async function fetchBitunixKlinesFallback(symbol: string, tf: Timeframe, 
     }
   }
 
-  return sanitizeCandlesOHLC(Array.from(byTs.values())).slice(-target);
+  // PT-06: return the provider's rows AS RECEIVED. Sanitizing here used to hide every repair from
+  // the caller — the data boundary (`sanitizeCandlesOHLCWithReport`) is the single place that may
+  // change a candle, and it is the single place that reports it. The per-timestamp Map above is
+  // pagination dedupe (batches overlap), not a data-quality transformation.
+  return Array.from(byTs.values())
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .slice(-target);
 }
 
+/**
+ * PT-06: OHLC/volume/timestamp validation report produced at the data boundary.
+ * Every candle handed to a strategy, the AI, a backtest or a chart must satisfy
+ * `low <= min(open, close) <= max(open, close) <= high` with finite positive prices.
+ */
+export interface CandleViolation {
+  timestamp: number;
+  kind: 'OHLC_ORDER' | 'NON_POSITIVE_PRICE' | 'NON_FINITE' | 'NEGATIVE_VOLUME' | 'DUPLICATE_TIMESTAMP' | 'BAD_TIMESTAMP';
+  /** The offending raw values, kept so the repair policy is auditable (raw is never hidden). */
+  raw: { open: number; high: number; low: number; close: number; volume?: number };
+  /** What the boundary did about it. */
+  action: 'REPAIRED' | 'DROPPED' | 'MERGED';
+  repaired?: { open: number; high: number; low: number; close: number };
+}
+
+export interface CandleDataQuality {
+  /** Which provider actually answered (provenance). */
+  source: string;
+  requestedLimit: number;
+  receivedCount: number;
+  validCount: number;
+  /** Candles whose high/low were re-derived from open/close because the provider broke OHLC order. */
+  repairedCount: number;
+  /** Candles removed entirely (non-positive / non-finite prices, bad timestamp). */
+  droppedCount: number;
+  /** Duplicate timestamps collapsed into one candle (last write wins, ordered by time). */
+  duplicateCount: number;
+  /** True when the newest candle is still forming (close is live, not final). */
+  lastCandleOpen: boolean;
+  oldestTimestamp: number | null;
+  newestTimestamp: number | null;
+  checkedAt: string;
+  /** Up to 8 concrete violations, so a report/UI can show WHY data was changed. */
+  violations: CandleViolation[];
+  /** Invariant every emitted candle satisfies. */
+  invariant: 'low<=min(open,close)<=max(open,close)<=high';
+}
+
+const MAX_REPORTED_VIOLATIONS = 8;
+
+/** PT-06: validate + repair with a full, reportable audit trail. */
+export function sanitizeCandlesOHLCWithReport(
+  candles: Candle[],
+  meta?: { source?: string; requestedLimit?: number; timeframeMs?: number }
+): { candles: Candle[]; dataQuality: CandleDataQuality } {
+  const received = Array.isArray(candles) ? candles.length : 0;
+  const violations: CandleViolation[] = [];
+  const pushViolation = (v: CandleViolation) => {
+    if (violations.length < MAX_REPORTED_VIOLATIONS) violations.push(v);
+  };
+
+  let repairedCount = 0;
+  let droppedCount = 0;
+  let duplicateCount = 0;
+
+  const byTs = new Map<number, Candle>();
+  if (Array.isArray(candles)) {
+    for (const c of candles) {
+      if (!c) {
+        droppedCount++;
+        continue;
+      }
+      const ts = Number(c.timestamp);
+      const open = Number(c.open);
+      const rawHigh = Number(c.high);
+      const rawLow = Number(c.low);
+      const close = Number(c.close);
+      const vol = Number(c.volume ?? 0);
+
+      if (!Number.isFinite(ts) || ts <= 0) {
+        droppedCount++;
+        pushViolation({
+          timestamp: Number.isFinite(ts) ? ts : 0,
+          kind: 'BAD_TIMESTAMP',
+          raw: { open, high: rawHigh, low: rawLow, close, volume: vol },
+          action: 'DROPPED',
+        });
+        continue;
+      }
+      if (
+        !Number.isFinite(open) || open <= 0 ||
+        !Number.isFinite(close) || close <= 0 ||
+        !Number.isFinite(rawHigh) || rawHigh <= 0 ||
+        !Number.isFinite(rawLow) || rawLow <= 0
+      ) {
+        droppedCount++;
+        pushViolation({
+          timestamp: ts,
+          kind: Number.isFinite(open) && Number.isFinite(close) && Number.isFinite(rawHigh) && Number.isFinite(rawLow)
+            ? 'NON_POSITIVE_PRICE'
+            : 'NON_FINITE',
+          raw: { open, high: rawHigh, low: rawLow, close, volume: vol },
+          action: 'DROPPED',
+        });
+        continue;
+      }
+
+      const needsOhlcRepair = rawHigh < rawLow || rawHigh < open || rawHigh < close || rawLow > open || rawLow > close;
+      const needsVolumeRepair = !Number.isFinite(vol) || vol < 0;
+      const high = Math.max(rawHigh, rawLow, open, close);
+      const low = Math.min(rawHigh, rawLow, open, close);
+      const volume = needsVolumeRepair ? 0 : vol;
+      if (needsVolumeRepair) {
+        pushViolation({
+          timestamp: ts,
+          kind: 'NEGATIVE_VOLUME',
+          raw: { open, high: rawHigh, low: rawLow, close, volume: vol },
+          action: 'REPAIRED',
+          repaired: { open, high, low, close: close },
+        });
+      }
+      if (needsOhlcRepair) {
+        pushViolation({
+          timestamp: ts,
+          kind: 'OHLC_ORDER',
+          raw: { open, high: rawHigh, low: rawLow, close, volume: vol },
+          action: 'REPAIRED',
+          repaired: { open, high, low, close },
+        });
+      }
+      // repairedCount counts CANDLES that were changed, once each, whichever rule fired.
+      if (needsOhlcRepair || needsVolumeRepair) repairedCount++;
+      if (byTs.has(ts)) {
+        duplicateCount++;
+        pushViolation({
+          timestamp: ts,
+          kind: 'DUPLICATE_TIMESTAMP',
+          raw: { open, high: rawHigh, low: rawLow, close, volume: vol },
+          action: 'MERGED',
+        });
+      }
+      byTs.set(ts, { timestamp: ts, open, high, low, close, volume });
+    }
+  }
+
+  const out = Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
+  const tfMs = Number(meta?.timeframeMs ?? 0);
+  const newest = out.length ? out[out.length - 1]!.timestamp : null;
+  const lastCandleOpen =
+    newest !== null && tfMs > 0 ? newest + tfMs > Date.now() : newest !== null && newest > Date.now() - 30_000;
+
+  return {
+    candles: out,
+    dataQuality: {
+      source: meta?.source || 'UNKNOWN',
+      requestedLimit: Number(meta?.requestedLimit ?? out.length),
+      receivedCount: received,
+      validCount: out.length,
+      repairedCount,
+      droppedCount,
+      duplicateCount,
+      lastCandleOpen,
+      oldestTimestamp: out.length ? out[0]!.timestamp : null,
+      newestTimestamp: newest,
+      checkedAt: new Date().toISOString(),
+      violations,
+      invariant: 'low<=min(open,close)<=max(open,close)<=high',
+    },
+  };
+}
+
+/**
+ * Backwards-compatible wrapper: validated + repaired candles only.
+ * PT-06: the single implementation lives in `sanitizeCandlesOHLCWithReport` so the invariant,
+ * the repair policy and the audit trail can never drift apart between callers.
+ */
 export function sanitizeCandlesOHLC(candles: Candle[]): Candle[] {
   if (!Array.isArray(candles) || candles.length === 0) return [];
-  const byTs = new Map<number, Candle>();
-  for (const c of candles) {
-    if (!c) continue;
-    const ts = Number(c.timestamp);
-    const open = Number(c.open);
-    const rawHigh = Number(c.high);
-    const rawLow = Number(c.low);
-    const close = Number(c.close);
-    const vol = Number(c.volume ?? 0);
-    if (
-      !Number.isFinite(ts) ||
-      ts <= 0 ||
-      !Number.isFinite(open) ||
-      open <= 0 ||
-      !Number.isFinite(rawHigh) ||
-      rawHigh <= 0 ||
-      !Number.isFinite(rawLow) ||
-      rawLow <= 0 ||
-      !Number.isFinite(close) ||
-      close <= 0
-    ) {
-      continue;
-    }
-    const high = Math.max(rawHigh, rawLow, open, close);
-    const low = Math.min(rawHigh, rawLow, open, close);
-    byTs.set(ts, {
-      timestamp: ts,
-      open,
-      high,
-      low,
-      close,
-      volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
-    });
-  }
-  return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
+  return sanitizeCandlesOHLCWithReport(candles).candles;
 }

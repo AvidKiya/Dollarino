@@ -1,49 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import { ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
 import type { NavTab, PromoBannerItem } from '../lib/types';
+import { FALLBACK_BANNERS } from '../lib/promo-banner-copy';
 
-const FALLBACK_BANNERS: PromoBannerItem[] = [
-  {
-    id: 'fallback_smart_copy',
-    badge_fa: 'جدید · V2 PRO',
-    badge_en: 'NEW · V2 PRO',
-    title_fa: 'کپی‌ترید هوشمند ولت‌ها با باکس مارجین اختصاصی',
-    title_en: 'Smart-Money Wallet Copy with Isolated Margin Boxes',
-    subtitle_fa:
-      '۱۰ ولت برتر یا آدرس دلخواه را رصد کنید، ۷ روز بک‌تست واقعی بگیرید و مستقیم با Trust Wallet یا ولت اختصاصی ۲۴/۷ معامله کنید.',
-    subtitle_en:
-      'Track Top-10 or custom wallets, run a 7-day backtest, and execute directly via Trust Wallet or your 24/7 private wallet.',
-    cta_label_fa: 'شروع کپی‌ترید ولت‌ها',
-    cta_label_en: 'Open Smart Copy V2',
-    cta_target: 'copy',
-    image_url: '/images/smart-wallet-radar.webp',
-    accent_theme: 'gold',
-    placement: 'BOTH',
-    sort_order: 1,
-    is_active: 1,
-  },
-  {
-    id: 'fallback_antirug',
-    badge_fa: 'ضدراگ + فیوچرز کیف‌پول',
-    badge_en: 'ANTI-RUG + PERPS',
-    title_fa: 'سپر ضدراگ واقعی + فیوچرز اهرم‌دار بدون صرافی روی کیف‌پول',
-    title_en: 'Real Anti-Rug + Leveraged Perp Futures Straight From Your Wallet',
-    subtitle_fa:
-      'اسکن GoPlus/Honeypot/RugCheck، باز کردن همه DEXهای شبکه و ترید اهرم‌دار در Hyperliquid و Jupiter Perps بدون KYC.',
-    subtitle_en:
-      'Live contract scan, all-chain Multi-DApp Trust routing, and leveraged Perp DEX trading without KYC.',
-    cta_label_fa: 'ورود به هاب DEX و فیوچرز',
-    cta_label_en: 'Launch DEX & Perps',
-    cta_target: 'dex',
-    image_url: '/images/antirug-shield-dapp.webp',
-    accent_theme: 'emerald',
-    placement: 'BOTH',
-    sort_order: 2,
-    is_active: 1,
-  },
-];
+// QA-010 / PT-08 + VD-13: the fallback copy lives in lib/promo-banner-copy.ts, next to the provenance
+// rule it must satisfy and word-for-word aligned with the DB seed corrected by migration 0063. It used to
+// sit here and promise «۷ روز بک‌تست واقعی» while the tested path returns synthetic/unverified history.
 
 const THEME_CLASSES: Record<string, { border: string; glow: string; btn: string }> = {
   gold: {
@@ -174,7 +139,7 @@ export function PromoBannerCarousel({
         className={`banner-slide relative bg-gradient-to-br ${style.glow} p-4 sm:p-5 md:p-6 flex flex-col md:flex-row md:items-center gap-4 md:gap-6`}
       >
         <div className="relative w-full md:w-64 lg:w-72 h-36 sm:h-40 rounded-2xl overflow-hidden shrink-0 border hairline shadow-lg">
-          <img
+          <ThemedImg
             src={current.image_url || '/images/smart-wallet-radar.webp'}
             alt={isFa ? current.title_fa : current.title_en}
             className="w-full h-full object-cover transition-transform duration-700 hover:scale-105"
@@ -213,17 +178,21 @@ export function PromoBannerCarousel({
                 >
                   {isFa ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
                 </button>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   {banners.map((b, i) => (
                     <button
                       key={b.id}
                       type="button"
                       onClick={() => setIdx(i)}
-                      className={`h-2 rounded-full transition-all duration-300 ${
-                        i === safeIdx ? 'w-6 bg-[var(--gold)]' : 'w-2 bg-white/25 hover:bg-white/45'
-                      }`}
+                      className="min-w-[28px] min-h-[28px] px-1 py-2 inline-flex items-center justify-center rounded-full"
                       aria-label={`Slide ${i + 1}`}
-                    />
+                    >
+                      <span
+                        className={`block h-2 rounded-full transition-all duration-300 ${
+                          i === safeIdx ? 'w-6 bg-[var(--gold)]' : 'w-2 bg-white/25 hover:bg-white/45'
+                        }`}
+                      />
+                    </button>
                   ))}
                 </div>
                 <button

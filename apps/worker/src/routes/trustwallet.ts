@@ -18,6 +18,13 @@ import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services
 import { isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
 import { atomicCreditPaperBalance, atomicDebitPaperBalance, recordPaperWalletLedger, runWithUserExecutionLock } from '../services/paper-wallet.js';
 import { fetchTrustWalletLivePortfolio } from '../services/trustwallet-universe.js';
+import { isTonAddressShape } from '../dex/chain-address-identity.js';
+import {
+  buildSharedWalletFraudMatch,
+  computeWalletIdentityKeys,
+  walletKeyClearClause,
+  walletKeyCoalesceSetClause,
+} from '../services/wallet-identity-keys.js';
 import { invalidateLiveTicksCache } from './trading.js';
 import { getBatchSystemSettings, getCachedSystemSetting } from '../services/settings-cache.js';
 
@@ -95,9 +102,16 @@ export function isValidSolana(addr: string): boolean {
   return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr.trim()) && !addr.trim().startsWith('0x');
 }
 
+/**
+ * QA-010: delegates to the identity module so that the INPUT layer and the identity layer agree on what a
+ * TON address is. The old regex accepted only base64url, only workchain 0 and only the EQ/UQ/kQ/0Q
+ * prefixes, so a standard-base64 address (with `+` or `/`) or a masterchain `Ef…` / `-1:…` address was
+ * refused here while `canonicalWalletIdentity` happily canonicalised it — one of the ways a wallet ends up
+ * stored in one spelling and compared in another. Shape only; the CRC16 trailer is verified where identity
+ * is decided, not here (see `isTonAddressShape`).
+ */
 export function isValidTon(addr: string): boolean {
-  const clean = addr.trim();
-  return /^(EQ|UQ|kQ|0Q)[A-Za-z0-9_-]{46}$/.test(clean) || /^0:[a-fA-F0-9]{64}$/.test(clean);
+  return isTonAddressShape(addr);
 }
 
 export async function fetchSolanaBalance(address: string): Promise<number | null> {
@@ -335,7 +349,13 @@ trustWalletRoutes.post('/connect', async (c) => {
     return c.json({ error: 'فرمت آدرس Solana نامعتبر است.' }, 400);
   }
   if (ton && !isValidTon(ton)) {
-    return c.json({ error: 'فرمت آدرس TON نامعتبر است (باید با EQ یا UQ شروع شود).' }, 400);
+    return c.json(
+      {
+        error:
+          'فرمت آدرس TON نامعتبر است؛ آدرس باید کاربرپسند ۴۸ کاراکتری (EQ/UQ/Ef… با base64 یا base64url) یا به شکل خام workchain:hex باشد.',
+      },
+      400
+    );
   }
 
   const signature = body.signature?.trim() || '';
@@ -403,36 +423,45 @@ trustWalletRoutes.post('/connect', async (c) => {
     verified = 1;
   }
 
+  // QA-010 / QA009-TONSQL: the canonical identity key of each supplied slot is written in the SAME
+  // statement as the raw text (migration 0062 added the four columns), so a key can never drift from the
+  // address next to it. Slots the caller did not supply keep their existing value AND their existing key.
+  const walletKeys = computeWalletIdentityKeys({ evm, tron, solana: sol, ton });
+  const keyClause = walletKeyCoalesceSetClause();
   await c.env.DB.prepare(
     `UPDATE users SET
       trust_wallet_address = COALESCE(?, trust_wallet_address),
       trust_wallet_tron = COALESCE(?, trust_wallet_tron),
       trust_wallet_solana = COALESCE(?, trust_wallet_solana),
       trust_wallet_ton = COALESCE(?, trust_wallet_ton),
+      ${keyClause.sql},
       trust_wallet_verified = CASE WHEN ? = 1 THEN 1 ELSE trust_wallet_verified END,
       trust_wallet_connected_at = datetime('now')
      WHERE id = ?`
-  ).bind(evm, tron, sol, ton, verified, user.id).run();
+  )
+    .bind(evm, tron, sol, ton, ...keyClause.paramsOrder.map((slot) => walletKeys[slot]), verified, user.id)
+    .run();
 
   // Anti-abuse: if this wallet address matches another user's connected Trust Wallet (including referrer), flag referral
-  const addrs = [evm, tron, sol, ton].filter((a): a is string => Boolean(a)).map((a) => a.toLowerCase());
+  // QA-009: this list is only used for its length, and case-folding it served no purpose — `.toLowerCase()`
+  // on a base58/base64 address is exactly what QA009-D is about. No folding anywhere in this check.
+  const addrs = [evm, tron, sol, ton].filter((a): a is string => typeof a === 'string' && a.trim().length > 0);
   if (addrs.length > 0) {
+    // QA-009 closed the FALSE POSITIVE here (case-folding a base58/base64 address flagged an innocent
+    // account). QA-010 reproduced the FALSE NEGATIVE that stayed open: one TON account stored in its
+    // user-friendly spelling and presented in raw `workchain:hex` form returned 0 matches where 1 is
+    // correct, because no SQL string comparison converts between TON's spellings. The predicate is now
+    // built by services/wallet-identity-keys.ts: canonical identity keys first (stored above), then the
+    // legacy raw columns with TON expanded to every spelling of the SAME identity. It still never equates
+    // two different wallets — a case-flipped Solana or Tron address matches nothing.
+    const fraudMatch = buildSharedWalletFraudMatch({ evm, tron, solana: sol, ton });
     const others = await c.env.DB.prepare(
       `SELECT id FROM users
        WHERE id != ? AND (
-         LOWER(COALESCE(trust_wallet_address, '')) = ?
-         OR LOWER(COALESCE(trust_wallet_tron, '')) = ?
-         OR LOWER(COALESCE(trust_wallet_solana, '')) = ?
-         OR LOWER(COALESCE(trust_wallet_ton, '')) = ?
+         ${fraudMatch.sql}
        ) LIMIT 1`
     )
-      .bind(
-        user.id,
-        (evm || '__none__').toLowerCase(),
-        (tron || '__none__').toLowerCase(),
-        (sol || '__none__').toLowerCase(),
-        (ton || '__none__').toLowerCase()
-      )
+      .bind(user.id, ...fraudMatch.params)
       .first<{ id: string }>()
       .catch(() => null);
     if (others) {
@@ -467,7 +496,7 @@ trustWalletRoutes.post('/connect', async (c) => {
 trustWalletRoutes.post('/disconnect', async (c) => {
   const user = c.get('user');
   await c.env.DB.prepare(
-    `UPDATE users SET trust_wallet_address = NULL, trust_wallet_tron = NULL, trust_wallet_solana = NULL, trust_wallet_ton = NULL, trust_wallet_verified = 0 WHERE id = ?`
+    `UPDATE users SET trust_wallet_address = NULL, trust_wallet_tron = NULL, trust_wallet_solana = NULL, trust_wallet_ton = NULL, ${walletKeyClearClause()}, trust_wallet_verified = 0 WHERE id = ?`
   ).bind(user.id).run();
   invalidateTrustWalletCache(c.env.DB, user.id);
   return c.json({ ok: true });

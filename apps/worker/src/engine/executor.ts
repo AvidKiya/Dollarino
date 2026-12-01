@@ -22,6 +22,7 @@ import { TelegramBotClient } from '../telegram/client.js';
 import { resolveTelegramBotToken } from '../telegram/token.js';
 import { formatTradeOpenedCard } from '../telegram/formatter.js';
 import { maybePromptCopyTraderOnNewTrade, publishSignalClosedCard, publishSystemLogEvent, publishTransactionEvent } from '../telegram/publisher.js';
+import { compositeAssetKey } from '../dex/chain-address-identity.js';
 import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { EVM_CHAIN_CONFIG } from '../dex/evm-tx.js';
@@ -37,6 +38,7 @@ import {
 } from '../services/paper-wallet.js';
 import { isPaperDexTradeRow, isSniperDexTradeRow, round2 } from '../services/portfolio-accounting.js';
 import { checkPreTradeOnboardingGate } from './onboarding-gate.js';
+import { revalidatePendingOrderAtFill } from './order-schema.js';
 
 export { resolveUserCapitalSummary, type UserCapitalSummary };
 
@@ -939,6 +941,9 @@ export async function reconcileOpenPositionsForUser(
         strategy_key: string;
         market_type?: MarketType | null;
         margin_pct?: number | null;
+        quantity?: string | null;
+        order_type?: string | null;
+        schema_version?: string | null;
       }>();
 
       for (const po of pendingRows.results) {
@@ -948,6 +953,44 @@ export async function reconcileOpenPositionsForUser(
         if (!Number.isFinite(livePx) || livePx <= 0 || !Number.isFinite(target) || target <= 0) continue;
         const filled = po.direction === 'LONG' ? livePx <= target : livePx >= target;
         if (filled) {
+          // PT-12: re-run the SAME order schema at the moment of activation. A row queued before the
+          // unified schema existed, or a market that has since moved through the stored SL/TP, must
+          // not fill — filling either would bypass the risk the user configured.
+          const revalidation = revalidatePendingOrderAtFill(
+            {
+              id: po.id,
+              symbol: po.symbol,
+              direction: po.direction,
+              orderType: po.order_type ?? 'LIMIT',
+              marketType: (po.market_type === 'SPOT' || po.market_type === 'FUTURES' ? po.market_type : null) ?? cfg.market_type ?? 'FUTURES',
+              price: po.price,
+              stopLoss: po.stop_loss,
+              tp1: po.tp1,
+              tp2: po.tp2,
+              tp3: po.tp3,
+              quantity: po.quantity ?? null,
+              leverage: po.leverage,
+              marginPct: po.margin_pct ?? null,
+            },
+            livePx
+          );
+          if (!revalidation.ok) {
+            const cancelRes = await env.DB
+              .prepare(`UPDATE pending_orders SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING'`)
+              .bind(po.id)
+              .run();
+            if (!cancelRes.meta?.changes || cancelRes.meta.changes < 1) continue;
+            await logAudit(
+              env.DB,
+              userId,
+              'ORDER',
+              'WARN',
+              `Pending LIMIT ${po.symbol} ${po.direction} @ ${po.price} was NOT filled: ${revalidation.code} (schema ${revalidation.schemaVersion}). ${revalidation.reasonFa || ''}`.trim(),
+              po.symbol
+            );
+            lockProcessed++;
+            continue;
+          }
           const fillUpd = await env.DB.prepare(`UPDATE pending_orders SET status = 'FILLED' WHERE id = ? AND status = 'PENDING'`).bind(po.id).run();
           if (!fillUpd.meta?.changes || fillUpd.meta.changes < 1) continue;
           const fillRes = await executeSignalForUserLocked(
@@ -1280,10 +1323,15 @@ export async function reconcileOpenPositionsForUser(
     .catch(() => ({ results: [] as OpenDexRow[] }));
 
   if (openDex.results.length > 0) {
+    // QA-010 / QA009-ASSET: the trailing-stop price cache was keyed on a lowercased
+    // `chain:token_address`, which merged two distinct Solana mints (base58 is case-sensitive) and let
+    // one token's live price drive another token's stop-loss. Keys are composite identities now.
     const tokenPriceCache = new Map<string, number>();
     const uniqueTokens: Array<{ chain: string; addr: string }> = [];
+    const priceKey = (chain: unknown, addr: unknown) =>
+      compositeAssetKey(chain, addr) ?? `fallback:${String(chain ?? '').trim()}:${String(addr ?? '').trim()}`;
     for (const d of openDex.results) {
-      const k = `${String(d.chain_id || '').toLowerCase()}:${String(d.token_address || '').toLowerCase()}`;
+      const k = priceKey(d.chain_id, d.token_address);
       if (!tokenPriceCache.has(k) && uniqueTokens.length < 15) {
         tokenPriceCache.set(k, 0);
         uniqueTokens.push({ chain: d.chain_id, addr: d.token_address });
@@ -1293,7 +1341,7 @@ export async function reconcileOpenPositionsForUser(
       uniqueTokens.map(async (u) => {
         const pools = await getDexTokenPools(u.chain, u.addr).catch(() => []);
         const px = Number(pools[0]?.priceUsd || 0);
-        if (px > 0) tokenPriceCache.set(`${u.chain.toLowerCase()}:${u.addr.toLowerCase()}`, px);
+        if (px > 0) tokenPriceCache.set(priceKey(u.chain, u.addr), px);
       })
     );
 
@@ -1301,7 +1349,7 @@ export async function reconcileOpenPositionsForUser(
     const sniperTrailPct = Math.max(2, Math.min(40, Number(cfg.sniper_trailing_pct ?? 8)));
 
     for (const d of openDex.results) {
-      const key = `${String(d.chain_id || '').toLowerCase()}:${String(d.token_address || '').toLowerCase()}`;
+      const key = priceKey(d.chain_id, d.token_address);
       const livePx = tokenPriceCache.get(key) || 0;
       if (livePx <= 0 || !(d.entry_price_usd > 0)) continue;
 

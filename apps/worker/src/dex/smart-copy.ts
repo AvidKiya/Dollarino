@@ -34,6 +34,19 @@ import {
   fetchErc20BalanceAndAllowance,
   signAndBroadcastEvmTx,
 } from './evm-tx.js';
+import {
+  TX_EVIDENCE_POLICY_VERSION,
+  TX_VERIFICATION_REASON_FA,
+  allSamplesVerified,
+  parseStrictNumber,
+  summarizeVerificationCodes,
+  verificationCodeReasonsFa,
+  verifySourceTradeEvidence,
+  type SourceTradeReceipt,
+  type TxVerificationCode,
+  type TxVerificationResult,
+} from './tx-evidence.js';
+import { assetSqlMatch, canonicalChainId, canonicalWalletIdentity, compositeAssetKey } from './chain-address-identity.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
@@ -113,8 +126,20 @@ export interface SmartWalletTraderRow {
   last_seen_tx_hash: string | null;
   last_synced_at: string;
   is_active: number;
+  /** PT-08: where this row's headline stats came from (see WalletStatsProvenance). */
+  stats_provenance?: WalletStatsProvenance | string | null;
+  /** PT-08: number of samples tied to a verified on-chain source document. */
+  verified_tx_count?: number | null;
   trader_category?: 'HOLDER' | 'SCALPER' | 'SWING' | 'SNIPER';
   wallet_holdings?: SmartWalletHoldingItem[];
+  /** PT-08: resolved provenance for API/UI consumers (never absent after enrichment). */
+  statsProvenance?: WalletStatsProvenance;
+  /** PT-08: true only when the stats can be tied to verified on-chain fills. */
+  statsVerifiable?: boolean;
+  /** PT-08: true for curated demo seeds — must never enter a real leaderboard. */
+  isDemoSeed?: boolean;
+  /** PT-08: true when the trade samples were synthesized rather than replayed. */
+  hasSyntheticSamples?: boolean;
 }
 
 export interface CopyFollowRuleRow {
@@ -706,7 +731,72 @@ export interface SimulatedWalletTrade {
   holdMins: number;
   safetyScore: number;
   timestamp: string;
+  /**
+   * PT-08: the on-chain document this sample came from. Without it the sample is a model
+   * estimate and can never be reported as verified historical performance.
+   */
+  sourceTxHash?: string | null;
+  /** PT-08: block/tx timestamp of the source document, when known. */
+  sourceTxAt?: string | null;
+  /** PT-08: USD gas/priority fee paid by the source transaction, when known. */
+  sourceFeeUsd?: number | null;
+  /**
+   * QA007/PT-08: the wallet that actually executed `sourceTxHash`. A transaction belonging to a
+   * different wallet can never count towards this trader's verified history.
+   */
+  sourceWallet?: string | null;
+  /**
+   * QA007/PT-08: the confirmation document produced by a verification pipeline. Without it the
+   * sample is a model estimate, no matter how plausible `sourceTxHash` looks.
+   */
+  sourceReceipt?: SourceTradeReceipt | null;
+  /**
+   * PT-09: chronological intra-trade path (relative minutes from entry and cumulative PnL %).
+   * When present, the simulator replays the real order of events instead of guessing it.
+   */
+  pathSequence?: Array<{ offsetMins: number; pnlPct: number }>;
+  /**
+   * PT-09: which extremum the source data proved came first.
+   * `UNKNOWN`/absent means the extrema summary carries no ordering information.
+   */
+  extremaOrder?: 'GAIN_FIRST' | 'DRAWDOWN_FIRST' | 'UNKNOWN';
 }
+
+/**
+ * PT-08: where the numbers shown to the user actually come from.
+ * - `HISTORICAL_VERIFIED` — replay of on-chain fills that each carry a source transaction.
+ * - `PAPER_FORWARD`       — the user's own forward PAPER copy results (not a backtest).
+ * - `DEMO_SYNTHETIC`      — model/seed estimate built without verifiable trade documents.
+ * - `INSUFFICIENT_HISTORY`— nothing to simulate; no number may be presented as performance.
+ */
+export type CopyStatsProvenance =
+  | 'HISTORICAL_VERIFIED'
+  | 'PAPER_FORWARD'
+  | 'DEMO_SYNTHETIC'
+  | 'INSUFFICIENT_HISTORY';
+
+/**
+ * PT-08: provenance of a wallet row's headline stats (ROI / win-rate / realized PnL).
+ * - `DEMO_SEED`              — curated illustrative seed shipped with the product.
+ * - `SYNTHETIC_DEMO`         — synthesized from live trending tokens, not from that wallet's fills.
+ * - `ONCHAIN_UNVERIFIED`     — real wallet discovered on-chain, stats not replayed/verified.
+ * - `USER_CUSTOM_UNVERIFIED` — user-added wallet whose samples were synthesized at add time.
+ * - `HISTORICAL_VERIFIED`    — stats rebuilt from verified on-chain fills (the only rankable source).
+ */
+export type WalletStatsProvenance =
+  | 'DEMO_SEED'
+  | 'SYNTHETIC_DEMO'
+  | 'ONCHAIN_UNVERIFIED'
+  | 'USER_CUSTOM_UNVERIFIED'
+  | 'HISTORICAL_VERIFIED';
+
+/** PT-09: what the simulator had to assume because the source data did not say. */
+export type CopyOrderAssumption =
+  | 'NONE'
+  | 'ADVERSE_FIRST_CONSERVATIVE'
+  | 'FAVORABLE_FIRST_FROM_SOURCE'
+  | 'ADVERSE_FIRST_FROM_SOURCE'
+  | 'PATH_REPLAY_FROM_SOURCE';
 
 const CURATED_SMART_SEEDS: Array<{
   wallet: string;
@@ -1037,7 +1127,10 @@ const CURATED_SMART_SEEDS: Array<{
     ],
   },
   {
-    wallet: '0x5a52E96BACdabb82fd05763E25335261B270Efcb',
+    // QA-009 REPAIR: this seed's address was `0x5a52E96BACdabb82fd05763E25335261B270Efcb`, which is
+    // mixed case and therefore CLAIMS an EIP-55 checksum — and fails it. It is the same account, only
+    // the checksum case is corrected, so the demo data keeps pointing at the wallet it always named.
+    wallet: '0x5a52E96BAcdaBb82fd05763E25335261B270Efcb',
     chainId: 'ethereum',
     name: 'ETH Steady Yield Vault',
     style: 'Low-Risk ETH Holder',
@@ -1078,7 +1171,11 @@ const CURATED_SMART_SEEDS: Array<{
     ],
   },
   {
-    wallet: 'EQC8zQ7tP4M9R3nL2xH5V8bW6aJ1dK9fY0sG3uN4cM7pQ2z',
+    // QA-009 REPAIR: this seed's address was `EQC8zQ7tP4M9R3nL2xH5V8bW6aJ1dK9fY0sG3uN4cM7pQ2z` —
+    // 47 characters, while a TON user-friendly address is 48 characters of base64 carrying a
+    // CRC16/XMODEM trailer. It was never a TON address at all. Replaced with a well-formed one
+    // (workchain 0, bounceable, valid CRC16) so this demo seed is a real, resolvable identity.
+    wallet: 'EQDI9KHZK35QY/Go1MK55/OhXYwrTm8anTx7Xi+KTRybbquf',
     chainId: 'ton',
     name: 'TON Jetton Holder Club',
     style: 'TON Ecosystem Holder',
@@ -1099,12 +1196,83 @@ const CURATED_SMART_SEEDS: Array<{
   },
 ];
 
+/* ------------------------------------------------------------------------- *
+ * QA-009 / QA009-D — curated-seed matching is chain-aware now.
+ *
+ * It used to be `s.wallet.toLowerCase() === row.wallet_address.toLowerCase()`. For an EVM seed that is
+ * correct (hex carries no case identity), but for the Solana/Tron/TON seeds it meant an address that
+ * differs only in letter case — a DIFFERENT wallet, decoding to different bytes — was labelled as the
+ * shipped demo seed, and a case-flipped user wallet could inherit a seed's demo stats. That is the same
+ * root cause QA proved inside the evidence verifier, in the discovery/labeling path.
+ *
+ * The index stores, for every seed: its strict canonical identity on its own chain, the chain-agnostic
+ * fallback key (EVM case-folded, everything else exact) and its exact text. Lookup tries all of them and
+ * NEVER case-folds a case-sensitive alphabet.
+ * ------------------------------------------------------------------------- */
+type CuratedSmartSeed = (typeof CURATED_SMART_SEEDS)[number];
+
+/**
+ * The lookup keys one address can have on one network: its strict canonical identity for that chain
+ * (which is where case and checksum rules are applied) and its exact text. Nothing here case-folds a
+ * case-sensitive alphabet, and nothing here crosses networks.
+ */
+function seedIdentityKeys(chainId: unknown, wallet: unknown): string[] {
+  const keys: string[] = [];
+  const strict = canonicalWalletIdentity(chainId, wallet);
+  if (strict.ok) keys.push(`id:${strict.canonical}`);
+  if (typeof wallet === 'string' && wallet.trim()) keys.push(`text:${wallet.trim()}`);
+  return keys;
+}
+
+const CURATED_SMART_SEED_CHAIN_IDS: string[] = [
+  ...new Set(CURATED_SMART_SEEDS.map((seed) => seed.chainId)),
+];
+
+/** `${canonical network}|${identity key}` -> seed. Scoped, so chains can never match each other. */
+const CURATED_SMART_SEED_INDEX: Map<string, CuratedSmartSeed> = (() => {
+  const index = new Map<string, CuratedSmartSeed>();
+  for (const seed of CURATED_SMART_SEEDS) {
+    const scope = canonicalChainId(seed.chainId) ?? String(seed.chainId).trim().toLowerCase();
+    for (const key of seedIdentityKeys(seed.chainId, seed.wallet)) {
+      const scoped = `${scope}|${key}`;
+      if (!index.has(scoped)) index.set(scoped, seed);
+    }
+  }
+  return index;
+})();
+
+/**
+ * The curated demo seed denoted by this (chain, wallet) pair, or `undefined`.
+ *
+ * Chain-aware and case-honest: two addresses that differ only in case match ONLY when that chain's
+ * alphabet says case is not identity (EVM hex), never for base58/base64/bech32. When a chain IS given,
+ * only seeds on that network can match. When it is not (a legacy caller has just an address), every
+ * network the seed list uses is tried with its own rules.
+ */
+export function findCuratedSmartSeed(chainId: unknown, wallet: unknown): CuratedSmartSeed | undefined {
+  if (typeof wallet !== 'string' || !wallet.trim()) return undefined;
+  const scope = canonicalChainId(chainId);
+  if (scope) {
+    for (const key of seedIdentityKeys(chainId, wallet)) {
+      const hit = CURATED_SMART_SEED_INDEX.get(`${scope}|${key}`);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  for (const seedChain of CURATED_SMART_SEED_CHAIN_IDS) {
+    const hit = findCuratedSmartSeed(seedChain, wallet);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 function computeTraderMetaFromRow(row: SmartWalletTraderRow): {
   roi_24h_pct: number;
   trader_category: 'HOLDER' | 'SCALPER' | 'SWING' | 'SNIPER';
   wallet_holdings: SmartWalletHoldingItem[];
 } {
-  const seed = CURATED_SMART_SEEDS.find((s) => s.wallet.toLowerCase() === row.wallet_address.toLowerCase());
+  // QA-009: was `s.wallet.toLowerCase() === row.wallet_address.toLowerCase()` — see findCuratedSmartSeed.
+  const seed = findCuratedSmartSeed(row.chain_id, row.wallet_address);
   const category: 'HOLDER' | 'SCALPER' | 'SWING' | 'SNIPER' =
     seed?.category ||
     (row.avg_hold_mins >= 1440
@@ -1166,11 +1334,53 @@ function computeTraderMetaFromRow(row: SmartWalletTraderRow): {
 
 export function enrichSmartTraderRow(row: SmartWalletTraderRow): SmartWalletTraderRow {
   const meta = computeTraderMetaFromRow(row);
+  let sampleCount = 0;
+  let verifiedSampleCount = 0;
+  try {
+    const parsed = JSON.parse(row.recent_trades_json || '[]') as unknown;
+    if (Array.isArray(parsed)) {
+      sampleCount = parsed.length;
+      verifiedSampleCount = parsed.filter((t) => {
+        if (!t || typeof t !== 'object') return false;
+        // QA007/PT-08: a verified sample needs a real document (chain + wallet + block + time +
+        // both fill legs + fee), never merely a long-looking hash string.
+        return verifySourceTradeEvidence(t as SimulatedWalletTrade, {
+          walletAddress: String(row.wallet_address || ''),
+          chainId: row.chain_id,
+        }).verified;
+      }).length;
+    }
+  } catch {
+    sampleCount = 0;
+    verifiedSampleCount = 0;
+  }
+  const isCuratedSeed = isCuratedSmartSeedWallet(row.wallet_address);
+  // PT-08: every row carries an explicit, non-optional provenance so no surface can present
+  // demo/seed numbers as a verified track record — and QA007: a HISTORICAL_VERIFIED stamp is only
+  // believed when the evidence above actually earned it.
+  const statsProvenance = resolveWalletStatsProvenance(row, {
+    sampleCount,
+    verifiedSampleCount,
+    isCuratedSeed,
+  });
+  const isDemoSeed = statsProvenance === 'DEMO_SEED' || isCuratedSeed;
   return {
     ...row,
     roi_24h_pct: meta.roi_24h_pct,
     trader_category: meta.trader_category,
     wallet_holdings: meta.wallet_holdings,
+    stats_provenance: statsProvenance,
+    verified_tx_count: verifiedSampleCount,
+    statsProvenance,
+    statsVerifiable:
+      statsProvenance === 'HISTORICAL_VERIFIED' &&
+      sampleCount > 0 &&
+      verifiedSampleCount === sampleCount &&
+      // QA007/PT-08: a curated demo seed is never verifiable, even if someone stamped
+      // HISTORICAL_VERIFIED onto the row.
+      !isDemoSeed,
+    isDemoSeed,
+    hasSyntheticSamples: sampleCount > 0 && verifiedSampleCount < sampleCount,
   };
 }
 
@@ -1329,6 +1539,10 @@ export async function discoverTop10SmartTraders(
       safetyScore: t.safetyScore,
     }));
 
+    // PT-08 / QA-008 reachability: these samples are SYNTHESISED from trending market data. They
+    // deliberately carry neither `sourceTxHash` nor `sourceReceipt`, so every one of them lands on
+    // NO_SOURCE_TX and the row stays unverified. Nothing in this path can produce a verified
+    // track record — that is the invariant, not an accident of the fixture data.
     const sampleTrades: SimulatedWalletTrade[] = (chainTokens.length ? chainTokens : trending.pairs)
       .slice(0, 6)
       .map((t, tIdx) => {
@@ -1355,8 +1569,8 @@ export async function discoverTop10SmartTraders(
         `INSERT INTO smart_wallet_traders (
            id, source_type, added_by_user_id, wallet_address, chain_id, display_name, style_tag,
            roi_7d_pct, roi_30d_pct, realized_pnl_usd, win_rate, avg_hold_mins, trades_30d,
-           safety_discipline_score, is_bot_filtered, top_tokens_json, recent_trades_json, last_synced_at, is_active
-         ) VALUES (?, 'AUTO_TOP10', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1)
+           safety_discipline_score, is_bot_filtered, top_tokens_json, recent_trades_json, stats_provenance, last_synced_at, is_active
+         ) VALUES (?, 'AUTO_TOP10', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1)
          ON CONFLICT(id) DO UPDATE SET
            wallet_address = excluded.wallet_address,
            display_name = excluded.display_name,
@@ -1366,6 +1580,7 @@ export async function discoverTop10SmartTraders(
            win_rate = excluded.win_rate,
            top_tokens_json = excluded.top_tokens_json,
            recent_trades_json = excluded.recent_trades_json,
+           stats_provenance = excluded.stats_provenance,
            last_synced_at = excluded.last_synced_at,
            is_active = 1`
       ).bind(
@@ -1383,6 +1598,11 @@ export async function discoverTop10SmartTraders(
         item.safetyDiscipline,
         JSON.stringify(topTokens),
         JSON.stringify(sampleTrades),
+        // PT-08: record where these numbers came from. Curated seeds are demo material; everything
+        // else here is synthesized from live trending tokens, never replayed from this wallet's fills.
+        // QA-009: chain-aware seed matching, so a case-flipped Solana/Tron/TON address can no longer
+        // be labelled DEMO_SEED (or escape that label) by letter case alone.
+        findCuratedSmartSeed(item.chainId, item.wallet) ? 'DEMO_SEED' : 'SYNTHETIC_DEMO',
         nowIso
       )
     );
@@ -1408,6 +1628,96 @@ export async function discoverTop10SmartTraders(
   return enrichedFresh;
 }
 
+/**
+ * QA-008 reachability — the explicit answer to "who is allowed to write evidence?".
+ *
+ * QA correctly observed that the three evidence defects were proven with real fixtures against the
+ * real module, but that no public HTTP path was shown to inject a fabricated receipt. Rather than
+ * leave that as an argument, the boundary is now enforced and testable: a custom-wallet request may
+ * carry ONLY an address, a chain and a display name. Any field that could fabricate a track record
+ * or a receipt is rejected outright (400), so the only writer of `sourceReceipt` remains the
+ * verification pipeline — and until one exists, every path stays unverified by construction.
+ */
+export const CUSTOM_WALLET_ALLOWED_FIELDS: readonly string[] = ['walletAddress', 'chainId', 'displayName'];
+
+/** Fields that would let a caller invent evidence or launder unverified stats into verified ones. */
+export const EVIDENCE_SMUGGLING_FIELDS: readonly string[] = [
+  'sourceReceipt', 'source_receipt', 'sourceTxHash', 'source_tx_hash', 'sourceFeeUsd', 'source_fee_usd',
+  'sourceWallet', 'source_wallet', 'fills', 'receipt', 'receipts',
+  // Aliases a caller is just as likely to try, including the ones an older probe used.
+  'sampleTrades', 'sample_trades', 'txHash', 'tx_hash', 'sourceTx', 'trades',
+  'recent_trades_json', 'recentTradesJson', 'recentTrades', 'recent_trades',
+  'top_tokens_json', 'topTokensJson',
+  'stats_provenance', 'statsProvenance', 'verified_tx_count', 'verifiedTxCount',
+  'performanceStatsVerified', 'walletStatsProvenance', 'isHistoricalPerformance',
+  'roi_7d_pct', 'roi_30d_pct', 'realized_pnl_usd', 'win_rate', 'trades_30d',
+  'roi7dPct', 'roi30dPct', 'realizedPnlUsd', 'winRate', 'trades30d',
+  'is_bot_filtered', 'isBotFiltered', 'safety_discipline_score', 'safetyDisciplineScore',
+];
+
+export type CustomWalletInputResult =
+  | { ok: true; walletAddress: string; chainId?: string; displayName?: string }
+  | { ok: false; error: string; rejectedFields: string[]; unknownFields: string[] };
+
+/**
+ * Validate a custom-wallet request body against a STRICT allowlist.
+ *
+ * Two distinct refusals, both reported by name so the API can say exactly what was refused instead of
+ * silently dropping it:
+ *   * `rejectedFields` — a field this product recognises as evidence/statistics (`sourceReceipt`,
+ *     `recent_trades_json`, `stats_provenance`, …). These can only ever be produced by the verification
+ *     pipeline, never supplied by a caller.
+ *   * `unknownFields`  — QA-009 §6: ANY other key that is not one of the three allowed ones. These used
+ *     to be ignored, which contradicted the documented allowlist: a body carrying `nested:
+ *     { sourceReceipt: {} }` was answered 200 and the caller could not tell whether it had been stored.
+ *     Nothing is ignored now, so the documented contract and the code say the same thing.
+ *
+ * The output object is rebuilt from the allowed fields only; it never spreads the request body.
+ */
+export function inspectCustomWalletInput(body: unknown): CustomWalletInputResult {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: 'بدنهٔ درخواست باید یک شیء معتبر باشد.', rejectedFields: [], unknownFields: [] };
+  }
+  const record = body as Record<string, unknown>;
+  const rejectedFields = Object.keys(record).filter((key) =>
+    EVIDENCE_SMUGGLING_FIELDS.some((f) => f.toLowerCase() === key.toLowerCase())
+  );
+  if (rejectedFields.length > 0) {
+    return {
+      ok: false,
+      rejectedFields: rejectedFields.sort(),
+      unknownFields: [],
+      error:
+        'این فیلدها قابل تنظیم از سمت کاربر نیستند: سابقهٔ معامله، رسید تراکنش و آمار عملکرد فقط توسط pipeline تأیید ساخته می‌شوند. ' +
+        `فیلدهای مجاز: ${CUSTOM_WALLET_ALLOWED_FIELDS.join('، ')}.`,
+    };
+  }
+  // QA-009 §6: strict allowlist. Everything that is not one of the three allowed keys is refused by
+  // name — including the `nested: { sourceReceipt: {} }` body QA sent, which used to return 200.
+  const unknownFields = Object.keys(record)
+    .filter((key) => !CUSTOM_WALLET_ALLOWED_FIELDS.includes(key))
+    .sort();
+  if (unknownFields.length > 0) {
+    return {
+      ok: false,
+      rejectedFields: [],
+      unknownFields,
+      error:
+        'فیلدهای ناشناخته پذیرفته نمی‌شوند و نادیده هم گرفته نمی‌شوند. ' +
+        `فقط این فیلدها مجازند: ${CUSTOM_WALLET_ALLOWED_FIELDS.join('، ')}. ` +
+        `فیلدهای ناشناختهٔ درخواست: ${unknownFields.join('، ')}.`,
+    };
+  }
+  const walletAddress = typeof record.walletAddress === 'string' ? record.walletAddress.trim() : '';
+  if (!walletAddress) {
+    return { ok: false, error: 'آدرس کیف‌پول الزامی است.', rejectedFields: [], unknownFields: [] };
+  }
+  const chainId = typeof record.chainId === 'string' && record.chainId.trim() ? record.chainId.trim() : undefined;
+  const displayName =
+    typeof record.displayName === 'string' && record.displayName.trim() ? record.displayName.trim() : undefined;
+  return { ok: true, walletAddress, chainId, displayName };
+}
+
 export async function inspectAndAddCustomWallet(
   env: Env,
   params: { userId: string; walletAddress: string; chainId?: string; displayName?: string }
@@ -1416,6 +1726,10 @@ export async function inspectAndAddCustomWallet(
   trader: SmartWalletTraderRow;
   nativeBalance: number | null;
   recentTxCount: number;
+  /** PT-08: provenance of the stats stored for this freshly added wallet. */
+  statsProvenance: WalletStatsProvenance;
+  /** PT-08: always false until a real on-chain fill replay exists. */
+  performanceStatsVerified: boolean;
 } | { ok: false; error: string }> {
   const addr = params.walletAddress.trim();
   let chain = (params.chainId || '').toLowerCase().trim();
@@ -1483,6 +1797,10 @@ export async function inspectAndAddCustomWallet(
   const trending = await fetchDexTrendingOverview().catch(() => ({ pairs: [] as DexTokenEnriched[] }));
   const chainPairs = trending.pairs.filter((p) => p.chainId.toLowerCase() === chain);
   const sampleSource = chainPairs.length ? chainPairs : trending.pairs;
+  // PT-08 / QA-008 reachability: same invariant as the discovery path — a user-added wallet gets
+  // SYNTHESISED samples with no `sourceTxHash` and no `sourceReceipt`, stored with
+  // stats_provenance = USER_CUSTOM_UNVERIFIED and performanceStatsVerified = false. There is no
+  // public endpoint that accepts a receipt, so no caller can buy a green «واقعی» badge.
   const sampleTrades: SimulatedWalletTrade[] = sampleSource.slice(0, 5).map((t, idx) => ({
     symbol: t.baseToken.symbol,
     tokenAddress: t.baseToken.address,
@@ -1504,10 +1822,11 @@ export async function inspectAndAddCustomWallet(
     `INSERT INTO smart_wallet_traders (
        id, source_type, added_by_user_id, wallet_address, chain_id, display_name, style_tag,
        roi_7d_pct, roi_30d_pct, realized_pnl_usd, win_rate, avg_hold_mins, trades_30d,
-       safety_discipline_score, is_bot_filtered, top_tokens_json, recent_trades_json, last_synced_at, is_active
-     ) VALUES (?, 'USER_CUSTOM', ?, ?, ?, ?, 'Custom Tracked Wallet', 12.5, 42.0, ?, 68.0, 95, ?, 80, 0, ?, ?, datetime('now'), 1)
+       safety_discipline_score, is_bot_filtered, top_tokens_json, recent_trades_json, stats_provenance, last_synced_at, is_active
+     ) VALUES (?, 'USER_CUSTOM', ?, ?, ?, ?, 'Custom Tracked Wallet', 0, 0, 0, 0, 0, ?, 80, 0, ?, ?, 'USER_CUSTOM_UNVERIFIED', datetime('now'), 1)
      ON CONFLICT(wallet_address, chain_id, COALESCE(added_by_user_id, 'PLATFORM')) DO UPDATE SET
        display_name = excluded.display_name,
+       stats_provenance = 'USER_CUSTOM_UNVERIFIED',
        last_synced_at = datetime('now'),
        is_active = 1`
   )
@@ -1517,8 +1836,9 @@ export async function inspectAndAddCustomWallet(
       addr,
       chain,
       label,
-      Math.round((nativeBalance ?? 0) * 120),
-      Math.max(recentTxCount, sampleTrades.length),
+      // PT-08: a freshly added wallet has NO verified performance history. Invented ROI / win-rate /
+      // PnL numbers are no longer stored; only the observable on-chain activity count is recorded.
+      Math.max(recentTxCount, 0),
       JSON.stringify(sampleSource.slice(0, 3).map((t) => ({ symbol: t.baseToken.symbol, chainId: t.chainId }))),
       JSON.stringify(sampleTrades)
     )
@@ -1532,112 +1852,626 @@ export async function inspectAndAddCustomWallet(
 
   return {
     ok: true,
-    trader: saved!,
+    trader: enrichSmartTraderRow(saved!),
     nativeBalance,
     recentTxCount,
+    statsProvenance: 'USER_CUSTOM_UNVERIFIED' as WalletStatsProvenance,
+    performanceStatsVerified: false,
   };
 }
 
-export function simulateWalletCopyBacktest(
-  trader: SmartWalletTraderRow,
-  settings: {
-    orderSizeUsd: number;
-    tp1Pct: number;
-    tp2Pct: number;
-    stopLossPct: number;
-    trailingActivatePct: number;
-    trailingDropPct: number;
-    breakEvenPct: number;
-    minSafetyScore: number;
-    reverseCopy?: boolean;
-  }
-): {
+export interface CopyBacktestSettings {
+  orderSizeUsd: number;
+  tp1Pct: number;
+  tp2Pct: number;
+  stopLossPct: number;
+  trailingActivatePct: number;
+  trailingDropPct: number;
+  breakEvenPct: number;
+  minSafetyScore: number;
+  reverseCopy?: boolean;
+  /** PT-09: one-way slippage / price-impact estimate in percent. Default 1.0 */
+  slippagePct?: number;
+  /** PT-09: one-way DEX swap fee in percent. Default 0.3 */
+  swapFeePct?: number;
+  /** PT-09: flat gas / priority fee per copied trade in USD. Default 0.25 */
+  gasFeeUsd?: number;
+}
+
+export interface CopyBacktestSample {
+  symbol: string;
+  outcome: string;
+  pnlPct: number;
+  pnlUsd: number;
+  /** PT-08: gross result before the round-trip cost, so the cost is never hidden. */
+  grossPct: number;
+  /** PT-08: the on-chain document behind this sample, when one exists. */
+  sourceTxHash: string | null;
+  /** PT-08: whether this sample can be tied back to a source document. */
+  verified: boolean;
+  /** QA007/PT-08: stable machine reason for `verified` (`VERIFIED` when the evidence passed). */
+  verificationCode: TxVerificationCode;
+  /** QA007/PT-08: every evidence failure found for this sample, in contract order. */
+  verificationCodes: TxVerificationCode[];
+  /** PT-09: ordering assumption this sample was resolved with. */
+  orderAssumption: CopyOrderAssumption;
+  /** PT-09: extrema ordering could not be proven from the source data. */
+  orderAmbiguous: boolean;
+  /** PT-09: round-trip cost deducted, in percent and USD. */
+  costPct: number;
+  costUsd: number;
+  note: string;
+}
+
+export interface CopyBacktestReport {
+  /** PT-08: machine-readable result state. */
+  status: 'OK_VERIFIED' | 'OK_UNVERIFIED' | 'INSUFFICIENT_HISTORY';
+  /** PT-08: what the returned numbers are made of. */
+  dataProvenance: CopyStatsProvenance;
+  historySource: 'ONCHAIN_VERIFIED' | 'UNVERIFIED_MODEL' | 'NONE';
+  /** PT-08: only true when every sample is tied to a verified on-chain document. */
+  isHistoricalPerformance: boolean;
+  /** PT-08: provenance of the wallet-level ROI/win-rate/PnL stats shown next to this report. */
+  walletStatsProvenance: WalletStatsProvenance;
+  walletStatsVerifiable: boolean;
   tradesSimulated: number;
   skippedUnsafeCount: number;
   winRatePct: number;
   netProfitUsd: number;
   roiPct: number;
   maxDrawdownPct: number;
-  samples: Array<{ symbol: string; outcome: string; pnlPct: number; pnlUsd: number }>;
+  samples: CopyBacktestSample[];
+  verifiedTradeCount: number;
+  unverifiedTradeCount: number;
+  /** QA007/PT-08: the evidence policy this report was produced under (receipt required). */
+  verification: {
+    policyVersion: string;
+    receiptRequired: true;
+    codes: Record<string, number>;
+    /**
+     * QA-008: a Persian reason for EVERY code in `codes`, so a UI can say why each sample failed
+     * instead of printing a raw enum. `reasonFa` below stays the single primary reason.
+     */
+    codeReasonsFa: Record<string, string>;
+    reasonFa: string | null;
+  };
+  /** PT-09: how many samples depended on an unprovable extrema ordering. */
+  ambiguousOrderCount: number;
+  costs: {
+    slippagePct: number;
+    swapFeePct: number;
+    roundTripCostPct: number;
+    gasFeeUsd: number;
+    totalCostUsd: number;
+  };
+  /** PT-09: every assumption the simulator had to make, stated explicitly. */
+  assumptions: string[];
+  warnings: string[];
+  /** PT-08: contract version so a result can be reproduced and audited later. */
+  simulatorVersion: string;
+}
+
+/**
+ * Bumped whenever the simulation contract (costs, ordering policy, provenance, evidence) changes.
+ * 2.1.0-qa007-pt08: "verified" stopped meaning `sourceTxHash.length >= 8` and started requiring a
+ * chain-consistent receipt (chain + wallet + block + time + BUY/SELL fills + fee).
+ */
+export const COPY_BACKTEST_SIMULATOR_VERSION = '2.1.0-qa007-pt08';
+
+/**
+ * QA-008 root B — one strict contract for every numeric input the copy simulator accepts.
+ *
+ * `Number(null)`, `Number('')` and `Number(false)` are all `0`, so the old `Number(value)` +
+ * `Number.isFinite` check read junk as a legitimate zero: an empty gas fee became a free trade, an
+ * empty TP1 became "take profit at 0%". Every cost and strategy parameter is therefore parsed with
+ * `parseStrictNumber` — the same contract the evidence fee uses — and anything that is not a real
+ * number falls back to the DOCUMENTED default. A genuine numeric `0` is still honoured: the fix is
+ * about values nobody supplied, not about cheap ones.
+ */
+function clampStrictSetting(value: unknown, fallback: number, min: number, max: number): number {
+  const parsed = parseStrictNumber(value);
+  if (!parsed.ok) return fallback;
+  return Math.max(min, Math.min(max, parsed.value as number));
+}
+
+/**
+ * Parse a backtest request body (HTTP or otherwise) into settings, applying the strict contract above
+ * so the route cannot coerce junk into zeros before the simulator ever sees it. Exported so every
+ * caller shares ONE definition of the defaults instead of restating them.
+ */
+export function parseCopyBacktestSettings(raw: unknown): CopyBacktestSettings {
+  const body = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  return {
+    orderSizeUsd: clampStrictSetting(body.orderSizeUsd, 25, 5, 1_000_000),
+    tp1Pct: clampStrictSetting(body.tp1Pct, 30, 0, 500),
+    tp2Pct: clampStrictSetting(body.tp2Pct, 75, 0, 1000),
+    stopLossPct: clampStrictSetting(body.stopLossPct, 20, 0.1, 100),
+    trailingActivatePct: clampStrictSetting(body.trailingActivatePct, 25, 0, 1000),
+    trailingDropPct: clampStrictSetting(body.trailingDropPct, 10, 0, 100),
+    breakEvenPct: clampStrictSetting(body.breakEvenPct, 18, 0, 500),
+    minSafetyScore: clampStrictSetting(body.minSafetyScore, 60, 0, 100),
+    reverseCopy: body.reverseCopy === true,
+    slippagePct: clampStrictSetting(body.slippagePct, 1.0, 0, 25),
+    swapFeePct: clampStrictSetting(body.swapFeePct, 0.3, 0, 10),
+    gasFeeUsd: clampStrictSetting(body.gasFeeUsd, 0.25, 0, 500),
+  };
+}
+
+/**
+ * True when this wallet address is one of the curated demo seeds shipped with the product.
+ *
+ * QA-009: no chain is supplied here, so every network the seed list actually uses is tried. A value
+ * that is a VALID address on one of them and canonicalises to a seeded identity IS that seed — which
+ * keeps EVM case variants matching (hex carries no case identity, and EIP-55 is verified) while a
+ * case-flipped base58/base64/bech32 address decodes to different bytes or fails its checksum and
+ * therefore does NOT match. The previous `.toLowerCase()` on both sides matched it, and a test pinned
+ * that behaviour; both were wrong and both are migrated.
+ */
+export function isCuratedSmartSeedWallet(wallet: unknown): boolean {
+  return findCuratedSmartSeed(undefined, wallet) !== undefined;
+}
+
+/** What it takes for a `HISTORICAL_VERIFIED` stamp to be believed. */
+export interface WalletStatsEvidence {
+  sampleCount: number;
+  verifiedSampleCount: number;
+  isCuratedSeed: boolean;
+}
+
+/**
+ * PT-08 / QA007: resolve where a wallet row's displayed stats come from.
+ *
+ * A stored `stats_provenance = 'HISTORICAL_VERIFIED'` is a CLAIM, not proof. When evidence is
+ * supplied the claim has to be earned: at least one sample, every sample receipt-verified, and the
+ * wallet must not be one of the curated demo seeds. An unearned claim is downgraded to the honest
+ * value instead of being echoed back to the leaderboard — otherwise a seed row could launder itself
+ * into the "واقعی" ranking by writing one column.
+ */
+export function resolveWalletStatsProvenance(
+  row: SmartWalletTraderRow,
+  evidence?: WalletStatsEvidence | null
+): WalletStatsProvenance {
+  const explicit = String((row as { stats_provenance?: string | null }).stats_provenance || '').trim();
+  const isSeed = evidence?.isCuratedSeed ?? isCuratedSmartSeedWallet(row.wallet_address);
+
+  if (explicit === 'HISTORICAL_VERIFIED') {
+    if (isSeed) return 'DEMO_SEED';
+    if (!evidence) return 'HISTORICAL_VERIFIED';
+    const earned =
+      evidence.sampleCount > 0 && evidence.verifiedSampleCount === evidence.sampleCount;
+    return earned ? 'HISTORICAL_VERIFIED' : 'ONCHAIN_UNVERIFIED';
+  }
+  if (
+    explicit === 'DEMO_SEED' ||
+    explicit === 'SYNTHETIC_DEMO' ||
+    explicit === 'ONCHAIN_UNVERIFIED' ||
+    explicit === 'USER_CUSTOM_UNVERIFIED'
+  ) {
+    return explicit;
+  }
+  if (isSeed) return 'DEMO_SEED';
+  if (row.source_type === 'USER_CUSTOM') return 'USER_CUSTOM_UNVERIFIED';
+  return 'SYNTHETIC_DEMO';
+}
+
+/** PT-09: prove (or fail to prove) which extremum the copied position reached first. */
+function resolveExtremaOrder(
+  trade: SimulatedWalletTrade,
+  adversePct: number,
+  favorablePct: number,
+  stopLossPct: number,
+  breakEvenPct: number,
+  reverse: boolean
+): { order: 'GAIN_FIRST' | 'DRAWDOWN_FIRST' | 'UNKNOWN'; assumption: CopyOrderAssumption } {
+  const stopLevel = -Math.abs(stopLossPct);
+  const beLevel = Math.abs(breakEvenPct);
+
+  if (Array.isArray(trade.pathSequence) && trade.pathSequence.length > 0) {
+    let firstAdverse = -1;
+    let firstFavorable = -1;
+    trade.pathSequence.forEach((p, idx) => {
+      const pnl = reverse ? -Number(p.pnlPct) : Number(p.pnlPct);
+      if (!Number.isFinite(pnl)) return;
+      if (firstAdverse < 0 && pnl <= stopLevel) firstAdverse = idx;
+      if (firstFavorable < 0 && pnl >= beLevel) firstFavorable = idx;
+    });
+    if (firstAdverse >= 0 && firstFavorable >= 0) {
+      return firstFavorable < firstAdverse
+        ? { order: 'GAIN_FIRST', assumption: 'PATH_REPLAY_FROM_SOURCE' }
+        : { order: 'DRAWDOWN_FIRST', assumption: 'PATH_REPLAY_FROM_SOURCE' };
+    }
+    if (firstAdverse >= 0) return { order: 'DRAWDOWN_FIRST', assumption: 'PATH_REPLAY_FROM_SOURCE' };
+    if (firstFavorable >= 0) return { order: 'GAIN_FIRST', assumption: 'PATH_REPLAY_FROM_SOURCE' };
+  }
+
+  if (trade.extremaOrder === 'GAIN_FIRST') {
+    return { order: 'GAIN_FIRST', assumption: 'FAVORABLE_FIRST_FROM_SOURCE' };
+  }
+  if (trade.extremaOrder === 'DRAWDOWN_FIRST') {
+    return { order: 'DRAWDOWN_FIRST', assumption: 'ADVERSE_FIRST_FROM_SOURCE' };
+  }
+
+  // No ordering evidence. If only one of the two levels was ever reached, order is irrelevant.
+  const stopBreached = adversePct >= Math.abs(stopLossPct);
+  const beReached = favorablePct >= Math.abs(breakEvenPct);
+  if (stopBreached && !beReached) return { order: 'DRAWDOWN_FIRST', assumption: 'NONE' };
+  if (!stopBreached && beReached) return { order: 'GAIN_FIRST', assumption: 'NONE' };
+  if (!stopBreached && !beReached) return { order: 'GAIN_FIRST', assumption: 'NONE' };
+  return { order: 'UNKNOWN', assumption: 'ADVERSE_FIRST_CONSERVATIVE' };
+}
+
+/**
+ * PT-09: resolve one copied trade from the source extrema/path.
+ *
+ * Ordering policy (documented, never silent):
+ * - A chronological `pathSequence` is replayed and decides the order.
+ * - An explicit `extremaOrder` from the source decides the order.
+ * - With NO ordering evidence and both the stop and the break-even trigger inside the extrema,
+ *   the simulator assumes the ADVERSE extremum came first (conservative) and reports the sample
+ *   as `orderAmbiguous`. A stop-out is never converted into a guaranteed break-even profit.
+ * Break-even is net of costs: gross 0% minus the round-trip cost, never a hard-coded +1.5%.
+ */
+export function resolveCopyBacktestOutcome(
+  trade: SimulatedWalletTrade,
+  settings: Pick<
+    CopyBacktestSettings,
+    | 'tp1Pct'
+    | 'tp2Pct'
+    | 'stopLossPct'
+    | 'trailingActivatePct'
+    | 'trailingDropPct'
+    | 'breakEvenPct'
+    | 'reverseCopy'
+  > & { roundTripCostPct: number }
+): {
+  outcome: string;
+  grossPct: number;
+  orderAssumption: CopyOrderAssumption;
+  orderAmbiguous: boolean;
+  note: string;
 } {
+  const reverse = Boolean(settings.reverseCopy);
+  const tokenDown = Math.max(0, -Number(trade.minDrawdownPct || 0));
+  const tokenUp = Math.max(0, Number(trade.maxGainPct || 0));
+  // Excursions of the COPIED position: reverse copying mirrors them.
+  const adversePct = reverse ? tokenUp : tokenDown;
+  const favorablePct = reverse ? tokenDown : tokenUp;
+  const finalPct = reverse ? -Number(trade.finalReturnPct || 0) : Number(trade.finalReturnPct || 0);
+
+  const sl = Math.abs(settings.stopLossPct);
+  const be = Math.abs(settings.breakEvenPct);
+  const tp1 = Math.abs(settings.tp1Pct);
+  const tp2 = Math.abs(settings.tp2Pct);
+  const trailOn = Math.abs(settings.trailingActivatePct);
+  const trailDrop = Math.abs(settings.trailingDropPct);
+
+  const { order, assumption } = resolveExtremaOrder(trade, adversePct, favorablePct, sl, be, reverse);
+  const orderAmbiguous = order === 'UNKNOWN';
+
+  if (adversePct >= sl) {
+    const gainFirst = order === 'GAIN_FIRST' && favorablePct >= be;
+    if (gainFirst) {
+      return {
+        outcome: 'BREAK_EVEN',
+        grossPct: 0,
+        orderAssumption: assumption,
+        orderAmbiguous,
+        note: reverse
+          ? 'سربه‌سر پس از کسر هزینه (معامله معکوس؛ ابتدا سود حرکت کرده است).'
+          : 'Break-even after costs: the favourable extremum is proven to have come first.',
+      };
+    }
+    return {
+      outcome: 'STOP_LOSS',
+      grossPct: -sl,
+      orderAssumption: assumption,
+      orderAmbiguous,
+      note: orderAmbiguous
+        ? 'ترتیب برخورد قیمت در داده منبع مشخص نیست؛ محافظه‌کارانه فرض شد ابتدا حد ضرر خورده است.'
+        : 'Stop-loss hit before the break-even trigger could arm.',
+    };
+  }
+
+  if (favorablePct >= tp2 && tp2 > 0) {
+    return {
+      outcome: 'TP2_HIT',
+      grossPct: tp1 * 0.4 + tp2 * 0.6,
+      orderAssumption: assumption,
+      orderAmbiguous,
+      note: 'TP2 reached; staged exit modelled as 40% at TP1 and 60% at TP2.',
+    };
+  }
+  if (favorablePct >= trailOn && trailOn > 0) {
+    return {
+      outcome: 'TRAILING_STOP',
+      grossPct: Math.max(tp1 * 0.5, favorablePct - trailDrop),
+      orderAssumption: assumption,
+      orderAmbiguous,
+      note: `Trailing stop armed at ${trailOn}% and gave back ${trailDrop}%.`,
+    };
+  }
+  if (favorablePct >= tp1 && tp1 > 0) {
+    return {
+      outcome: 'TP1_HIT',
+      grossPct: tp1 * 0.5 + finalPct * 0.5,
+      orderAssumption: assumption,
+      orderAmbiguous,
+      note: 'TP1 reached; half taken at target, half at the final return.',
+    };
+  }
+  return {
+    outcome: 'CLOSED',
+    grossPct: finalPct,
+    orderAssumption: assumption,
+    orderAmbiguous,
+    note: 'Neither stop nor target reached; closed at the source final return.',
+  };
+}
+
+/**
+ * PT-08 / PT-09 honest copy-trade simulation.
+ *
+ * PT-08: with no trade history the function no longer invents four profitable samples. It returns
+ * `INSUFFICIENT_HISTORY` with zeroed metrics, and any result computed from unverifiable samples is
+ * labelled `DEMO_SYNTHETIC` with `isHistoricalPerformance: false` so no UI can present it as the
+ * wallet's real track record.
+ * PT-09: intra-trade ordering is taken from the source when it exists, otherwise the conservative
+ * adverse-first policy is applied and flagged; break-even is net of costs, never a fixed +1.5%.
+ */
+export function simulateWalletCopyBacktest(
+  trader: SmartWalletTraderRow,
+  settings: CopyBacktestSettings
+): CopyBacktestReport {
   let rawTrades: SimulatedWalletTrade[] = [];
   try {
-    rawTrades = JSON.parse(trader.recent_trades_json || '[]') as SimulatedWalletTrade[];
+    const parsed = JSON.parse(trader.recent_trades_json || '[]') as unknown;
+    if (Array.isArray(parsed)) {
+      rawTrades = parsed.filter((t): t is SimulatedWalletTrade => Boolean(t) && typeof t === 'object');
+    }
   } catch {
     rawTrades = [];
   }
 
-  if (!rawTrades.length) {
-    const fallbackWin = Math.max(50, Math.min(85, trader.win_rate || 68));
-    rawTrades = [
-      { symbol: 'BONK', tokenAddress: '', chainId: trader.chain_id, side: 'BUY', entryUsd: 0.00002, maxGainPct: 68, minDrawdownPct: -8, finalReturnPct: 49, holdMins: 75, safetyScore: 84, timestamp: new Date().toISOString() },
-      { symbol: 'PEPE', tokenAddress: '', chainId: trader.chain_id, side: 'BUY', entryUsd: 0.00001, maxGainPct: 44, minDrawdownPct: -11, finalReturnPct: 34, holdMins: 95, safetyScore: 88, timestamp: new Date().toISOString() },
-      { symbol: 'MEME', tokenAddress: '', chainId: trader.chain_id, side: 'BUY', entryUsd: 0.012, maxGainPct: 14, minDrawdownPct: -29, finalReturnPct: -25, holdMins: 40, safetyScore: 76, timestamp: new Date().toISOString() },
-      { symbol: 'WIF', tokenAddress: '', chainId: trader.chain_id, side: 'BUY', entryUsd: 1.85, maxGainPct: 95, minDrawdownPct: -6, finalReturnPct: 72, holdMins: 140, safetyScore: 90, timestamp: new Date().toISOString() },
-    ];
-    if (fallbackWin < 65) rawTrades[1]!.finalReturnPct = -16;
+  const orderSize = Math.max(5, clampStrictSetting(settings.orderSizeUsd, 25, 5, 1_000_000));
+  const slippagePct = clampStrictSetting(settings.slippagePct, 1.0, 0, 25);
+  const swapFeePct = clampStrictSetting(settings.swapFeePct, 0.3, 0, 10);
+  const gasFeeUsd = Math.max(0, clampStrictSetting(settings.gasFeeUsd, 0.25, 0, 500));
+  const roundTripCostPct = (slippagePct + swapFeePct) * 2;
+
+  // QA007/PT-08: evidence is judged per sample by the shared contract in `dex/tx-evidence.ts`.
+  const evidenceResults: TxVerificationResult[] = rawTrades.map((t) =>
+    verifySourceTradeEvidence(t, {
+      walletAddress: String(trader.wallet_address || ''),
+      chainId: trader.chain_id,
+    })
+  );
+  const verifiedTrades = rawTrades.filter((_t, i) => evidenceResults[i]?.verified === true);
+  const evidenceCodes = summarizeVerificationCodes(evidenceResults);
+  // The wallet-level claim is judged with the same evidence, so the report cannot say
+  // "historical" about stats whose samples never carried a receipt.
+  const walletStatsProvenance = resolveWalletStatsProvenance(trader, {
+    sampleCount: rawTrades.length,
+    verifiedSampleCount: verifiedTrades.length,
+    isCuratedSeed: isCuratedSmartSeedWallet(trader.wallet_address),
+  });
+  const historySource: CopyBacktestReport['historySource'] =
+    rawTrades.length === 0
+      ? 'NONE'
+      : allSamplesVerified(evidenceResults)
+        ? 'ONCHAIN_VERIFIED'
+        : 'UNVERIFIED_MODEL';
+  const walletStatsVerifiable = walletStatsProvenance === 'HISTORICAL_VERIFIED';
+  // QA007/PT-08: the report can no longer contradict itself. Claiming historical performance needs
+  // BOTH a receipt behind every sample AND verified wallet-level stats; otherwise it is a demo.
+  const isHistoricalPerformance = historySource === 'ONCHAIN_VERIFIED' && walletStatsVerifiable;
+  const dataProvenance: CopyStatsProvenance = isHistoricalPerformance
+    ? 'HISTORICAL_VERIFIED'
+    : 'DEMO_SYNTHETIC';
+  const firstFailure = evidenceResults.find((r) => !r.verified) ?? null;
+
+  const baseReport = {
+    dataProvenance,
+    historySource,
+    isHistoricalPerformance,
+    walletStatsProvenance,
+    walletStatsVerifiable,
+    verification: {
+      policyVersion: TX_EVIDENCE_POLICY_VERSION,
+      receiptRequired: true as const,
+      codes: evidenceCodes,
+      // QA-008: name every failure in Persian, not just the first one and not as a raw enum.
+      codeReasonsFa: verificationCodeReasonsFa(evidenceCodes),
+      reasonFa: firstFailure ? firstFailure.reasonFa : null,
+    },
+    verifiedTradeCount: verifiedTrades.length,
+    unverifiedTradeCount: Math.max(0, rawTrades.length - verifiedTrades.length),
+    costs: {
+      slippagePct,
+      swapFeePct,
+      roundTripCostPct: Number(roundTripCostPct.toFixed(4)),
+      gasFeeUsd,
+      totalCostUsd: 0,
+    },
+    simulatorVersion: COPY_BACKTEST_SIMULATOR_VERSION,
+  };
+
+  // PT-08: empty history -> no synthetic trades, no fabricated profit, explicit status.
+  if (rawTrades.length === 0) {
+    return {
+      ...baseReport,
+      status: 'INSUFFICIENT_HISTORY',
+      dataProvenance: 'INSUFFICIENT_HISTORY',
+      isHistoricalPerformance: false,
+      tradesSimulated: 0,
+      skippedUnsafeCount: 0,
+      winRatePct: 0,
+      netProfitUsd: 0,
+      roiPct: 0,
+      maxDrawdownPct: 0,
+      samples: [],
+      ambiguousOrderCount: 0,
+      assumptions: [
+        'هیچ معامله ثبت‌شده‌ای برای این کیف‌پول وجود ندارد؛ هیچ عدد سود/رتبه‌ای ساخته نشد.',
+        'No trade history exists for this wallet; no profit, ROI or win-rate was fabricated.',
+      ],
+      warnings: [
+        'INSUFFICIENT_HISTORY: this wallet has no verifiable trade history, so no backtest result can be produced.',
+        walletStatsProvenance === 'DEMO_SEED'
+          ? 'DEMO_SEED: the ROI / win-rate / PnL shown on this wallet card are illustrative demo numbers, not a real track record.'
+          : `Wallet stats provenance: ${walletStatsProvenance}.`,
+      ],
+    };
   }
 
-  const orderSize = Math.max(5, Number(settings.orderSizeUsd || 25));
   let netProfitUsd = 0;
   let wins = 0;
   let skippedUnsafeCount = 0;
+  let ambiguousOrderCount = 0;
+  let totalCostUsd = 0;
   let peakEquity = 0;
   let maxDrawdownUsd = 0;
-  const samples: Array<{ symbol: string; outcome: string; pnlPct: number; pnlUsd: number }> = [];
+  const samples: CopyBacktestSample[] = [];
+  const minSafety = clampStrictSetting(settings.minSafetyScore, 60, 0, 100);
 
   for (const tr of rawTrades) {
-    if (tr.safetyScore < settings.minSafetyScore) {
+    const safety = Number(tr.safetyScore);
+    const sourceTxHash = typeof tr.sourceTxHash === 'string' && tr.sourceTxHash.trim() ? tr.sourceTxHash.trim() : null;
+    // QA007/PT-08: same contract as the report-level pass, evaluated per sample.
+    const evidence = verifySourceTradeEvidence(tr, {
+      walletAddress: String(trader.wallet_address || ''),
+      chainId: trader.chain_id,
+    });
+    const verified = evidence.verified;
+
+    if (!Number.isFinite(safety) || safety < minSafety) {
       skippedUnsafeCount++;
-      samples.push({ symbol: tr.symbol, outcome: 'SKIPPED_RUG_GUARD', pnlPct: 0, pnlUsd: 0 });
+      samples.push({
+        symbol: String(tr.symbol || 'UNKNOWN'),
+        outcome: 'SKIPPED_RUG_GUARD',
+        pnlPct: 0,
+        pnlUsd: 0,
+        grossPct: 0,
+        sourceTxHash,
+        verified,
+        verificationCode: evidence.code,
+        verificationCodes: evidence.codes,
+        orderAssumption: 'NONE',
+        orderAmbiguous: false,
+        costPct: 0,
+        costUsd: 0,
+        note: Number.isFinite(safety)
+          ? `Safety score ${safety} below the required ${minSafety}.`
+          : 'Safety score missing/invalid -> fail-closed, trade skipped.',
+      });
       continue;
     }
 
-    let simulatedPct = tr.finalReturnPct;
-    let outcome = 'CLOSED';
+    const resolved = resolveCopyBacktestOutcome(tr, {
+      tp1Pct: clampStrictSetting(settings.tp1Pct, 30, 0, 500),
+      tp2Pct: clampStrictSetting(settings.tp2Pct, 75, 0, 1000),
+      stopLossPct: clampStrictSetting(settings.stopLossPct, 20, 0.1, 100),
+      trailingActivatePct: clampStrictSetting(settings.trailingActivatePct, 25, 0, 1000),
+      trailingDropPct: clampStrictSetting(settings.trailingDropPct, 10, 0, 100),
+      breakEvenPct: clampStrictSetting(settings.breakEvenPct, 18, 0, 500),
+      reverseCopy: settings.reverseCopy,
+      roundTripCostPct,
+    });
 
-    if (settings.reverseCopy) {
-      simulatedPct = -simulatedPct;
-    } else {
-      if (tr.minDrawdownPct <= -settings.stopLossPct) {
-        if (tr.maxGainPct >= settings.breakEvenPct) {
-          simulatedPct = 1.5;
-          outcome = 'BREAK_EVEN';
-        } else {
-          simulatedPct = -settings.stopLossPct;
-          outcome = 'STOP_LOSS';
-        }
-      } else if (tr.maxGainPct >= settings.tp2Pct) {
-        simulatedPct = settings.tp1Pct * 0.4 + settings.tp2Pct * 0.6;
-        outcome = 'TP2_HIT';
-      } else if (tr.maxGainPct >= settings.trailingActivatePct) {
-        simulatedPct = Math.max(settings.tp1Pct * 0.5, tr.maxGainPct - settings.trailingDropPct);
-        outcome = 'TRAILING_STOP';
-      } else if (tr.maxGainPct >= settings.tp1Pct) {
-        simulatedPct = settings.tp1Pct * 0.5 + tr.finalReturnPct * 0.5;
-        outcome = 'TP1_HIT';
-      }
-    }
+    if (resolved.orderAmbiguous) ambiguousOrderCount++;
+    const netPct = resolved.grossPct - roundTripCostPct;
+    const costUsd = (orderSize * roundTripCostPct) / 100 + gasFeeUsd;
+    const pnlUsd = (orderSize * netPct) / 100 - gasFeeUsd;
 
-    const pnlUsd = (orderSize * simulatedPct) / 100;
     netProfitUsd += pnlUsd;
+    totalCostUsd += costUsd;
     if (pnlUsd > 0) wins++;
     if (netProfitUsd > peakEquity) peakEquity = netProfitUsd;
     const dd = peakEquity - netProfitUsd;
     if (dd > maxDrawdownUsd) maxDrawdownUsd = dd;
 
     samples.push({
-      symbol: tr.symbol,
-      outcome,
-      pnlPct: Number(simulatedPct.toFixed(1)),
+      symbol: String(tr.symbol || 'UNKNOWN'),
+      outcome: resolved.outcome,
+      pnlPct: Number(netPct.toFixed(2)),
       pnlUsd: Number(pnlUsd.toFixed(2)),
+      grossPct: Number(resolved.grossPct.toFixed(2)),
+      sourceTxHash,
+      verified,
+      verificationCode: evidence.code,
+      verificationCodes: evidence.codes,
+      orderAssumption: resolved.orderAssumption,
+      orderAmbiguous: resolved.orderAmbiguous,
+      costPct: Number(roundTripCostPct.toFixed(4)),
+      costUsd: Number(costUsd.toFixed(2)),
+      note: resolved.note,
     });
   }
 
   const executedCount = samples.filter((s) => s.outcome !== 'SKIPPED_RUG_GUARD').length;
   const totalCapitalUsed = Math.max(orderSize, executedCount * orderSize);
 
+  const assumptions: string[] = [
+    `هزینه رفت‌وبرگشت ${roundTripCostPct.toFixed(2)}٪ (اسلیپیج ${slippagePct}٪ + کارمزد صرافی ${swapFeePct}٪ برای هر طرف) به‌علاوه ${gasFeeUsd} دلار گس برای هر معامله کسر شد.`,
+    'در برخورد هم‌زمان حد ضرر و حد سود در یک بازه، مسیر نامساعد (حد ضرر) مقدم فرض شد.',
+  ];
+  if (ambiguousOrderCount > 0) {
+    assumptions.push(
+      `${ambiguousOrderCount} نمونه ترتیب برخورد قیمت قابل اثبات نداشت؛ محافظه‌کارانه «اول حد ضرر» فرض شد و هرگز به سود سربه‌سر تبدیل نشد.`
+    );
+  }
+  if (!isHistoricalPerformance) {
+    assumptions.push(
+      'منشأ داده DEMO_SYNTHETIC است: این اعداد بازسازی مدل/دانه نمایشی هستند، نه سابقه معاملاتی راستی‌آزمایی‌شده روی زنجیره.'
+    );
+  }
+
+  const warnings: string[] = [];
+  if (!isHistoricalPerformance) {
+    warnings.push(
+      'UNVERIFIED_HISTORY: samples are not tied to source transactions; treat every number as a demo simulation, not as this wallet\'s real performance.'
+    );
+  }
+  if (walletStatsProvenance === 'DEMO_SEED') {
+    warnings.push(
+      'DEMO_SEED wallet: ROI / win-rate / realized PnL on the card are illustrative seeds and must not be shown as a real leaderboard result.'
+    );
+  }
+  if (ambiguousOrderCount > 0) {
+    warnings.push(
+      `EXTREMA_ORDER_AMBIGUOUS: ${ambiguousOrderCount} sample(s) had no provable price-touch order; conservative stop-first policy applied.`
+    );
+  }
+  // QA007/PT-08: state precisely WHY the history is not verified, with stable machine codes.
+  if (Number(evidenceCodes['NO_RECEIPT'] ?? 0) > 0) {
+    warnings.push(
+      `NO_RECEIPT: ${evidenceCodes['NO_RECEIPT']} sample(s) carried a tx hash but no confirmation receipt; a hash alone is not evidence and was counted as unverified.`
+    );
+  }
+  if (Number(evidenceCodes['TX_HASH_FORMAT_INVALID'] ?? 0) > 0) {
+    warnings.push(
+      `TX_HASH_FORMAT_INVALID: ${evidenceCodes['TX_HASH_FORMAT_INVALID']} sample(s) had a hash that does not match the claimed chain's format.`
+    );
+  }
+  if (Number(evidenceCodes['WALLET_MISMATCH'] ?? 0) > 0) {
+    warnings.push(
+      `WALLET_MISMATCH: ${evidenceCodes['WALLET_MISMATCH']} sample(s) belong to a different wallet and were not counted towards this trader's record.`
+    );
+  }
+  if (historySource === 'ONCHAIN_VERIFIED' && !walletStatsVerifiable) {
+    warnings.push(
+      'WALLET_STATS_UNVERIFIED: every sample carried a receipt, but the wallet-level ROI/win-rate/PnL stats are not verified; the combined result is reported as a demo simulation, not as historical performance.'
+    );
+  }
+  if (settings.reverseCopy) {
+    warnings.push(
+      'REVERSE_COPY: mirroring a DEX spot wallet is modelled as a sign-flipped spot return; it is NOT an executable short and carries no funding/borrow cost model.'
+    );
+  }
+
   return {
+    ...baseReport,
+    status: isHistoricalPerformance ? 'OK_VERIFIED' : 'OK_UNVERIFIED',
+    costs: { ...baseReport.costs, totalCostUsd: Number(totalCostUsd.toFixed(2)) },
     tradesSimulated: executedCount,
     skippedUnsafeCount,
     winRatePct: executedCount ? Number(((wins / executedCount) * 100).toFixed(1)) : 0,
@@ -1645,6 +2479,9 @@ export function simulateWalletCopyBacktest(
     roiPct: Number(((netProfitUsd / totalCapitalUsed) * 100).toFixed(1)),
     maxDrawdownPct: Number(((maxDrawdownUsd / totalCapitalUsed) * 100).toFixed(1)),
     samples,
+    ambiguousOrderCount,
+    assumptions,
+    warnings,
   };
 }
 
@@ -2656,11 +3493,24 @@ async function executeSmartCopySignalForRuleLockedInner(
 
   // Handle Copy Sells: if trader sold and user enabled copy_sells, close matching open positions at live market price
   if (side === 'SELL' && rule.copy_sells) {
+    // QA-010 / QA009-ASSET (P1): this predicate used to select the rows to CLOSE with
+    // `LOWER(token_address) = LOWER(?)` and no chain term at all. Two independent defects in one line:
+    //   (a) Solana mints are base58 — case IS identity — so `LOWER()` merged the exact QA009-D pair of
+    //       DISTINCT addresses into one asset and this loop closed a position the trader never sold;
+    //   (b) with no `chain_id` term, the same hex on Ethereum matched a Base signal.
+    // `assetSqlMatch` builds the composite (canonical network + address canonicalised by that network's
+    // alphabet) and fails CLOSED: an unresolvable chain label matches only an identical label, an absent
+    // one matches nothing. It never widens a match, which is the acceptance criterion QA set.
+    const sellAssetMatch = assetSqlMatch(
+      { chainColumn: 'chain_id', addressColumn: 'token_address' },
+      signal.chainId,
+      signal.tokenAddress
+    );
     const openMatch = await env.DB.prepare(
       `SELECT * FROM copy_positions_v2
-       WHERE user_id = ? AND rule_id = ? AND LOWER(token_address) = LOWER(?) AND status = 'OPEN'`
+       WHERE user_id = ? AND rule_id = ? AND ${sellAssetMatch.sql} AND status = 'OPEN'`
     )
-      .bind(rule.user_id, rule.id, signal.tokenAddress)
+      .bind(rule.user_id, rule.id, ...sellAssetMatch.params)
       .all<CopyPositionV2Row>();
 
     let closedCount = 0;
@@ -2785,10 +3635,18 @@ async function executeSmartCopySignalForRuleLockedInner(
 
   // 3. Only New Positions filter
   if (rule.only_new_positions) {
+    // QA-010 / QA009-ASSET: same composite identity as the copy-sell match above. With `LOWER()` alone a
+    // case-flipped Solana mint looked "already owned" and a genuinely new token was refused
+    // (SKIPPED_DUPLICATE_TOKEN), while an Ethereum row blocked a Base buy of a different asset.
+    const dupAssetMatch = assetSqlMatch(
+      { chainColumn: 'chain_id', addressColumn: 'token_address' },
+      signal.chainId,
+      signal.tokenAddress
+    );
     const alreadyOwned = await env.DB.prepare(
-      `SELECT id FROM copy_positions_v2 WHERE user_id = ? AND LOWER(token_address) = LOWER(?) AND status IN ('OPEN', 'PENDING_TRUST_SIGN') LIMIT 1`
+      `SELECT id FROM copy_positions_v2 WHERE user_id = ? AND ${dupAssetMatch.sql} AND status IN ('OPEN', 'PENDING_TRUST_SIGN') LIMIT 1`
     )
-      .bind(rule.user_id, signal.tokenAddress)
+      .bind(rule.user_id, ...dupAssetMatch.params)
       .first();
     if (alreadyOwned) {
       return { ok: false, status: 'SKIPPED_DUPLICATE_TOKEN', message: 'فیلتر فقط پوزیشن جدید: این توکن هم‌اکنون باز است.' };

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dollarino-pwa-v11.7.2';
+const CACHE_NAME = 'dollarino-pwa-v11.7.6';
 const APP_SHELL = ['/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/logo-sm.webp'];
 
 self.addEventListener('install', (event) => {

@@ -1,0 +1,110 @@
+{
+  "releaseId": "v11.7.2-dev007-qa005-20261129",
+  "version": "11.7.2",
+  "generatedAtUtc": "2026-11-29T20:05:00Z",
+  "baselineReference": {
+    "githubMainAtAudit": "f611ecab175bc380fd439cc7742a5aebc13e9b60",
+    "priorQa004ManifestId": "v11.7.2-qa004-20261129",
+    "priorDriveCompleteZipId": "1Bj9mnExGEbHEN7iNSiP7Es5j0TrE0Itj"
+  },
+  "repositoryHandoffStatus": {
+    "gitPresentInWorkspace": false,
+    "githubPushExecutedFromAgent": false,
+    "githubConnectorAvailable": false,
+    "status": "handoff_ready_for_authorized_maintainer",
+    "recommendedTag": "v11.7.2-qa005",
+    "maintainerChecklist": [
+      "1. Unpack Dollarino-V11.7.2-QA005-Complete-Final.zip into clean git checkout on main (currently f611ecab175bc380fd439cc7742a5aebc13e9b60).",
+      "2. Review git diff against sourceChangedAndAddedFiles below; verify .dev.vars and node_modules are absent.",
+      "3. On Node >=22.12.0: run npm ci && node scripts/version-guard.mjs && npm run typecheck && npm run build && npm test.",
+      "4. Commit changes, create annotated tag v11.7.2-qa005, push main and tags, and deploy Worker + static assets via wrangler deploy."
+    ]
+  },
+  "toolchain": {
+    "node": "v22.23.5",
+    "npm": "10.9.9",
+    "wrangler": "4.169.1",
+    "miniflare": "5.20261127.1-beta",
+    "vite": "8.4.0",
+    "vitest": "4.1.12",
+    "esbuild": "0.28.2",
+    "undici": "7.30.2",
+    "ws": "8.21.0",
+    "sharp": "0.35.5",
+    "playwrightChromium": "159.0.8154.6"
+  },
+  "dev007ScopeCompleted": {
+    "D19": "Hardened (20-field computeLockedSetupHash with entryFeeRatePct/exitFeeRatePct/serviceFeePct/maxSlippagePct/previewVersion/marketType/marginPct/TP1-3; AbortController + unmount cleanup + activeReviewIdRef/previewSeqRef in RadarLabPage/TerminalPage; per-review staleConsentReviewId consent binding in ConfirmTradeSheet; 4/4 live Wrangler HTTP 409 checks + 4 Miniflare 5 tests + 5 React RTL tests)",
+    "D16": "Verified Maintained (Full Chromium 159 reload E2E passed: 2x2 multichart preserved across page.reload() with 28 rendered canvases)",
+    "D13": "Verified Maintained (npm audit --omit=dev = 0 vulnerabilities; full npm audit = 0 vulnerabilities)",
+    "D14": "Handoff Ready (Version guard 14/14 on 11.7.2, reproducible lockfile build, explicit source-vs-packaging manifest and Drive archive; GitHub main commit/tag/deploy awaits authorized maintainer)",
+    "D12": "Hardened + Re-verified (Fixed docked FloatingAiChat orb viewport clipping & animation stability; enforced >=40px docked orb size in <=500px height soft-kb/landscape viewports; upgraded sub-28px touch targets across Layout, ProDropdown, PromoBannerCarousel, OverviewPage, MarketsPage, PortfolioPage, RadarLabPage, TerminalPage, TvSuperChart; 30/30 Playwright D12 matrix passed with 0 overflow, 0 unexpected clipping, 30/30 orbs fully inside viewport, 3/3 interactive docked orb opens, 5/5 confirm-sheet scroll checks; honest residual audit & hardware limitations documented)",
+    "Section7": "Passed (npm ci, npm run typecheck, npm run build, npm run build:android, build-extensions, 59/59 D1 migrations on Wrangler 4.169.1, 47/47 test files / 236/236 tests passed, live Wrangler 4 PAPER smoke + Playwright E2E)"
+  },
+  "sourceChangedAndAddedFilesInDev007": [
+    "apps/worker/src/routes/trading.ts",
+    "apps/worker/src/__tests__/qa004-d19-lock.test.ts",
+    "apps/web/src/index.css",
+    "apps/web/src/components/ConfirmTradeSheet.tsx",
+    "apps/web/src/components/FloatingAiChat.tsx",
+    "apps/web/src/components/Layout.tsx",
+    "apps/web/src/components/ProDropdown.tsx",
+    "apps/web/src/components/PromoBannerCarousel.tsx",
+    "apps/web/src/components/tv/TvSuperChart.tsx",
+    "apps/web/src/pages/MarketsPage.tsx",
+    "apps/web/src/pages/OverviewPage.tsx",
+    "apps/web/src/pages/PortfolioPage.tsx",
+    "apps/web/src/pages/RadarLabPage.tsx",
+    "apps/web/src/pages/TerminalPage.tsx",
+    "apps/web/src/__tests__/qa004-d16-d19-react.test.tsx",
+    "DEV-WORKLOG.md",
+    "RELEASE-MANIFEST-QA005.json",
+    "QA-005-RESPONSE.md"
+  ],
+  "cumulativeSourceChangesSinceQa004": [
+    ".nvmrc",
+    ".github/workflows/android-apk.yml",
+    ".github/workflows/deploy.yml",
+    "package.json",
+    "package-lock.json",
+    "apps/web/package.json",
+    "apps/worker/package.json",
+    "apps/worker/src/engine/executor.ts",
+    "apps/worker/src/routes/trading.ts",
+    "apps/worker/src/__tests__/helpers/miniflare.ts",
+    "apps/worker/src/__tests__/qa004-d19-lock.test.ts",
+    "apps/worker/src/__tests__/qa003-fixes.test.ts",
+    "apps/worker/src/__tests__/* (40 additional worker test files migrated to createTestMiniflare for Miniflare 5 compatibility)",
+    "apps/web/src/App.tsx",
+    "apps/web/src/index.css",
+    "apps/web/src/components/{ConfirmTradeSheet,FloatingAiChat,Layout,ProDropdown,PromoBannerCarousel}.tsx",
+    "apps/web/src/components/tv/{MultiChartGrid,TvSuperChart}.tsx",
+    "apps/web/src/lib/multichart-state.ts",
+    "apps/web/src/pages/{MarketsPage,OverviewPage,PortfolioPage,RadarLabPage,TerminalPage}.tsx",
+    "apps/web/src/__tests__/qa004-d16-d19-react.test.tsx",
+    "DEV-WORKLOG.md",
+    "RELEASE-MANIFEST-QA004.json",
+    "QA-004-RESPONSE.md",
+    "RELEASE-MANIFEST-QA005.json",
+    "QA-005-RESPONSE.md"
+  ],
+  "packagingOnlyArtifacts": [
+    "apps/web/dist/* (Vite 8 compiled production web bundle; excluded from Dollarino-V11.7.2-QA005-Complete-Final.zip)",
+    "apps/android/app/src/main/assets/public/* (86 compiled web assets synced by scripts/build-android.mjs into Android Studio package)",
+    "apps/web/public/downloads/dollarino-extension*.zip (built by scripts/build-extensions.mjs; source under apps/extension/* unchanged)"
+  ],
+  "extensionZipsSha256": {
+    "dollarino-extension-chrome-v11.7.2.zip": {
+      "bytes": 423666,
+      "sha256": "7ec6396bb6dce9efa0c840ae85f636dfffed786c6a184c59ce7d40c5133c4306"
+    },
+    "dollarino-extension-edge-v11.7.2.zip": {
+      "bytes": 423675,
+      "sha256": "267a43bd1e01984002808107a8a469e4e026aa38d75ca91628fa5919bc51c83a"
+    },
+    "dollarino-extension-firefox-v11.7.2.zip": {
+      "bytes": 423743,
+      "sha256": "19f28f87d0b574690dfe276f64f571068bc2ffcf182b7275bae5c9523d80cc36"
+    }
+  }
+}

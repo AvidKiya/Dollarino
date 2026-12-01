@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import { createPortal } from 'react-dom';
 import {
   ArrowRight,
@@ -1128,7 +1129,7 @@ export function OverviewPage({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <img src="/images/transparent/capital-vault-3d.webp?v=1166" alt="Bot Budget" loading="lazy" decoding="async" className="w-10 h-10 object-contain shrink-0" />
+            <ThemedImg src="/images/transparent/capital-vault-3d.webp?v=1166" alt="Bot Budget" loading="lazy" decoding="async" className="w-10 h-10 object-contain shrink-0" />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-black">
                 <span>
@@ -2081,7 +2082,7 @@ export function OverviewPage({
       <section className="panel-glass rounded-[28px] p-4 sm:p-6 border-2 border-amber-500/45 bg-gradient-to-br from-amber-500/12 via-transparent to-emerald-500/10 space-y-4 shadow-lg">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
-            <img
+            <ThemedImg
               src="/images/transparent/risk-referral-3d.webp"
               alt="Onboarding Gate"
               loading="lazy"
@@ -2813,7 +2814,7 @@ export function OverviewPage({
                 >
                   <div className="space-y-2.5 flex-1">
                     <div className="flex items-start justify-between gap-2">
-                      <img src={item.img} alt={item.title} className="w-12 h-12 object-contain shrink-0" />
+                      <ThemedImg src={item.img} alt={item.title} className="w-12 h-12 object-contain shrink-0" />
                       <div className="flex items-center gap-1 shrink-0" onClick={(ev) => ev.stopPropagation()}>
                         <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-500/15 text-[#0D47A1] dark:text-[#60A5FA]">
                           {item.badge}
@@ -3117,7 +3118,7 @@ export function OverviewPage({
             )
           ) : totalOpenPositionsCount === 0 ? (
             <div className="surface-soft rounded-3xl p-6 text-center flex flex-col items-center gap-3 border hairline">
-              <img src="/images/transparent/piggy-wallet-3d.webp" alt="Ready" loading="lazy" decoding="async" className="w-16 h-16 object-contain" />
+              <ThemedImg src="/images/transparent/piggy-wallet-3d.webp" alt="Ready" loading="lazy" decoding="async" className="w-16 h-16 object-contain" />
               <p className="text-xs sm:text-sm font-black text-main">
                 {isRunning
                   ? isFa
@@ -3487,7 +3488,7 @@ export function OverviewPage({
                     type="button"
                     disabled={busy}
                     onClick={() => void switchTrustExecution({ tradingMode: 'PAPER' })}
-                    className={`px-2.5 py-1 rounded-lg transition ${
+                    className={`min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg transition ${
                       data.config.trading_mode === 'PAPER' ? 'ios-glass-gold-btn' : 'text-white/75 hover:text-white'
                     }`}
                   >
@@ -3503,7 +3504,7 @@ export function OverviewPage({
                     type="button"
                     disabled={busy}
                     onClick={() => void switchTrustExecution({ tradingMode: 'LIVE' })}
-                    className={`px-2.5 py-1 rounded-lg transition ${
+                    className={`min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg transition ${
                       data.config.trading_mode === 'LIVE' ? 'ios-glass-emerald-btn' : 'text-white/75 hover:text-white'
                     }`}
                   >
@@ -3522,7 +3523,7 @@ export function OverviewPage({
                     type="button"
                     disabled={busy}
                     onClick={() => void switchTrustExecution({ executionMode: 'MANUAL_CONFIRM' })}
-                    className={`px-2 py-1 rounded-lg transition ${
+                    className={`min-h-[28px] px-2.5 py-1 rounded-lg transition inline-flex items-center ${
                       execMode === 'MANUAL_CONFIRM' ? 'ios-glass-gold-btn' : 'text-white/75 hover:text-white'
                     }`}
                   >
@@ -3532,7 +3533,7 @@ export function OverviewPage({
                     type="button"
                     disabled={busy}
                     onClick={() => void switchTrustExecution({ executionMode: 'AUTO' })}
-                    className={`px-2 py-1 rounded-lg transition ${
+                    className={`min-h-[28px] px-2.5 py-1 rounded-lg transition inline-flex items-center ${
                       execMode === 'AUTO' ? 'ios-glass-emerald-btn' : 'text-white/75 hover:text-white'
                     }`}
                   >
@@ -3546,14 +3547,19 @@ export function OverviewPage({
               <div>
                 <div className="flex items-center gap-2.5 text-xs text-white/80 font-semibold flex-wrap">
                   <span>{isFa ? 'ارزش کل حساب (Equity)' : 'Total Equity'}</span>
-                  <button type="button" onClick={() => setHideBal((v) => !v)} className="text-white/80 hover:text-white">
+                  <button
+                    type="button"
+                    onClick={() => setHideBal((v) => !v)}
+                    aria-label="Toggle balance visibility"
+                    className="min-h-[28px] min-w-[28px] grid place-items-center rounded-lg text-white/80 hover:text-white hover:bg-white/10 transition"
+                  >
                     {hideBal ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                   </button>
                   {data.config.trading_mode === 'PAPER' && (
                     <button
                       type="button"
                       onClick={() => setPaperResetOpen((v) => !v)}
-                      className="ios-glass-btn px-2 py-0.5 rounded-full text-[10px] font-black inline-flex items-center gap-1"
+                      className="ios-glass-btn px-2.5 py-1 min-h-[28px] rounded-full text-[10px] font-black inline-flex items-center gap-1"
                     >
                       <Edit3 className="w-3 h-3 text-amber-300" />
                       <span>{isFa ? 'تنظیم موجودی دمو' : 'Set Demo $'}</span>
@@ -3841,10 +3847,10 @@ export function OverviewPage({
                 <div className="flex items-start justify-between gap-2">
                   {e.roundedImg ? (
                     <div className="w-12 h-12 rounded-2xl overflow-hidden bg-[#07152e] ring-1 ring-white/15 shrink-0">
-                      <img src={e.img} alt={e.title} className="w-full h-full object-cover" />
+                      <ThemedImg src={e.img} alt={e.title} className="w-full h-full object-cover" />
                     </div>
                   ) : (
-                    <img src={e.img} alt={e.title} className="w-12 h-12 object-contain shrink-0" />
+                    <ThemedImg src={e.img} alt={e.title} className="w-12 h-12 object-contain shrink-0" />
                   )}
                   <div className="flex flex-col items-end gap-1 shrink-0" onClick={(ev) => ev.stopPropagation()}>
                     <div className="flex items-center gap-1">
@@ -3855,7 +3861,7 @@ export function OverviewPage({
                         type="button"
                         onClick={() => setGuideEngine(e.engine)}
                         title={isFa ? 'راهنمای موتور' : 'Engine Guide'}
-                        className="h-6 w-6 rounded-full surface-card border hairline grid place-items-center text-dim hover:text-main transition"
+                        className="h-7 w-7 rounded-full surface-card border hairline grid place-items-center text-dim hover:text-main transition"
                       >
                         <HelpCircle className="w-3.5 h-3.5" />
                       </button>
@@ -3874,7 +3880,7 @@ export function OverviewPage({
                     <button
                       type="button"
                       onClick={() => onNavigate('myai')}
-                      className="px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand text-[10px] font-black hover:opacity-85"
+                      className="min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand text-[10px] font-black hover:opacity-85"
                     >
                       {isFa ? 'آموزش و تنظیمات AI من' : 'Configure My AI'}
                     </button>
@@ -3885,7 +3891,7 @@ export function OverviewPage({
                     <button
                       type="button"
                       onClick={() => onNavigate('copy')}
-                      className="px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand text-[10px] font-black hover:opacity-85"
+                      className="min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand text-[10px] font-black hover:opacity-85"
                     >
                       {isFa ? 'لیست تریدرها و نهنگ‌ها' : 'Browse Traders'}
                     </button>
@@ -3900,7 +3906,7 @@ export function OverviewPage({
                         window.dispatchEvent(new CustomEvent('dollarino:copy-subtab', { detail: 'sniper' }));
                         onNavigate('copy');
                       }}
-                      className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-[#F97316] text-[10px] font-black hover:bg-amber-500/25"
+                      className="min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-500/15 text-[#F97316] text-[10px] font-black hover:bg-amber-500/25"
                     >
                       {isFa ? 'ورود به میز اسنایپر ↗' : 'Open Sniper Hub ↗'}
                     </button>
@@ -3911,14 +3917,14 @@ export function OverviewPage({
                     <button
                       type="button"
                       onClick={() => void patchConfig({ strategy_key: 'dollarino_v01' }, isFa ? 'استراتژی آماده دُرنا V1 انتخاب شد' : 'Dorna V1 selected')}
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-jade text-[10px] font-black hover:bg-emerald-500/25"
+                      className="min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg bg-emerald-500/15 text-jade text-[10px] font-black hover:bg-emerald-500/25"
                     >
                       {isFa ? 'آماده (دُرنا)' : 'Presets'}
                     </button>
                     <button
                       type="button"
                       onClick={() => onNavigate('radar')}
-                      className="px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand text-[10px] font-black hover:opacity-85"
+                      className="min-h-[28px] inline-flex items-center px-2.5 py-1 rounded-lg banner-cobalt-soft text-brand text-[10px] font-black hover:opacity-85"
                     >
                       {isFa ? 'کد شخصی (IDE)' : 'Custom IDE'}
                     </button>

@@ -342,7 +342,7 @@
         state.gateMode = dash.config.trading_mode;
       }
       state.maintenance = null;
-      if (!silent) setToast('همگام‌سازی V11.7.2 انجام شد ✓', 'ok');
+      if (!silent) setToast('همگام‌سازی V11.7.3 انجام شد ✓', 'ok');
       notifyBadgeSync();
     } catch (err) {
       if (!silent) setToast(err.message || 'خطا در اتصال', 'err');
@@ -422,7 +422,7 @@
     const isConnected = Boolean(state.user);
     const botRunning = Boolean(state.dashboard?.config?.bot_state?.startsWith?.('RUNNING'));
     const modeLabel = !isConnected
-      ? 'ورود و ثبت‌نام امن V11.7.2'
+      ? 'ورود و ثبت‌نام امن V11.7.3'
       : botRunning
         ? 'ربات روشن · حالت ساده'
         : `حالت ساده · ${state.user.username || 'کاربر'}`;
@@ -438,7 +438,7 @@
           <div class="brand-info">
             <div class="brand-row">
               <h1>دلارینو</h1>
-              <span class="badge-cobalt">V11.7.2</span>
+              <span class="badge-cobalt">V11.7.3</span>
               ${isConnected ? `<span class="badge-emerald">${state.dashboard?.config?.trading_mode === 'LIVE' ? 'واقعی' : 'دمو'}</span>` : ''}
             </div>
             <span class="brand-sub">${esc(modeLabel)}</span>
@@ -580,7 +580,7 @@
         <div class="auth-hero dot-grid-light" style="margin-bottom:9px">
           <div class="hero-content">
             <div class="hero-badge-row">
-              <span class="hero-pill"><span class="pulse-dot emerald"></span> دلارینو V11.7.2</span>
+              <span class="hero-pill"><span class="pulse-dot emerald"></span> دلارینو V11.7.3</span>
               <span class="hero-tag">حالت ساده + دمو رایگان</span>
             </div>
             <h2 class="hero-h2">ورود و ثبت‌نام مستقیم در اکستنشن</h2>
@@ -1336,7 +1336,7 @@
           <span id="dlr-toast-dot" class="toast-dot ${dotCls}"></span>
           <span id="dlr-toast-text">${esc(state.toast.msg)}</span>
         </div>
-        <span dir="ltr">V11.7.2</span>
+        <span dir="ltr">V11.7.3</span>
       </footer>
     `;
   }

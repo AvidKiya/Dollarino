@@ -158,14 +158,20 @@ describe('Section 10: Fail-Closed Crypto, Security Headers, Relay Guards, Androi
   });
 
   it('keeps version parity, fresh Android bundled assets, and hardened extension ZIP downloads in sync', () => {
+    // Read the release version from its single source of truth so this guard never
+    // breaks merely because the version was bumped (it must break on DRIFT, not on change).
+    const releaseVersion =
+      fs.readFileSync(path.join(root, 'apps/worker/src/version.ts'), 'utf8').match(/DOLLARINO_VERSION\s*=\s*'([^']+)'/)?.[1] ?? '';
+    expect(releaseVersion).toMatch(/^\d+\.\d+\.\d+$/);
+
     const out = execFileSync('node', ['scripts/version-guard.mjs'], { cwd: root, encoding: 'utf8' });
-    expect(out).toContain('All surfaces on 11.7.2');
+    expect(out).toContain(`All surfaces on ${releaseVersion}`);
 
     const androidPublicDir = path.join(root, 'apps/android/app/src/main/assets/public');
     const androidMetaPath = path.join(androidPublicDir, 'android-bundle-meta.json');
     expect(fs.existsSync(androidMetaPath)).toBe(true);
     const meta = JSON.parse(fs.readFileSync(androidMetaPath, 'utf8')) as { version: string; syncedAt: string };
-    expect(meta.version).toBe('11.7.2');
+    expect(meta.version).toBe(releaseVersion);
     expect(fs.existsSync(path.join(androidPublicDir, 'index.html'))).toBe(true);
     expect(fs.readdirSync(path.join(androidPublicDir, 'assets')).length).toBeGreaterThan(20);
 

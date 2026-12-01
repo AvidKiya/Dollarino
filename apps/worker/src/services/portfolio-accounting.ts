@@ -1,4 +1,5 @@
 import type { Env } from '../env.js';
+import { compositeAssetKey } from '../dex/chain-address-identity.js';
 
 export type TradingAccountMode = 'PAPER' | 'LIVE';
 export type PortfolioEngineMode = 'futures' | 'spot' | 'dex' | 'sniper' | 'copy';
@@ -75,6 +76,27 @@ export function isPaperCopyPositionRow(row: { execution_mode?: string | null; tx
   if (tx.startsWith('paper_') || tx.startsWith('sim_')) return true;
   if (mode === 'PAPER_SIMULATOR') return true;
   return false;
+}
+
+/**
+ * QA-010 / QA009-ASSET: price lookups used to key on `chain:address` lowercased, which merged two
+ * distinct Solana mints (base58 case IS identity) and let one asset's live price value another's PnL.
+ * The composite key is tried first; the two legacy spellings stay as fallbacks so a caller that still
+ * passes an older-shaped record degrades to its previous behaviour instead of losing every price.
+ */
+function dexPriceLookup(
+  dexPrices: Record<string, number>,
+  chainId: unknown,
+  tokenAddress: unknown,
+  fallbackUsd: number
+): number {
+  const composite = compositeAssetKey(chainId, tokenAddress);
+  const rawKey = `${String(chainId ?? '')}:${String(tokenAddress ?? '')}`;
+  const legacyKey = rawKey.toLowerCase();
+  const hit =
+    (composite !== null ? dexPrices[composite] : undefined) ?? dexPrices[rawKey] ?? dexPrices[legacyKey];
+  const px = Number(hit);
+  return Number.isFinite(px) && px > 0 ? px : fallbackUsd;
 }
 
 function emptyBucket(mode: PortfolioEngineMode, labelFa: string, labelEn: string): ModePortfolioBucket {
@@ -316,9 +338,7 @@ export async function computeUnifiedPortfolioAccounting(
       b.openCount += 1;
       b.lockedMarginUsd += amt;
       b.totalVolumeUsd += amt;
-      const key = `${String(d.chain_id || '').toLowerCase()}:${String(d.token_address || '').toLowerCase()}`;
-      const rawKey = `${String(d.chain_id || '')}:${String(d.token_address || '')}`;
-      const curPx = Number(dexPrices[key] ?? dexPrices[rawKey] ?? d.entry_price_usd ?? 0);
+      const curPx = dexPriceLookup(dexPrices, d.chain_id, d.token_address, Number(d.entry_price_usd ?? 0));
       if (d.entry_price_usd > 0 && curPx > 0) {
         const pct = (curPx - d.entry_price_usd) / d.entry_price_usd;
         b.unrealizedPnlUsd += amt * pct;
@@ -358,9 +378,12 @@ export async function computeUnifiedPortfolioAccounting(
       if (remPct < 100 && Number(cp.pnl_usd || 0) !== 0) {
         b.realizedPnlUsd += Number(cp.pnl_usd || 0);
       }
-      const key = `${String(cp.chain_id || '').toLowerCase()}:${String(cp.token_address || '').toLowerCase()}`;
-      const rawKey = `${String(cp.chain_id || '')}:${String(cp.token_address || '')}`;
-      const curPx = Number(dexPrices[key] ?? dexPrices[rawKey] ?? cp.current_price_usd ?? cp.entry_price_usd ?? 0);
+      const curPx = dexPriceLookup(
+        dexPrices,
+        cp.chain_id,
+        cp.token_address,
+        Number(cp.current_price_usd ?? cp.entry_price_usd ?? 0)
+      );
       if (cp.entry_price_usd > 0 && curPx > 0) {
         const rawPct = (curPx - cp.entry_price_usd) / cp.entry_price_usd;
         const signedPct = cp.direction === 'SHORT' ? -rawPct : rawPct;

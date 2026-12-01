@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -187,6 +187,13 @@ export function SniperWorkbench({
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(true);
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  /**
+   * PT-13: what the user actually typed, kept verbatim (string) until save. The browser no longer
+   * clamps or silently defaults a value — `POST /api/trading/sniper` validates strictly and answers
+   * 422 `SNIPER_CONFIG_INVALID` with `fieldErrors`, which are rendered next to the offending field.
+   */
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const autoRefreshTimer = useRef<number | null>(null);
 
   const effectiveAgeMinutes = Math.max(
@@ -195,14 +202,30 @@ export function SniperWorkbench({
   );
   const adv = settings.advancedFilters ?? DEFAULT_ADV;
 
-  const updateAgeMinutes = (mins: number) => {
-    const clamped = Math.max(1, Math.min(4320, Math.round(mins)));
-    setSettings((prev) => ({
-      ...prev,
-      maxPairAgeMinutes: clamped,
-      maxPairAgeHours: Number((clamped / 60).toFixed(4)),
-    }));
+  const updateAgeMinutes = (raw: string) => setDrafts((d) => ({ ...d, maxPairAgeMinutes: raw }));
+
+  /** PT-13: binds a numeric config input to its verbatim draft (no clamping, no silent default). */
+  const numInput = (field: string) => ({
+    value: drafts[field] ?? String(settings[field as keyof SniperSettings] ?? ''),
+    onChange: (e: ChangeEvent<HTMLInputElement>) => setDrafts((d) => ({ ...d, [field]: e.target.value })),
+  });
+
+  /** PT-13: same verbatim-draft binding for the advanced filter numbers (no `|| 0` silent defaults). */
+  const advNumInput = (field: string) => {
+    const key = `advancedFilters.${field}`;
+    return {
+      value: drafts[key] ?? String((adv as Record<string, unknown>)[field] ?? ''),
+      onChange: (e: ChangeEvent<HTMLInputElement>) => setDrafts((d) => ({ ...d, [key]: e.target.value })),
+    };
   };
+
+  /** PT-13: the server's own Persian explanation for one refused field (422 SNIPER_CONFIG_INVALID). */
+  const fieldError = (field: string) =>
+    fieldErrors[field] ? (
+      <p className="text-[10px] font-bold text-loss leading-4" dir="rtl" data-testid={`sniper-field-error-${field}`}>
+        {fieldErrors[field]}
+      </p>
+    ) : null;
 
   const updateAdv = (patch: Partial<SniperAdvancedFilters>) => {
     setSettings((prev) => ({
@@ -295,26 +318,50 @@ export function SniperWorkbench({
   };
 
   const handleSaveSettings = async (override?: Partial<SniperSettings>, silentToast = false) => {
+    // PT-13: typed values travel to the server exactly as typed. Nothing is clamped, rounded or
+    // defaulted in the browser, so a wrong value produces the server's 422 + `fieldErrors`
+    // (and an atomic refusal: no field is written when any field is invalid).
+    const typed: Record<string, string> = {};
+    const advPatch: Partial<SniperAdvancedFilters> = {};
+    const localHints: Record<string, string> = {};
+    for (const [key, raw] of Object.entries(drafts)) {
+      const text = raw.trim();
+      if (key.startsWith('advancedFilters.')) {
+        const name = key.slice('advancedFilters.'.length) as keyof SniperAdvancedFilters;
+        if (text === '') continue; // cleared -> omitted, the stored value stays untouched
+        const n = Number(text);
+        if (Number.isFinite(n)) advPatch[name] = n as never;
+        else
+          localHints[key] = isFa
+            ? 'مقدار واردشده عدد معتبر نیست؛ مقدار ذخیره‌شده تغییر نمی‌کند.'
+            : 'Not a valid number; the stored value is left unchanged.';
+        continue;
+      }
+      typed[key] = text;
+    }
+
     const mergedAgeMins =
       override?.maxPairAgeMinutes ??
       (override?.maxPairAgeHours !== undefined ? Math.round(override.maxPairAgeHours * 60) : effectiveAgeMinutes);
-    const payload: SniperSettings = {
+    const base: SniperSettings = {
       ...settings,
-      ...override,
       maxPairAgeMinutes: mergedAgeMins,
       maxPairAgeHours: Number((mergedAgeMins / 60).toFixed(4)),
       advancedFilters: {
         ...DEFAULT_ADV,
         ...(settings.advancedFilters || {}),
+        ...advPatch,
         ...(override?.advancedFilters || {}),
       },
     };
-    setSettings(payload);
+    const body: Record<string, unknown> = { ...base, ...typed, ...(override ?? {}) };
+
     setSaving(true);
+    setFieldErrors({});
     try {
       const res = await apiFetch<{ ok: boolean; settings: SniperSettings }>('/api/trading/sniper', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
       });
       if (res.settings) {
         setSettings({
@@ -325,6 +372,7 @@ export function SniperWorkbench({
           advancedFilters: { ...DEFAULT_ADV, ...(res.settings.advancedFilters || {}) },
         });
       }
+      setDrafts({}); // the server accepted these values -> they are now the stored state
       if (!silentToast) {
         pushFloatingToast(
           isFa ? 'تنظیمات و فیلترهای اسنایپر ذخیره شد' : 'Sniper filters & risk rules saved',
@@ -333,7 +381,28 @@ export function SniperWorkbench({
       }
       await Promise.all([loadSniperState(), onRefreshDashboard()]);
     } catch (err) {
-      pushFloatingToast(err instanceof Error ? err.message : 'Save failed', 'error');
+      const payload = err instanceof ApiError ? err.payload : undefined;
+      const refused = Array.isArray(payload?.fieldErrors)
+        ? (payload!.fieldErrors as Array<{ field?: string; messageFa?: string; code?: string }>)
+        : [];
+      const mapped: Record<string, string> = {};
+      for (const fe of refused) {
+        if (fe?.field) {
+          mapped[fe.field] = fe.messageFa || (isFa ? 'مقدار این فیلد نامعتبر است.' : 'Invalid value for this field.');
+        }
+      }
+      setFieldErrors({ ...localHints, ...mapped });
+      // Nothing was written, so the stored config is left as-is (no reload, no optimistic state).
+      pushFloatingToast(
+        err instanceof ApiError && err.code === 'SNIPER_CONFIG_INVALID'
+          ? isFa
+            ? `ذخیره انجام نشد — ${refused.length || Object.keys(localHints).length} فیلد نامعتبر؛ هیچ تنظیمی نوشته نشد.`
+            : `Not saved — ${refused.length || Object.keys(localHints).length} invalid field(s); nothing was written.`
+          : err instanceof Error
+            ? err.message
+            : 'Save failed',
+        'error'
+      );
     } finally {
       setSaving(false);
     }
@@ -611,6 +680,17 @@ export function SniperWorkbench({
             <Radar className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
             <span>{scanning ? (isFa ? 'در حال اسکن...' : 'Scanning...') : isFa ? 'اسکن زنده الان' : 'Scan Live'}</span>
           </button>
+          {Object.keys(fieldErrors).length > 0 && (
+            <div
+              className="w-full px-3 py-2 rounded-xl border border-loss/45 bg-loss/10 text-loss text-[11px] font-bold leading-5"
+              dir="rtl"
+              data-testid="sniper-config-invalid-banner"
+            >
+              {isFa
+                ? `ذخیره انجام نشد: ${Object.keys(fieldErrors).length} فیلد نامعتبر است. هیچ تنظیمی روی سرور نوشته نشد.`
+                : `Not saved: ${Object.keys(fieldErrors).length} invalid field(s). Nothing was written on the server.`}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => void handleSaveSettings()}
@@ -700,21 +780,23 @@ export function SniperWorkbench({
               type="number"
               min={1}
               max={4320}
-              value={effectiveAgeMinutes}
-              onChange={(e) => updateAgeMinutes(Number(e.target.value) || 5)}
-              className="input-field w-20 rounded-lg px-2 py-1 text-xs font-bold font-num text-center"
+              {...numInput('maxPairAgeMinutes')}
+              className={`input-field w-20 rounded-lg px-2 py-1 text-xs font-bold font-num text-center ${
+                fieldErrors.maxPairAgeMinutes ? 'border-loss/70 ring-1 ring-loss/40' : ''
+              }`}
             />
+            {fieldError('maxPairAgeMinutes')}
           </div>
         </div>
         <div className="flex flex-wrap gap-1.5">
           {AGE_PILLS.map((pill) => {
-            const active = effectiveAgeMinutes === pill.mins;
+            const active = Number(drafts.maxPairAgeMinutes ?? effectiveAgeMinutes) === pill.mins;
             return (
               <button
                 key={pill.mins}
                 type="button"
                 data-testid={`sniper-age-${pill.mins}m`}
-                onClick={() => updateAgeMinutes(pill.mins)}
+                onClick={() => updateAgeMinutes(String(pill.mins))}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
                   active
                     ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm'
@@ -901,11 +983,11 @@ export function SniperWorkbench({
                   type="number"
                   min={1000}
                   step={1000}
-                  value={settings.minLiquidityUsd}
-                  onChange={(e) => setSettings((s) => ({ ...s, minLiquidityUsd: Math.max(1000, Number(e.target.value) || 1000) }))}
-                  className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
+                  {...numInput('minLiquidityUsd')}
+                  className={`input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num ${fieldErrors['minLiquidityUsd'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                   dir="ltr"
                 />
+                {fieldError('minLiquidityUsd')}
               </div>
 
               <div className="panel rounded-2xl p-2.5 border hairline space-y-1">
@@ -914,8 +996,7 @@ export function SniperWorkbench({
                   type="number"
                   min={0}
                   step={500}
-                  value={adv.minVolume5mUsd ?? 0}
-                  onChange={(e) => updateAdv({ minVolume5mUsd: Math.max(0, Number(e.target.value) || 0) })}
+                  {...advNumInput('minVolume5mUsd')}
                   className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
                   dir="ltr"
                 />
@@ -928,8 +1009,7 @@ export function SniperWorkbench({
                   min={-95}
                   max={5000}
                   step={1}
-                  value={adv.minChange5mPct ?? -100}
-                  onChange={(e) => updateAdv({ minChange5mPct: Number(e.target.value) || -100 })}
+                  {...advNumInput('minChange5mPct')}
                   className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
                   dir="ltr"
                 />
@@ -942,8 +1022,7 @@ export function SniperWorkbench({
                   min={0}
                   max={20}
                   step={0.1}
-                  value={adv.minBuySellRatio ?? 0}
-                  onChange={(e) => updateAdv({ minBuySellRatio: Math.max(0, Number(e.target.value) || 0) })}
+                  {...advNumInput('minBuySellRatio')}
                   className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
                   dir="ltr"
                 />
@@ -988,11 +1067,11 @@ export function SniperWorkbench({
                   type="number"
                   min={0}
                   max={25}
-                  value={settings.maxTaxPct}
-                  onChange={(e) => setSettings((s) => ({ ...s, maxTaxPct: Math.max(0, Number(e.target.value) || 0) }))}
-                  className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
+                  {...numInput('maxTaxPct')}
+                  className={`input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num ${fieldErrors['maxTaxPct'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                   dir="ltr"
                 />
+                {fieldError('maxTaxPct')}
               </div>
 
               <div className="panel rounded-2xl p-2.5 border hairline space-y-1">
@@ -1001,11 +1080,11 @@ export function SniperWorkbench({
                   type="number"
                   min={5}
                   max={1000}
-                  value={settings.tpPct}
-                  onChange={(e) => setSettings((s) => ({ ...s, tpPct: Math.max(5, Number(e.target.value) || 35) }))}
-                  className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num text-jade"
+                  {...numInput('tpPct')}
+                  className={`input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num text-jade ${fieldErrors['tpPct'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                   dir="ltr"
                 />
+                {fieldError('tpPct')}
               </div>
 
               <div className="panel rounded-2xl p-2.5 border hairline space-y-1">
@@ -1014,11 +1093,11 @@ export function SniperWorkbench({
                   type="number"
                   min={3}
                   max={90}
-                  value={settings.slPct}
-                  onChange={(e) => setSettings((s) => ({ ...s, slPct: Math.max(3, Number(e.target.value) || 15) }))}
-                  className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num text-loss"
+                  {...numInput('slPct')}
+                  className={`input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num text-loss ${fieldErrors['slPct'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                   dir="ltr"
                 />
+                {fieldError('slPct')}
               </div>
 
               <div className="panel rounded-2xl p-2.5 border hairline space-y-1">
@@ -1028,11 +1107,11 @@ export function SniperWorkbench({
                   min={0.5}
                   max={25}
                   step={0.5}
-                  value={settings.slippagePct}
-                  onChange={(e) => setSettings((s) => ({ ...s, slippagePct: Math.max(0.5, Number(e.target.value) || 3) }))}
-                  className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
+                  {...numInput('slippagePct')}
+                  className={`input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num ${fieldErrors['slippagePct'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                   dir="ltr"
                 />
+                {fieldError('slippagePct')}
               </div>
 
               <div className="panel rounded-2xl p-2.5 border hairline space-y-1">
@@ -1041,11 +1120,11 @@ export function SniperWorkbench({
                   type="number"
                   min={1}
                   max={25}
-                  value={settings.maxOpenPositions}
-                  onChange={(e) => setSettings((s) => ({ ...s, maxOpenPositions: Math.min(25, Math.max(1, Number(e.target.value) || 5)) }))}
-                  className="input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num"
+                  {...numInput('maxOpenPositions')}
+                  className={`input-field w-full rounded-xl px-2.5 py-1.5 text-xs font-bold font-num ${fieldErrors['maxOpenPositions'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                   dir="ltr"
                 />
+                {fieldError('maxOpenPositions')}
               </div>
 
               <div className="panel rounded-2xl p-2.5 border hairline space-y-1">
@@ -1067,11 +1146,11 @@ export function SniperWorkbench({
                     min={2}
                     max={50}
                     disabled={!settings.trailingEnabled}
-                    value={settings.trailingPct}
-                    onChange={(e) => setSettings((s) => ({ ...s, trailingPct: Math.max(2, Number(e.target.value) || 8) }))}
-                    className="input-field w-full rounded-lg px-1.5 py-1 text-xs font-bold font-num"
+                    {...numInput('trailingPct')}
+                    className={`input-field w-full rounded-lg px-1.5 py-1 text-xs font-bold font-num ${fieldErrors['trailingPct'] ? 'border-loss/70 ring-1 ring-loss/40' : ''}`}
                     dir="ltr"
                   />
+                  {fieldError('trailingPct')}
                 </div>
               </div>
             </div>

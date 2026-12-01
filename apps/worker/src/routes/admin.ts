@@ -1,3 +1,4 @@
+import { walletIdentityKeyForSlot } from '../dex/chain-address-identity.js';
 import { Hono } from 'hono';
 import type { DollarinoSignal } from '@dollarino/core';
 import {
@@ -1968,6 +1969,7 @@ adminRoutes.patch('/users/:id/kyc', async (c) => {
        email_verified = COALESCE(?, email_verified),
        email_verified_at = CASE WHEN ? = 1 THEN datetime('now') ELSE email_verified_at END,
        trust_wallet_address = COALESCE(?, trust_wallet_address),
+       trust_wallet_evm_key = COALESCE(?, trust_wallet_evm_key),
        trust_wallet_verified = COALESCE(?, trust_wallet_verified)
      WHERE id = ?`
   ).bind(
@@ -1977,6 +1979,9 @@ adminRoutes.patch('/users/:id/kyc', async (c) => {
     typeof body.emailVerified === 'boolean' ? (body.emailVerified ? 1 : 0) : null,
     body.emailVerified ? 1 : 0,
     body.trustWalletAddress?.trim() || null,
+    // QA-010 / QA009-TONSQL: an admin-assigned address must carry its canonical identity key too, or the
+    // shared-wallet fraud predicate would read a key that no longer belongs to the text next to it.
+    body.trustWalletAddress?.trim() ? walletIdentityKeyForSlot('evm', body.trustWalletAddress.trim()) : null,
     typeof body.trustWalletVerified === 'boolean' ? (body.trustWalletVerified ? 1 : 0) : null,
     uid
   ).run();

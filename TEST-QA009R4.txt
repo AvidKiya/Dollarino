@@ -1,0 +1,290 @@
+Dollarino V11.7.5 / QA-009 round 4 — full unit + integration test gate
+generated: 2026-12-01T16:26:47Z (UTC)
+command: npm test --workspace=packages/core && npm test --workspace=apps/web && npm test --workspace=apps/worker --maxWorkers=1
+note: ANSI colour codes stripped for readability; content is verbatim otherwise. No other process was running during this pass.
+--------------------------------------------------------------------------------
+
+
+> @dollarino/core@1.0.0 test
+> vitest run
+
+
+ RUN  v4.1.12 /home/user/Dollarino/packages/core
+
+ ✓ src/__tests__/pt10-pt11-backtester-fills.test.ts (10 tests) 11ms
+ ✓ src/__tests__/core.test.ts (20 tests) 1062ms
+     ✓ compiles and runs all SAMPLE_CUSTOM_STRATEGIES cleanly with chart plots and signals  670ms
+
+ Test Files  2 passed (2)
+      Tests  30 passed (30)
+   Start at  16:26:47
+   Duration  1.70s (transform 834ms, setup 0ms, import 993ms, tests 1.07s, environment 0ms)
+
+
+> @dollarino/web@1.0.0 test
+> vitest run
+
+
+ RUN  v4.1.12 /home/user/Dollarino/apps/web
+
+ ✓ src/__tests__/qa003-web-logic.test.ts (3 tests) 6ms
+ ✓ src/__tests__/qa004-d16-d19-react.test.tsx (5 tests) 893ms
+
+ Test Files  2 passed (2)
+      Tests  8 passed (8)
+   Start at  16:26:49
+   Duration  3.40s (transform 693ms, setup 0ms, import 1.12s, tests 899ms, environment 919ms)
+
+
+> @dollarino/worker@1.0.0 test
+> vitest run
+
+
+ RUN  v4.1.12 /home/user/Dollarino/apps/worker
+
+ ✓ src/__tests__/v115-upgrade.test.ts (3 tests) 14434ms
+     ✓ eliminates 402 subscription locks and provides lightweight ?lite=1 dashboard fast path  4946ms
+     ✓ controls signal publishing independently between Telegram channels and Bot Users with instant cache invalidation  1104ms
+     ✓ enforces strict Owner-only guards for D1 database management, fee credits, backup, restore, and wipe  4210ms
+ ✓ src/__tests__/telegram-bot.test.ts (15 tests) 18646ms
+     ✓ enforces pre-auth phone KYC gate, rejects third-party contacts, unlocks menus after own-contact verification, and issues web magic login  546ms
+     ✓ links web account via /start LINK-CODE after phone KYC and configures KCEX + Trade Quantities  393ms
+     ✓ supports Simple/Pro UI mode, 4-step Wizard, Trust Wallet address registration & DexScreener live search via Telegram  790ms
+     ✓ supports Subscription TRC20 invoice, TXID verify, Super Admin 944021185 panel, CSV/JSON reports & admin permissions  871ms
+     ✓ enforces paid-only gating, collapsible colored inline menus, My AI training, and unified Online Support  761ms
+     ✓ verifies HTTP Worker APIs for Extension Key Auth, UI Preferences, DexScreener AI/Trades, Trust Wallet & Admin Overview  4401ms
+     ✓ renders RTL watermarked Profit & Signal Closed PNG cards, handles channel signals, copy-trader confirmation & anti-scam policy  2612ms
+     ✓ supports v9.5 Telegram avatar proxy, instant AI scan-now fallback, price alerts CRUD, and AI->Human support escalation  617ms
+     ✓ handles /wizard, /myai, Trust Wallet DApp keyboard button, web_auth__REF_ deep-link, and escapes AWAIT_SUPPORT_MSG cleanly on menu button taps  347ms
+     ✓ v9.8: sends dual Mini App + Google PWA install buttons with reusable tg_login token, connects TON/Bitunix/optional-KCEX, and discovers multi-chain DEX pairs  370ms
+     ✓ v9.8.1: delivers always-on 24/7 AI signals even when all users have bot STOPPED, plus AI analysis, news, alert, and platform promos to channel & bot  428ms
+     ✓ v9.9: supports Dedicated Multi-Model AI Chat, Chart Image Vision & Setup Extraction in Web API and Telegram Bot + Creator Avid Kiya attribution  903ms
+     ✓ enforces strict single-engine mutual exclusion and 15m/30m radar & news cadence  1285ms
+ ✓ src/__tests__/v1195-live-verification-and-auth.test.ts (4 tests) 11811ms
+     ✓ 1. Blocks disposable emails, creates unverified user in free Demo mode, and locks ALL LIVE trading routes until verified  2082ms
+     ✓ 2. Verifies 6-digit Email OTP via Resend mock, unlocks LIVE trading, and supports Email OTP Password Reset  694ms
+     ✓ 3. Prevents unverified wallet hijacking, enforces Telegram phone-KYC + anti-Sybil free-trade check, and masks Admin email secrets  1036ms
+     ✓ 4. Non-admin real user end-to-end: signup -> login -> link code -> non-admin Telegram Bot menu, phone KYC & strict admin denial  3889ms
+ ✓ src/__tests__/v11-upgrade.test.ts (9 tests) 10581ms
+     ✓ persists Risk Terms Acceptance, allows customizable $50-$10M Paper Wallet, and isolates Copy Follow from multi-engine execution  1105ms
+     ✓ grants 3 free profitable LIVE trades (0%), charges 3% thereafter, and keeps open LIVE trades manageable even when locked  1223ms
+     ✓ restricts TradingView Webhooks & signal broadcast channels strictly to Admins/Owner while allowing PM personal bots for regular users  382ms
+     ✓ runs Central Treasury Bank Wallet (BIP39 Mnemonic Vault, Trust Wallet Connect, $10+ deposits & Admin approval)  801ms
+     ✓ discovers New Listings & Booming Meme Coins via LISTING_SNIPER and deduplicates events over 24h  748ms
+     ✓ parses live ArzDigital & AlanChand Persian-numeral USDT/IRT pages and computes dynamic capital-capped settings  366ms
+     ✓ V11.3 strictly isolates PAPER vs LIVE wallet balances, trades, stats, and rejects unready LIVE bot start  907ms
+     ✓ V11.4 enforces strict pre-trade onboarding gate (mode + risk terms), full sniper workbench settings, and ArzDigital Tether rate priority  871ms
+ ✓ src/__tests__/security-referral.test.ts (5 tests) 11116ms
+     ✓ blocks direct web email signup by default, verifies Telegram Login Widget, and lets user edit profile while locking verified phone  909ms
+     ✓ prevents self-referral IP farming, blocks $0 gift commission unlock, and processes legitimate tiered payout + refund  4018ms
+     ✓ does not burn calls_today on non-LLM resolution, auto-repairs hilinkup "deep" model, and reports AI_DAILY_CAP_REACHED cleanly  380ms
+     ✓ never returns fake price 100, isolates PAPER/LIVE daily loss, and activates auto-trading with 1 click in Telegram  1431ms
+ ✓ src/__tests__/v10-upgrade.test.ts (9 tests) 9613ms
+     ✓ charges 0% on PAPER & LIVE losses and records exact 5% server fee strictly on LIVE profit  863ms
+     ✓ enforces $10 USD minimum live Trust Wallet balance while keeping $10,000 Demo Simulator free  446ms
+     ✓ enforces 5% profit-fee grace limit, late penalty, LIVE lock & prepaid credit auto-deduct  1401ms
+     ✓ supports fresh owner bootstrap, real chronological dashboard equityCurve, Hyperliquid agent routing, and production readiness checks  767ms
+     ✓ V10.2 enforces non-withdrawable referral fee-credits gated by unique wallet, >=$10 balance, and real LIVE trading  1254ms
+     ✓ V10.4 serves pre-signup founder transparency profile and allows owner identity & photo updates via admin API  339ms
+ ✓ src/__tests__/v1191-overhaul.test.ts (6 tests) 8025ms
+     ✓ 2. Normalizes DEX chains consistently and enforces Sniper defaults (70/$15k/5) and non-admin cap (25)  1574ms
+     ✓ 3. Executes Copy Trade PAPER_SIMULATOR open/close with paper_balance & wallet_ledger updates  315ms
+     ✓ 4. Enforces Site Maintenance Lock (503 for users, open for Admin), User Popups Ack, Trust Playbook & Admin 3% Fee Report  895ms
+     ✓ 6. Telegram Bot V11.9.1 Simple Mode Site-Parity Dashboard, Mode/Demo Controls, 5-Bucket Positions & Multi-Browser Extensions  569ms
+stderr | src/__tests__/v116-dapp-upgrade.test.ts > V11.6 Trust Wallet DApp Integration, ECDSA Verification & Live 24/7 Execution > supports Web3 EIP-191 signup/login, complete-profile, username/email login, TOTP 2FA challenge, and masks google_client_secret in admin overview
+[auth] 401 invalid jwt
+
+ ✓ src/__tests__/v116-dapp-upgrade.test.ts (8 tests) 10973ms
+     ✓ verifies ECDSA ecrecover personal_sign, rejects mismatched signatures & blocks nonce replay  925ms
+     ✓ strips placeholder receiver wallet addresses in Trust Wallet status and dedupes exchange markets cleanly  368ms
+     ✓ registers 1-click Hyperliquid ApproveAgent via /api/dex/perp-approve-agent and builds live EVM & Solana swaps  540ms
+     ✓ executes real on-chain Copy-Vault swap in Listing Sniper when LIVE + AUTO and funded  607ms
+     ✓ rejects LIVE LIMIT manual order without Agent Key/Exchange instead of using paper_balance, while allowing PAPER LIMIT  1485ms
+     ✓ removes default copy-traders, issues banking invoices, restores paper_balance on DEX/sniper close, and closes perp orders  780ms
+     ✓ supports Web3 EIP-191 signup/login, complete-profile, username/email login, TOTP 2FA challenge, and masks google_client_secret in admin overview  1317ms
+     ✓ settles debt first and credits overflow to fee_prepaid_credit_usd, cancels PENDING_SIGN DEX trades, and batch-closes all 4 position sources  864ms
+ ✓ src/__tests__/wave4-polish.test.ts (5 tests) 10301ms
+     ✓ serves animated promo banners publicly and supports full Admin banner CRUD & placement filtering  335ms
+     ✓ provides live Hyperliquid/Jupiter/GMX/dYdX markets, Agent Wallet encrypted connect, Perp orders & live positions  1243ms
+     ✓ converts natural ideas to Pine/Python strategies, exposes last_ai_reason, and alerts Telegram on Copy-Vault key export  4312ms
+ ✓ src/__tests__/qa007-c01-order-error-contract.test.ts (9 tests) 9845ms
+     ✓ the matrix: preview + manual x MARKET + LIMIT all answer with the same contract  3275ms
+     ✓ valid values are still accepted: marginMode is normalized (case/whitespace), not merely rejected  554ms
+     ✓ an omitted or blank marginMode falls back to the user default instead of failing  493ms
+     ✓ every refusal carries a Persian sentence the UI can show as-is  551ms
+     ✓ the refusal is JSON with a 4xx status — never a bare 500 or an HTML error page  348ms
+ ✓ src/__tests__/v1172-release.test.ts (5 tests) 8484ms
+     ✓ 1. Admin/Owner account delete resets all data/balances/wallets to 0 while preserving account, credentials & admin role  2303ms
+     ✓ 2. Admin/Owner accounts have zero fees, zero rate limits, and bypass $10 live minimum  804ms
+     ✓ 3. Automatically assigns Owner/Admin referral code when signing up without referral code (Telegram + Providers + Helper)  599ms
+ ✓ src/__tests__/pt07-strategy-validation-lifecycle.test.ts (18 tests) 10972ms
+     ✓ a validated strategy activates, becomes ACTIVE, and arms the STRATEGY engine  502ms
+     ✓ editing validated code resets the verdict to DRAFT, disarms the account, and reports STRATEGY_CODE_CHANGED  709ms
+     ✓ the bulk engine selector refuses STRATEGY while the referenced custom strategy is unvalidated  324ms
+     ✓ concurrent validate + activate converge on exactly one ACTIVE verdict bound to the stored code hash  583ms
+     ✓ deleting a strategy clears the account key and leaves no ACTIVE verdict behind  410ms
+     ✓ QA-007 repro: re-saving the SAME text as `visual` invalidates the Pine verdict and disarms it  477ms
+     ✓ the reverse flip (visual row re-declared as pine) is equally stale, and python is its own identity  394ms
+     ✓ changing the effective timeframe with identical code+language invalidates (TIMEFRAME, not CODE)  308ms
+     ✓ a validator upgrade invalidates every stored verdict (VALIDATOR_VERSION outranks LANGUAGE/TIMEFRAME/CODE)  512ms
+     ✓ a name/description-only edit does NOT invalidate — the semantic identity is untouched  492ms
+     ✓ unit: invalidateStrategyOnSemanticChange is a no-op when nothing semantic moved  330ms
+ ✓ src/__tests__/section9-telegram-admin.test.ts (3 tests) 8265ms
+     ✓ enforces granular hasPerm in Telegram admin-menu, blocks self-block, secures atomic tx_approve, and neutralizes CSV formula injection  1234ms
+     ✓ prevents Telegram cross-user signal/copy-trade hijacking, double-spend wallet payment, gift-code race, and unverified LIVE starts  738ms
+     ✓ enforces owner-only RBAC on infra/treasury/DB routes, returns overview serverFees contract, handles atomic order/fee review, and preserves data integrity on restore/wipe/delete  1810ms
+ ✓ src/__tests__/qa002-fixes-verification.test.ts (4 tests) 9346ms
+     ✓ D02 & D05: Validates MARKET/LIMIT SL, TP, leverage bounds & provides side-effect-free /orders/preview  1582ms
+     ✓ D04: Reconciles PAPER round-trip open -> TP1 partial -> final close without losing dust margin  634ms
+     ✓ QA-002 D01/D02/D15/D17/D20/FTU-03: enforces strict bootstrap-owner, manual/limit validation, sanitized OHLC candles, Persian My-AI parsing & JSON body guards  2701ms
+ ✓ src/__tests__/v1194-overhaul.test.ts (6 tests) 8820ms
+     ✓ 1. Reflects entry fees in trades.realized_pnl immediately, reconciles equity, and handles SPOT optional SL/TP cleanly  661ms
+     ✓ 2. Charges 3% LIVE profit-share fee on manual close and batch close past free tier  881ms
+     ✓ 5. Enforces Admin security guards (RBAC wallet, settings blocklist, redacted restore protection, atomic fee decision, GET /users)  2032ms
+     ✓ 6. Persists public live-proof snapshot in runtime_snapshots and keeps ensureUserCopyVault race-safe  644ms
+ ✓ src/__tests__/pt01-global-budget-cap.test.ts (3 tests) 9642ms
+     ✓ PT-01 core reproduction: global bot_budget_usd=10 never allows Copy Trade orderSize=20 to lock > $10  1414ms
+     ✓ PT-01 cross-engine all-five & concurrency: copy + sniper + AI/manual/LIMIT never breach global cap and release cleanly on cancel/close  2361ms
+     ✓ PT-01 pending LIMIT reservation + idempotency + single-release lock across engines  1471ms
+ ✓ src/__tests__/d1-read-optimization.test.ts (4 tests) 7482ms
+     ✓ 3. Eliminates repeat D1 queries via getBatchSystemSettings, resolveTelegramBotToken, live-ticks?poll=1 & dashboard?lite=1 caches  902ms
+ ✓ src/__tests__/section2-promode-actions-and-popups.test.ts (3 tests) 6112ms
+     ✓ 1. PATCH /positions/:id/tpsl validates direction ordering, permits breakeven SL, clears TP2/TP3 when null, and invalidates cache  474ms
+     ✓ 2. POST /bot/stop (settleOpen: true) & POST /bot/kill-switch settle CEX, DEX, Copy V2, Perp & pending orders atomically  819ms
+     ✓ 3. Popups appear on /dashboard, disappear immediately after POST /popups/:id/ack, and notifications clear on read  680ms
+ ✓ src/__tests__/section10-security-and-surfaces.test.ts (4 tests) 8473ms
+     ✓ adds strict security headers and no-store cache protection on private API responses  4045ms
+ ✓ src/__tests__/qa004-d19-lock.test.ts (4 tests) 9038ms
+     ✓ rejects single-field tampering across tp2, tp3, tp1, stopLoss, price, leverage, mode, marketType, margin, fees, and scannerVersion (even with executeNow=false)  1923ms
+     ✓ rejects account/config drift (margin_pct, market_type, paper_balance) between review and execute with 409 and creates zero trades  483ms
+     ✓ requires explicit staleConsentAccepted=true for stale signals and still blocks invalidated SL even with consent  805ms
+     ✓ DEV-007 D19: binds previewVersion, feeRate, maxSlippagePct, and per-review staleConsentReviewId into lock contract  1499ms
+ ✓ src/__tests__/qa003-fixes.test.ts (5 tests) 8150ms
+     ✓ D01: blocks /api/admin/* without TOTP, blocks admin /2fa/disable, allows regular user /2fa/disable  493ms
+     ✓ D17: handles spaceless Persian MyAI input & surfaces riskWarnings in /api/my-ai/chat  539ms
+     ✓ D23: computes true cashflow-adjusted paper ROI after wallet reset and balance changes  1073ms
+     ✓ D22: exposes transparent platform (0%) vs simulated exchange (0.05%/side) fees in preview and closedTrades  499ms
+     ✓ D19: scanner emits setup metadata/hash and execute rejects mismatched, SL-invalidated, or unconfirmed stale setups  999ms
+ ✓ src/__tests__/pt05-myai-unified-readiness.test.ts (8 tests) 7346ms
+     ✓ refuses MY_AI on the bulk engine selector with the SAME code as /my-ai/activate, and never arms the flag  463ms
+     ✓ reports MY_AI_NEEDS_CLARIFICATION with the stored clarifying question on every surface  309ms
+     ✓ arms a TRAINED agent on every surface and keeps the stored flag, engine list and strategy_key in agreement  370ms
+     ✓ reset clears the stored intent and returns the untrained readiness verdict  352ms
+ ✓ src/__tests__/v117-overhaul.test.ts (5 tests) 9596ms
+     ✓ issues unified Profit Cards across PERP + DEX + COPY, all 8 periods (incl. 3M/6M/TRADE), renders PNGs in 16:9 & 9:16, and supports Admin Revoke & Bot Monitor  1818ms
+     ✓ exposes 3M/6M/Single-Trade & 9:16 Story cards and granular notification/currency settings in Telegram Bot  1973ms
+     ✓ supports Google OAuth Admin configuration + health check, 5m Sniper Pro filters & Pine v5 primitives API  576ms
+     ✓ V11.7.1: bot/start persists default engine from empty active_engines_json, builds Solana Vault Fund TX, and computes % TP/SL  372ms
+ ✓ src/__tests__/section8-services-pricing-auth.test.ts (3 tests) 6782ms
+     ✓ supports WALLET fee-credit gift codes (debt-first + prepaid credit without wallet inflation) and atomic usage limit  461ms
+     ✓ syncs /server-fees/prepay receiver, prevents treasury vs fee-ledger double-credit, preserves open LIVE bots on REJECT/LOCK, and blocks PAPER_SIMULATOR referral unlock  1453ms
+     ✓ hardens /register has_custom_password, /profile username 409 & password checks, /upgrade-demo disposable email, and full /account deletion cleanup  876ms
+ ✓ src/__tests__/qa007-pt05-sticky-off.test.ts (9 tests) 8259ms
+     ✓ QA-007 step-for-step: train -> explicit off -> GET twice -> refresh -> dashboard: still OFF  998ms
+     ✓ re-arming needs an explicit action — a read can never do it  809ms
+     ✓ fail-closed: an armed-but-untrained row is DISARMED by a read (repair only ever removes risk)  402ms
+     ✓ reset leaves it off, and reads keep it off  905ms
+     ✓ the engine selector arms and disarms consistently, and a read never undoes the disarming  374ms
+ ✓ src/__tests__/pt12-pt13-order-schema-sniper-config.test.ts (11 tests) 7504ms
+     ✓ PT-12: LONG with TP2<TP1 and its SHORT mirror are refused before queueing  345ms
+     ✓ PT-12: zero / negative / NaN prices are refused with field-level violations, no reservation left behind  326ms
+     ✓ PT-12 queue→fill: a legacy row (schema_version NULL) is re-validated with the SAME schema and still fills when healthy  433ms
+     ✓ PT-12 queue→fill: a healthy touch still fills and opens the trade (gate does not over-block)  451ms
+     ✓ PT-12: TP/SL edits on an open position reuse the schema (SL may trail to break-even, but never cross TP1)  530ms
+     ✓ PT-13: single invalid fields are refused individually; a valid payload stores exact values  300ms
+ ✓ src/__tests__/pt03-myai-direction-and-guard.test.ts (5 tests) 7649ms
+     ✓ PT-03 core reproduction: parses "فقط معاملات لانگ روی BTC تایم فریم 1h حد ضرر 2 درصد حد سود 4 درصد اهرم 3" as LONG_ONLY  521ms
+     ✓ PT-03 handles Arabic Yeh/Kaf, ZWNJ, Persian synonyms, English short-only, negation & contradictory inputs  699ms
+     ✓ PT-03 enforces directionMode as a hard guard at compiler/evaluator and order execution levels  685ms
+     ✓ PT-03 blocks ambiguous activation across API, execution & Telegram and syncs direction upon clarification  1324ms
+ ✓ src/__tests__/section1-demo-accounting-and-engines.test.ts (5 tests) 6972ms
+     ✓ 1. Serializes concurrent PAPER trade entries, prevents slot-cap burst & preserves paper_balance + margin_used === $10,000  1149ms
+     ✓ 2. Exposes myAiTrained=false on dashboard and blocks untrained MY_AI from opening trades in Bot DO  597ms
+     ✓ 3. Queues autonomous entries as PENDING_CONFIRM in MANUAL_CONFIRM mode and executes once via POST /signals/:id/confirm  766ms
+     ✓ 5. Returns liveAccounting on /live-ticks with 0 repeat D1 reads, reflects locked equity in recommended-preview, and resets open paper positions on closeOpenPaper  425ms
+ ✓ src/__tests__/trust-wallet-redesign.test.ts (5 tests) 6531ms
+     ✓ toggles Manual Approval vs 24/7 Full Auto-Trade cleanly and reports wallet permissions  1302ms
+     ✓ requires connected Trust Wallet / Perp Agent before launching LIVE bot mode  383ms
+     ✓ generates direct Trust Wallet DApp handoff auto-login links and saves all 4 chain addresses atomically  660ms
+ ✓ src/__tests__/section7-portfolio-cards-reports.test.ts (3 tests) 7175ms
+     ✓ merges all 5 engines in /dashboard charts & profitFactor without double-counting smartCopy partial pnl_usd in unrealized_pnl_usd  506ms
+     ✓ prevents PAPER DEX/Copy leakage into LIVE profit cards, includes closed PERP in LIVE cards, verifies signatures/revocation, and enforces 3% fee after 3 free LIVE wins  2319ms
+ ✓ src/__tests__/section6-copy-smart-vault.test.ts (3 tests) 6891ms
+     ✓ handles CLOSE_50 + CLOSE in PAPER_SIMULATOR without losing partial margin/PnL or drifting multi-position rule margin, and blocks concurrent double close  2080ms
+     ✓ guards CONFIRM & DISMISS against double-execution/double-margin-release and enforces LIVE onboarding/verification gates  357ms
+     ✓ does not trigger false break-even/trailing stop when 0, reconciles after rule deletion via LEFT JOIN, and handles site-trader confirm-publish  322ms
+ ✓ src/__tests__/v116-overhaul.test.ts (2 tests) 5934ms
+     ✓ returns quantitative AI verdict, executes PAPER direct-buy with Sniper settings & restores balance  1608ms
+ ✓ src/__tests__/clean-admin-bootstrap.test.ts (3 tests) 7066ms
+     ✓ 1. Ships clean-slate secrets/handles while keeping standard public auth toggles enabled & Wallet EIP-191 working  559ms
+     ✓ 3. Ships zero default admin credentials (D01), supports atomic one-time bootstrap token + TOTP + password/JWT security (D03, D11)  1778ms
+ ✓ src/__tests__/section3-terminal-markets.test.ts (3 tests) 6609ms
+     ✓ 1. LIMIT orders validate price & SL/TP direction, never fall through to MARKET, wake DO, and preserve market_type + margin_pct on fill  1185ms
+     ✓ 2. POST /positions/:id/partial-close executes fractional close (50%), credits paper balance + ledger, then closes remainder cleanly  537ms
+     ✓ 3. SPOT SHORT rejected, pending order DELETE cancels PENDING cleanly, Market Overview & Alerts & USDT-IRT rate work  384ms
+ ✓ src/__tests__/security-hardening-audit.test.ts (7 tests) 6166ms
+     ✓ prevents vault/export-keys password bypass, restricts extension keys from sensitive routes, and verifies passwords properly  705ms
+     ✓ prevents concurrent position double-close credit duplication and atomic gift-code race  791ms
+ ✓ src/__tests__/pt04-myai-percent-vs-atr.test.ts (4 tests) 5885ms
+     ✓ PT-04 preserves exact 2% SL under entry gaps in both backtester and live execution order placement  521ms
+     ✓ PT-04 supports PERCENT vs ATR mode switching, rejects bad TP splits, reports ATR distance honestly, and syncs bot_configs  698ms
+ ✓ src/__tests__/pt02-sniper-candidate-validation.test.ts (4 tests) 6187ms
+     ✓ PT-02 rejects chain/address mismatches, unverified quotes, unknown safety, honeypot/high tax & client tampering  392ms
+     ✓ PT-02 scan-now issues candidateId with provenance/TTL; stale quote & tampering fail, valid candidateId executes in PAPER & LIVE  1019ms
+     ✓ PT-02 enforces sniper_networks_json and re-verifies sniper signal confirmation server-side  356ms
+ ✓ src/__tests__/section5-dex-sniper-trust.test.ts (3 tests) 6111ms
+     ✓ 1. reconciles Perp DEX TP/SL atomically once, records exit_price/pnl_usd/closed_at & LIVE server fee  755ms
+     ✓ 2. handles PAPER mode atomically in /trustwallet/dex-trades, aligns ?mode= filter, & guards /confirm  383ms
+     ✓ 3. enforces LIVE gates on /trustwallet/dex-trades & sniper, sets peak_price_usd, and caps PENDING_SIGN spam  870ms
+ ✓ src/__tests__/section4-ai-myai-backtest.test.ts (4 tests) 5949ms
+     ✓ enforces untrained My AI guard, supports Persian chat training, backtesting, multi-engine activation & reset  924ms
+     ✓ supports AI assistant chat, model switching, BYOAI SSRF guard & CRUD, Chart AI normalization, and Pine Script backtest  444ms
+ ✓ src/__tests__/pine-v6-supercharts.test.ts (6 tests) 5939ms
+     ✓ compiles and runs all built-in Pine v5/v6 and Python sample templates cleanly  996ms
+     ✓ returns 1w candles & indicators from /api/trading/market/overview  376ms
+     ✓ evaluates Pine v6 script on 500 candles and returns polylines, logs, inputs & backtestSummary  302ms
+stderr | src/__tests__/arena-ai-upgrade.test.ts > Arena AI + DeepSeek Full Stack Upgrade Suite > fails over cleanly from Slot 1 to Arena AI in Dedicated Chat with live telemetry context + extracts setup
+[AI gateway failover] paie_38d28b70baf3ae885e192ca2 deepseek-chat upstream unavailable
+
+ ✓ src/__tests__/arena-ai-upgrade.test.ts (5 tests) 5495ms
+     ✓ configures DeepSeek + Arena AI via Admin Panel, discovers live models, and recovers 429 retries  905ms
+ ✓ src/__tests__/wave5-onchain-crypto.test.ts (5 tests) 5730ms
+     ✓ enforces 2FA Telegram PIN and executes direct EVM & Solana Copy-Vault withdrawals  1386ms
+ ✓ src/__tests__/official-ecosystem-171.test.ts (4 tests) 5963ms
+     ✓ 2. Strictly separates 01 Signals, 02 Results, 07 News, and Official Main Channel routing  694ms
+     ✓ 3. Dispatches private 04 Logs, 05 Database (report + JSON backup), and 06 Transactions events & Admin APIs  433ms
+     ✓ 4. Telegram Admin Menu (adm:channel, adm:chan_db_report, adm:chan_tx_digest) & my_chat_member auto-bind work cleanly  304ms
+ ✓ src/__tests__/v105-upgrade.test.ts (5 tests) 5909ms
+     ✓ stores encrypted Telegram Bot Token in D1, configures webhook, masks secrets in /overview, and resolves D1 token before Env  536ms
+     ✓ discovers profitable site traders automatically, promotes in 1 click, and auto-publishes into /api/public/copy-traders  460ms
+ ✓ src/__tests__/v119-overhaul.test.ts (5 tests) 5762ms
+     ✓ starts fresh users with all trading engines OFF by default and rejects empty activeEngines on /bot/start  487ms
+     ✓ returns Trust Wallet aligned markets, paginated Trust Wallet /scanner batches, and Trust Wallet portfolio summary  335ms
+stderr | src/__tests__/qa009-section6-custom-wallet-contract.test.ts > QA-009 §6 over real HTTP — refusal, persistence and provenance > the endpoint is not public: no token, no wallet added
+[auth] 401 missing token { hasCustom: false, hasAuth: false, hasCookie: false }
+
+ ✓ src/__tests__/qa009-section6-custom-wallet-contract.test.ts (10 tests) 5007ms
+     ✓ each of QA's seven evidence fields returns 400 EVIDENCE_FIELDS_NOT_SETTABLE and persists nothing  480ms
+ ✓ src/__tests__/v1193-live-auth-chart-fixes.test.ts (4 tests) 5173ms
+     ✓ 2. Maps 1000PEPEUSDT -> kPEPE on Hyperliquid and closes LIVE perp order with signed r:true reduce-only  391ms
+     ✓ 3. Ratchets dex_trades stop_loss_usd via sniper_trailing_enabled and closes on trailing pull-back  372ms
+ ✓ src/__tests__/mobile-android-push.test.ts (2 tests) 4857ms
+     ✓ registers Android device, mirrors trade/TP/Telegram alerts into mobile inbox + FCM, and supports feed/ack/test  357ms
+ ✓ src/__tests__/pt06-klines-data-quality.test.ts (8 tests) 4529ms
+ ✓ src/__tests__/smart-copy-v2.test.ts (4 tests) 877ms
+stderr | src/__tests__/deploy-parity.test.ts > Deploy parity: UI version == Worker version (no stale-Worker 404s) > keeps onboarding route available for the risk-terms flow that broke in production
+[auth] 401 missing token { hasCustom: false, hasAuth: false, hasCookie: false }
+
+ ✓ src/__tests__/deploy-parity.test.ts (4 tests) 648ms
+ ✓ src/__tests__/qa008-pt08-evidence-roots.test.ts (40 tests) 96ms
+ ✓ src/__tests__/qa009-wallet-identity-sweep.test.ts (21 tests) 4626ms
+ ✓ src/__tests__/qa009-pt08-wallet-identity.test.ts (30 tests) 46ms
+ ✓ src/__tests__/qa007-pt08-evidence-honesty.test.ts (27 tests) 49ms
+ ✓ src/__tests__/pt08-pt09-copy-simulation.test.ts (8 tests) 15ms
+
+ Test Files  56 passed (56)
+      Tests  407 passed (407)
+   Start at  16:26:53
+   Duration  232.81s (transform 5.47s, setup 0ms, import 60.91s, tests 395.46s, environment 6ms)
+
+TEST_GATE_EXIT=0

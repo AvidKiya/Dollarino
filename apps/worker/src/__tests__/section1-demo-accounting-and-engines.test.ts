@@ -268,7 +268,9 @@ describe('Section 1 Regression Suite: Atomic Demo Accounting, MY_AI Guard, MANUA
     const env = makeEnv(rawDb);
     const token = await signJwt({ sub: uid, username: 'sec1_myai', role: 'user' }, env.SESSION_JWT_SECRET);
 
-    // Toggle MY_AI on via API (creates untrained user_ai_agents row with last_trained_at = NULL)
+    // PT-05: toggling MY_AI on for an UNTRAINED agent is now an explicit refusal on this surface
+    // too (same code as POST /api/my-ai/activate) — the old silent 200 armed a fake active state.
+    // The user's intent is still recorded so the UI can say "selected, not ready".
     const toggleRes = await worker.fetch(
       new Request('https://test.local/api/trading/engines/toggle', {
         method: 'POST',
@@ -277,7 +279,15 @@ describe('Section 1 Regression Suite: Atomic Demo Accounting, MY_AI Guard, MANUA
       }),
       env
     );
-    expect(toggleRes.status).toBe(200);
+    expect(toggleRes.status).toBe(400);
+    const toggleJson = (await toggleRes.json()) as { ok: boolean; code: string; blockedEngines: Array<{ engine: string; code: string }> };
+    expect(toggleJson.ok).toBe(false);
+    expect(toggleJson.code).toBe('MY_AI_UNTRAINED');
+    expect(toggleJson.blockedEngines.map((b) => b.engine)).toContain('MY_AI');
+    const intentCfg = await rawDb.prepare(`SELECT my_ai_requested, active_engines_json, strategy_key FROM bot_configs WHERE user_id = ?`).bind(uid).first<{ my_ai_requested: number | null; active_engines_json: string; strategy_key: string }>();
+    expect(Number(intentCfg?.my_ai_requested ?? 0)).toBe(1);
+    expect(JSON.parse(intentCfg?.active_engines_json || '[]')).not.toContain('MY_AI');
+    expect(intentCfg?.strategy_key).not.toBe('my_custom_ai');
 
     const dashRes = await worker.fetch(
       new Request('https://test.local/api/trading/dashboard', {

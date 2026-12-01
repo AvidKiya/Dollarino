@@ -21,6 +21,7 @@ import {
   SAMPLE_CUSTOM_STRATEGIES,
   selectClosedCandles,
   strategyOutputToDollarinoSignal,
+  type Candle,
   type CapitalPresetId,
   type CustomStrategyLanguage,
   type Direction,
@@ -62,6 +63,7 @@ import {
   type SniperCandidate,
   type SniperTargetType,
 } from '../engine/listing-sniper.js';
+import { compositeAssetKey } from '../dex/chain-address-identity.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import { resolveUserEntitlement } from './subscriptions.js';
 import {
@@ -74,7 +76,41 @@ import {
 } from '../engine/executor.js';
 import type { Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
-import { findMarketSpec, getExchangeMarkets, MAJOR_LIQUID_COINS, normalizeCanonicalSymbol, sanitizeCandlesOHLC } from '../exchanges/markets.js';
+import {
+  findMarketSpec,
+  getExchangeMarkets,
+  MAJOR_LIQUID_COINS,
+  normalizeCanonicalSymbol,
+  sanitizeCandlesOHLC,
+  sanitizeCandlesOHLCWithReport,
+  type CandleDataQuality,
+} from '../exchanges/markets.js';
+import type { IExchangeAdapter } from '../exchanges/base.js';
+import {
+  computeStrategyFingerprint,
+  hashStrategyCode,
+  invalidateStrategyOnSemanticChange,
+  markStrategyActiveStatus,
+  normalizeStrategyValidationStatus,
+  parseStrategyValidationReport,
+  resolveStrategyStaleReason,
+  resolveStrategyValidationGate,
+  staleReasonToCode,
+  STRATEGY_VALIDATOR_VERSION,
+  validateAndPersistStrategy,
+  type UserStrategyValidationRow,
+} from '../engine/strategy-validation.js';
+import {
+  buildOrderSchemaViolation,
+  ORDER_PARSE_REASON_FA,
+  ORDER_SCHEMA_VERSION,
+  revalidatePendingOrderAtFill,
+  resolveSymbolTradability,
+  validateOrderGeometry,
+  type OrderSchemaCode,
+  type OrderSchemaField,
+  type OrderSchemaViolation,
+} from '../engine/order-schema.js';
 import { TRUST_WALLET_ASSET_MAP } from '../services/trustwallet-universe.js';
 import { publishProfitCardToTelegram, publishSignalClosedCard, publishSystemLogEvent } from '../telegram/publisher.js';
 import { fetchIranUsdtRate } from '../exchanges/iran-rate.js';
@@ -101,9 +137,53 @@ import { DOLLARINO_VERSION } from '../version.js';
 import type { ExchangeProviderId } from '@dollarino/core';
 
 const PAPER_EXCHANGE_EXEC_FEE_RATE = 0.0005; // 0.05% per side (0.10% roundtrip) simulated exchange fee; Dollarino platform fee = 0%
+const PAPER_EXCHANGE_FEE_RATE_PCT_PER_SIDE = 0.05;
+const DEFAULT_MAX_SLIPPAGE_PCT = 1.5; // Default enforced max market price drift (%) between review and live execution
 
 function round4(n: number): number {
   return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
+}
+
+function normalizeMaxSlippagePct(v?: number | null): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_SLIPPAGE_PCT;
+  return round4(Math.max(0.1, Math.min(5, n)));
+}
+
+async function resolveOrderFeeRateContract(
+  db: D1Database,
+  userId: string,
+  mode: 'PAPER' | 'LIVE'
+): Promise<{
+  serviceFeeRatePct: number;
+  exchangeFeeRatePctPerSide: number;
+  exchangeFeeRoundtripPct: number;
+}> {
+  const exchangeFeeRatePctPerSide = PAPER_EXCHANGE_FEE_RATE_PCT_PER_SIDE;
+  const exchangeFeeRoundtripPct = round4(exchangeFeeRatePctPerSide * 2);
+  if (mode !== 'LIVE') {
+    return {
+      serviceFeeRatePct: 0,
+      exchangeFeeRatePctPerSide,
+      exchangeFeeRoundtripPct,
+    };
+  }
+  try {
+    const summary = await getUserServerFeeSummary(db, userId);
+    const activeServicePct =
+      summary.feeExempt || summary.freeTradesRemaining > 0 ? 0 : Number(summary.feePct ?? 3);
+    return {
+      serviceFeeRatePct: round4(Math.max(0, activeServicePct)),
+      exchangeFeeRatePctPerSide,
+      exchangeFeeRoundtripPct,
+    };
+  } catch {
+    return {
+      serviceFeeRatePct: 0,
+      exchangeFeeRatePctPerSide,
+      exchangeFeeRoundtripPct,
+    };
+  }
 }
 
 function buildClosedTradeFeeBreakdown(row: {
@@ -149,6 +229,10 @@ async function computeLockedSetupHash(
     marginPct?: number | null;
     marginUsd?: number | null;
     estimatedFeesUsd?: number | null;
+    serviceFeeRatePct?: number | null;
+    exchangeFeeRatePctPerSide?: number | null;
+    maxSlippagePct?: number | null;
+    previewVersion?: string | null;
     scannerVersion?: string | null;
   },
   setupTimestamp?: number | null
@@ -177,6 +261,10 @@ async function computeLockedSetupHash(
     normNum(sig.marginPct),
     normNum(sig.marginUsd),
     normNum(sig.estimatedFeesUsd),
+    normNum(sig.serviceFeeRatePct),
+    normNum(sig.exchangeFeeRatePctPerSide),
+    normNum(sig.maxSlippagePct),
+    String(sig.previewVersion ?? ''),
     String(sig.scannerVersion ?? ''),
   ].join('|');
   return (await sha256Hex(raw)).slice(0, 24);
@@ -495,21 +583,29 @@ async function buildLivePositionsSnapshot(
   });
 
   // 2) Live DEX / Sniper token pool quotes (shared by dexTrades and smartCopyPositions)
+  // QA-010 / QA009-ASSET (in-memory variant): the shared DEX quote map was keyed on the raw
+  // `chain_id:token_address` string, so two Solana mints differing only in case shared one quote and one
+  // fetch slot, and the exported record below was lowercased on top of that. Keys are composite
+  // (canonical network + address canonicalised by that network's alphabet) on BOTH the write and the
+  // read side, so a price can never be attributed to a different asset.
+  const dexQuoteKey = (chainId: unknown, tokenAddress: unknown) =>
+    compositeAssetKey(chainId, tokenAddress) ??
+    `fallback:${String(chainId ?? '').trim()}:${String(tokenAddress ?? '').trim()}`;
   const dexPriceMap = new Map<string, number>();
   const uniqueDexTokens = new Map<string, { chainId: string; tokenAddress: string }>();
   for (const d of dexTradesRaw.results) {
     if (d.status === 'OPEN' || d.status === 'PENDING_SIGN') {
-      uniqueDexTokens.set(`${d.chain_id}:${d.token_address}`, { chainId: d.chain_id, tokenAddress: d.token_address });
+      uniqueDexTokens.set(dexQuoteKey(d.chain_id, d.token_address), { chainId: d.chain_id, tokenAddress: d.token_address });
     }
   }
   for (const cp of smartCopyRaw.results) {
     if (cp.status === 'OPEN' || cp.status === 'PENDING_TRUST_SIGN') {
-      uniqueDexTokens.set(`${cp.chain_id}:${cp.token_address}`, { chainId: cp.chain_id, tokenAddress: cp.token_address });
+      uniqueDexTokens.set(dexQuoteKey(cp.chain_id, cp.token_address), { chainId: cp.chain_id, tokenAddress: cp.token_address });
     }
   }
   await Promise.all(
     [...uniqueDexTokens.values()].slice(0, 8).map(async (item) => {
-      const k = `${item.chainId}:${item.tokenAddress}`;
+      const k = dexQuoteKey(item.chainId, item.tokenAddress);
       const hit = DEX_QUOTE_CACHE.get(k);
       if (hit && Date.now() - hit.ts < 5_000) {
         dexPriceMap.set(k, hit.price);
@@ -526,7 +622,7 @@ async function buildLivePositionsSnapshot(
   );
 
   const dexTrades = dexTradesRaw.results.map((d) => {
-    const livePx = dexPriceMap.get(`${d.chain_id}:${d.token_address}`) ?? d.entry_price_usd;
+    const livePx = dexPriceMap.get(dexQuoteKey(d.chain_id, d.token_address)) ?? d.entry_price_usd;
     const unrealizedPct = d.entry_price_usd > 0 ? ((livePx - d.entry_price_usd) / d.entry_price_usd) * 100 : 0;
     const unrealizedUsd = (d.amount_usd * unrealizedPct) / 100;
     const rowMode = isPaperDexTradeRow(d) ? 'PAPER' : 'LIVE';
@@ -550,7 +646,7 @@ async function buildLivePositionsSnapshot(
   // 3) Smart Copy V2 Positions
   const smartCopyPositions = smartCopyRaw.results.map((cp) => {
     const fallbackPx = Number(cp.current_price_usd || cp.entry_price_usd || 0);
-    const livePx = dexPriceMap.get(`${cp.chain_id}:${cp.token_address}`) ?? fallbackPx;
+    const livePx = dexPriceMap.get(dexQuoteKey(cp.chain_id, cp.token_address)) ?? fallbackPx;
     const entry = Math.max(1e-12, Number(cp.entry_price_usd || livePx));
     const rawPct = ((livePx - entry) / entry) * 100;
     const dirPct = cp.direction === 'SHORT' ? -rawPct : rawPct;
@@ -624,9 +720,11 @@ async function buildLivePositionsSnapshot(
   for (const [k, v] of perpPriceMap.entries()) {
     livePricesRecord[k] = v;
   }
+  // Exported with the composite keys intact: lowercasing them here was what merged distinct base58
+  // assets for `computeUnifiedPortfolioAccounting` below (QA-010 / QA009-ASSET).
   const dexPricesRecord: Record<string, number> = {};
   for (const [k, v] of dexPriceMap.entries()) {
-    dexPricesRecord[k.toLowerCase()] = v;
+    dexPricesRecord[k] = v;
   }
 
   return {
@@ -1617,6 +1715,23 @@ tradingRoutes.post('/accept-risk-terms', async (c) => {
   });
 });
 
+/** PT-05: compact readiness payload shared by every engine endpoint and the web UI. */
+function buildMyAiReadinessPayload(state: {
+  myAiTrained: boolean;
+  myAiReadyForTrading: boolean;
+  myAiBlockedCode: string | null;
+  myAiBlockedReasonFa: string | null;
+  myAiSelectedButNotReady: boolean;
+}) {
+  return {
+    isTrained: state.myAiTrained,
+    readyForTrading: state.myAiReadyForTrading,
+    blockedCode: state.myAiBlockedCode,
+    blockedReasonFa: state.myAiBlockedReasonFa,
+    selectedButNotReady: state.myAiSelectedButNotReady,
+  };
+}
+
 tradingRoutes.post('/engines', async (c) => {
   const user = c.get('user');
   const body = await c.req.json<{ engines?: unknown; strategyKey?: string; customStrategyId?: string | null }>().catch(() => ({} as Record<string, unknown>));
@@ -1627,7 +1742,26 @@ tradingRoutes.post('/engines', async (c) => {
     auditSource: 'multi_engine_selector',
   });
   invalidateLiveTicksCache(c.env.DB, user.id);
-  return c.json({ ok: true, activeEngine: state });
+
+  const blocked = state.blockedEngines ?? [];
+  const myAiReadiness = buildMyAiReadinessPayload(state);
+  // PT-05: asking for MY_AI alone while it is untrained is an explicit, explainable refusal —
+  // the same answer `POST /api/my-ai/activate` gives — never a silent 200 with a fake active state.
+  const askedOnlyMyAi = list.length > 0 && list.every((e) => e === 'MY_AI');
+  if (askedOnlyMyAi && blocked.length > 0) {
+    return c.json(
+      {
+        ok: false,
+        code: blocked[0]!.code,
+        error: blocked[0]!.reasonFa,
+        blockedEngines: blocked,
+        myAiReadiness,
+        activeEngine: state,
+      },
+      400
+    );
+  }
+  return c.json({ ok: true, activeEngine: state, blockedEngines: blocked, myAiReadiness });
 });
 
 tradingRoutes.post('/engines/toggle', async (c) => {
@@ -1640,7 +1774,16 @@ tradingRoutes.post('/engines/toggle', async (c) => {
     auditSource: 'engine_toggle',
   });
   invalidateLiveTicksCache(c.env.DB, user.id);
-  return c.json({ ok: true, activeEngine: state });
+
+  const blocked = state.blockedEngines ?? [];
+  const myAiReadiness = buildMyAiReadinessPayload(state);
+  if (eng === 'MY_AI' && Boolean(body.enabled) && blocked.length > 0) {
+    return c.json(
+      { ok: false, code: blocked[0]!.code, error: blocked[0]!.reasonFa, blockedEngines: blocked, myAiReadiness, activeEngine: state },
+      400
+    );
+  }
+  return c.json({ ok: true, activeEngine: state, blockedEngines: blocked, myAiReadiness });
 });
 
 tradingRoutes.post('/engines/guide-seen', async (c) => {
@@ -1673,6 +1816,57 @@ tradingRoutes.post('/engines/guide-seen', async (c) => {
 });
 
 const ALLOWED_SNIPER_CHAINS = new Set(['solana', 'bsc', 'base', 'ethereum', 'ton', 'arbitrum', 'polygon', 'sui', 'avalanche', 'optimism']);
+
+/**
+ * PT-13 — per-field validation for the Listing Sniper settings update.
+ *
+ * The reported defect: `POST /api/trading/sniper` with several invalid fields at once returned
+ * 500/INTERNAL_ERROR (a NaN reached the D1 bind) instead of an understandable refusal, and the
+ * report's acceptance demands: finite numbers, ranges, booleans and the chain enum validated
+ * BEFORE any write, per-field errors as 4xx, and the whole update atomic — after a refusal no
+ * setting may be half-applied.
+ *
+ * These helpers therefore never "fix" an invalid value: they record a field error and the route
+ * answers 422 with the full list, writing nothing. Omitted fields keep their previous value.
+ * Hard limits are unchanged — they are only enforced as refusals now, not as silent clamps.
+ */
+export interface SniperFieldError {
+  field: string;
+  code: 'NOT_FINITE' | 'OUT_OF_RANGE' | 'NOT_BOOLEAN' | 'NOT_ENUM' | 'NOT_ARRAY' | 'NETWORKS_UNSUPPORTED' | 'NOT_OBJECT';
+  messageFa: string;
+}
+
+function sniperNumberField(
+  field: string,
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  errors: SniperFieldError[],
+  opts?: { round?: boolean }
+): number {
+  if (raw === undefined || raw === null) return fallback;
+  const trimmed = typeof raw === 'string' ? raw.trim() : raw;
+  const num = typeof trimmed === 'number' ? trimmed : trimmed === '' ? Number.NaN : Number(trimmed);
+  if (!Number.isFinite(num)) {
+    errors.push({ field, code: 'NOT_FINITE', messageFa: `مقدار فیلد ${field} باید یک عدد معتبر باشد (مقدار دریافتی: ${String(raw)}).` });
+    return fallback;
+  }
+  if (num < min || num > max) {
+    errors.push({ field, code: 'OUT_OF_RANGE', messageFa: `مقدار فیلد ${field} باید بین ${min} تا ${max} باشد (مقدار دریافتی: ${num}).` });
+    return fallback;
+  }
+  return opts?.round ? Math.round(num) : num;
+}
+
+function sniperBooleanField(field: string, raw: unknown, fallback: boolean, errors: SniperFieldError[]): boolean {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  errors.push({ field, code: 'NOT_BOOLEAN', messageFa: `فیلد ${field} باید مقدار بولی (true/false) باشد (مقدار دریافتی: ${String(raw)}).` });
+  return fallback;
+}
 
 function parseSniperRow(cfg: Partial<UserBotConfigRow> | null) {
   let networks: string[] = ['solana', 'bsc', 'base'];
@@ -1793,41 +1987,98 @@ tradingRoutes.post('/sniper', async (c) => {
   const cur = await c.env.DB.prepare(`SELECT * FROM bot_configs WHERE user_id = ?`).bind(user.id).first<Partial<UserBotConfigRow>>().catch(() => null);
   const prev = parseSniperRow(cur);
 
-  const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : prev.enabled;
+  // PT-13: every field is validated first; any error aborts the whole update with 422 (atomic).
+  const fieldErrors: SniperFieldError[] = [];
+  const nextEnabled = sniperBooleanField('enabled', body.enabled, prev.enabled, fieldErrors);
   const nextTarget: SniperTargetType =
-    body.targetType === 'CEX_NEW_LISTING' || body.targetType === 'DEX_BOOM_MEME' || body.targetType === 'BOTH'
-      ? body.targetType
-      : prev.targetType;
-  const nextBudget = Math.max(5, Math.min(5000, Number(body.budgetUsd ?? prev.budgetUsd) || 25));
-  const rawSafety = body.minSafetyScore ?? body.minSafety ?? prev.minSafetyScore;
-  const nextSafety = Math.max(30, Math.min(98, Math.round(Number(rawSafety) || 70)));
-  const nextLiq = Math.max(1000, Math.min(10_000_000, Math.round(Number(body.minLiquidityUsd ?? prev.minLiquidityUsd) || 15000)));
+    body.targetType === undefined || body.targetType === null
+      ? prev.targetType
+      : body.targetType === 'CEX_NEW_LISTING' || body.targetType === 'DEX_BOOM_MEME' || body.targetType === 'BOTH'
+        ? body.targetType
+        : (() => {
+            fieldErrors.push({ field: 'targetType', code: 'NOT_ENUM', messageFa: `targetType باید یکی از CEX_NEW_LISTING، DEX_BOOM_MEME یا BOTH باشد (مقدار دریافتی: ${String(body.targetType)}).` });
+            return prev.targetType;
+          })();
+  const nextBudget = sniperNumberField('budgetUsd', body.budgetUsd, prev.budgetUsd, 5, 5000, fieldErrors);
+  const rawSafety = body.minSafetyScore ?? body.minSafety;
+  const nextSafety = sniperNumberField('minSafetyScore', rawSafety, prev.minSafetyScore, 30, 98, fieldErrors, { round: true });
+  const nextLiq = sniperNumberField('minLiquidityUsd', body.minLiquidityUsd, prev.minLiquidityUsd, 1000, 10_000_000, fieldErrors, { round: true });
   let nextAgeMinutes = prev.maxPairAgeMinutes;
   let nextAge = prev.maxPairAgeHours;
-  if (body.maxPairAgeMinutes !== undefined) {
-    nextAgeMinutes = Math.max(1, Math.min(43200, Math.round(Number(body.maxPairAgeMinutes) || 1440)));
+  if (body.maxPairAgeMinutes !== undefined && body.maxPairAgeMinutes !== null) {
+    nextAgeMinutes = sniperNumberField('maxPairAgeMinutes', body.maxPairAgeMinutes, prev.maxPairAgeMinutes, 1, 43200, fieldErrors, { round: true });
     nextAge = Number((nextAgeMinutes / 60).toFixed(3));
-  } else if (body.maxPairAgeHours !== undefined) {
-    nextAge = Math.max(0.05, Math.min(720, Number(body.maxPairAgeHours) || 24));
-    nextAgeMinutes = Math.max(1, Math.min(43200, Math.round(nextAge * 60)));
+  } else if (body.maxPairAgeHours !== undefined && body.maxPairAgeHours !== null) {
+    nextAge = sniperNumberField('maxPairAgeHours', body.maxPairAgeHours, prev.maxPairAgeHours, 0.05, 720, fieldErrors);
+    nextAgeMinutes = sniperNumberField('maxPairAgeMinutes', nextAge * 60, prev.maxPairAgeMinutes, 1, 43200, fieldErrors, { round: true });
   }
-  const nextAdvFilters: SniperAdvancedFilters = body.advancedFilters
-    ? { ...prev.advancedFilters, ...body.advancedFilters, maxPairAgeMinutes: nextAgeMinutes }
-    : { ...prev.advancedFilters, maxPairAgeMinutes: nextAgeMinutes };
-  const nextTax = Math.max(0, Math.min(25, Number(body.maxTaxPct ?? prev.maxTaxPct) ?? 5));
-  const nextTp = Math.max(5, Math.min(500, Number(body.tpPct ?? prev.tpPct) || 35));
-  const nextSl = Math.max(3, Math.min(80, Number(body.slPct ?? prev.slPct) || 15));
-  const nextTrailEn = body.trailingEnabled !== undefined ? Boolean(body.trailingEnabled) : prev.trailingEnabled;
-  const nextTrailPct = Math.max(2, Math.min(50, Number(body.trailingPct ?? prev.trailingPct) || 8));
+  if (body.advancedFilters !== undefined && body.advancedFilters !== null) {
+    if (typeof body.advancedFilters !== 'object' || Array.isArray(body.advancedFilters)) {
+      fieldErrors.push({ field: 'advancedFilters', code: 'NOT_OBJECT', messageFa: 'advancedFilters باید یک شیء JSON باشد.' });
+    }
+  }
+  const nextAdvFilters: SniperAdvancedFilters =
+    body.advancedFilters && typeof body.advancedFilters === 'object' && !Array.isArray(body.advancedFilters)
+      ? { ...prev.advancedFilters, ...body.advancedFilters, maxPairAgeMinutes: nextAgeMinutes }
+      : { ...prev.advancedFilters, maxPairAgeMinutes: nextAgeMinutes };
+  // PT-13: `maxTaxPct` was the reported NaN-to-D1 defect; it is now refused, never bound as NaN.
+  const nextTax = sniperNumberField('maxTaxPct', body.maxTaxPct, prev.maxTaxPct, 0, 25, fieldErrors);
+  const nextTp = sniperNumberField('tpPct', body.tpPct, prev.tpPct, 5, 500, fieldErrors);
+  const nextSl = sniperNumberField('slPct', body.slPct, prev.slPct, 3, 80, fieldErrors);
+  const nextTrailEn = sniperBooleanField('trailingEnabled', body.trailingEnabled, prev.trailingEnabled, fieldErrors);
+  const nextTrailPct = sniperNumberField('trailingPct', body.trailingPct, prev.trailingPct, 2, 50, fieldErrors);
   const isPrivilegedSniper = user.role === 'owner' || user.role === 'admin';
-  const nextMaxPos = Math.max(1, Math.min(isPrivilegedSniper ? 999 : 25, Math.round(Number(body.maxOpenPositions ?? prev.maxOpenPositions) || 5)));
-  const nextAutoExec = body.autoExecute !== undefined ? Boolean(body.autoExecute) : prev.autoExecute;
-  const nextSlip = Math.max(0.5, Math.min(25, Number(body.slippagePct ?? prev.slippagePct) || 3));
+  const nextMaxPos = sniperNumberField('maxOpenPositions', body.maxOpenPositions, prev.maxOpenPositions, 1, isPrivilegedSniper ? 999 : 25, fieldErrors, { round: true });
+  const nextAutoExec = sniperBooleanField('autoExecute', body.autoExecute, prev.autoExecute, fieldErrors);
+  const nextSlip = sniperNumberField('slippagePct', body.slippagePct, prev.slippagePct, 0.5, 25, fieldErrors);
   const rawNets = Array.isArray(body.networks) ? body.networks : Array.isArray(body.chains) ? body.chains : null;
-  const nextNets = rawNets
-    ? [...new Set(rawNets.map((x) => normalizeDexChainId(String(x))).filter((x) => ALLOWED_SNIPER_CHAINS.has(x)))]
-    : prev.networks;
+  let nextNets = prev.networks;
+  if (rawNets !== null) {
+    if (!Array.isArray(body.networks ?? body.chains)) {
+      fieldErrors.push({ field: 'networks', code: 'NOT_ARRAY', messageFa: 'networks باید فهرستی از زنجیره‌ها باشد.' });
+    } else {
+      const filtered = [...new Set(rawNets.map((x) => normalizeDexChainId(String(x))).filter((x) => ALLOWED_SNIPER_CHAINS.has(x)))];
+      if (filtered.length === 0) {
+        fieldErrors.push({ field: 'networks', code: 'NETWORKS_UNSUPPORTED', messageFa: `هیچ‌یک از زنجیره‌های ارسال‌شده پشتیبانی نمی‌شود. مجاز: ${[...ALLOWED_SNIPER_CHAINS].join('، ')}.` });
+      } else {
+        nextNets = filtered;
+      }
+    }
+  }
   const safeNets = nextNets.length > 0 ? nextNets : ['solana', 'bsc', 'base'];
+
+  // PT-13 acceptance: per-field 4xx, atomic update — nothing is written when any field is invalid.
+  if (fieldErrors.length > 0) {
+    await logAudit(c.env.DB, user.id, 'SYSTEM', 'WARN', `Sniper config update refused (422): ${fieldErrors.map((e) => `${e.field}:${e.code}`).join(', ')}`).catch(() => {});
+    return c.json(
+      {
+        ok: false,
+        code: 'SNIPER_CONFIG_INVALID',
+        error: fieldErrors[0]!.messageFa,
+        fieldErrors,
+        schemaVersion: ORDER_SCHEMA_VERSION,
+      },
+      422
+    );
+  }
+  // Defense in depth: a finite value is a precondition of every bind below.
+  for (const [label, v] of [
+    ['budgetUsd', nextBudget],
+    ['minSafetyScore', nextSafety],
+    ['minLiquidityUsd', nextLiq],
+    ['maxTaxPct', nextTax],
+    ['tpPct', nextTp],
+    ['slPct', nextSl],
+    ['trailingPct', nextTrailPct],
+    ['maxOpenPositions', nextMaxPos],
+    ['slippagePct', nextSlip],
+    ['maxPairAgeHours', nextAge],
+    ['maxPairAgeMinutes', nextAgeMinutes],
+  ] as const) {
+    if (!Number.isFinite(v)) {
+      return c.json({ ok: false, code: 'SNIPER_CONFIG_INVALID', error: `مقدار ${label} پس از اعتبارسنجی نامعتبر ماند؛ هیچ تنظیمی ذخیره نشد.`, fieldErrors: [{ field: label, code: 'NOT_FINITE' as const, messageFa: `مقدار ${label} نامعتبر است.` }] }, 422);
+    }
+  }
 
   await c.env.DB.prepare(
     `UPDATE bot_configs
@@ -3435,7 +3686,7 @@ tradingRoutes.patch('/positions/:id/tpsl', async (c) => {
   const id = c.req.param('id');
   const body = await c.req.json<{ stopLoss?: string | number; tp1?: string | number; tp2?: string | number | null; tp3?: string | number | null }>();
   const row = await c.env.DB.prepare(`SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'`)
-    .bind(id, user.id).first<{ id: string; mode: string; market_type?: MarketType; symbol: string; direction: Direction; current_stop_loss: string; tp1: string; tp2: string | null; tp3: string | null }>();
+    .bind(id, user.id).first<{ id: string; mode: string; market_type?: MarketType; symbol: string; direction: Direction; entry_price?: string | number | null; current_stop_loss: string; tp1: string; tp2: string | null; tp3: string | null }>();
   if (!row) return c.json({ error: 'Open trade not found' }, 404);
 
   const nextSl = body.stopLoss !== undefined && String(body.stopLoss).trim() !== '' ? String(body.stopLoss).trim() : row.current_stop_loss;
@@ -3445,33 +3696,29 @@ tradingRoutes.patch('/positions/:id/tpsl', async (c) => {
   const nextTp2 = hasTp2Key ? (body.tp2 !== null && String(body.tp2).trim() !== '' ? String(body.tp2).trim() : null) : row.tp2;
   const nextTp3 = hasTp3Key ? (body.tp3 !== null && String(body.tp3).trim() !== '' ? String(body.tp3).trim() : null) : row.tp3;
 
-  const slNum = Number(nextSl);
-  const tp1Num = Number(nextTp1);
-  if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(tp1Num) || tp1Num <= 0) {
-    return c.json({ error: 'مقادیر حد ضرر (SL) و تارگت ۱ (TP1) باید اعداد مثبت معتبر باشند.' }, 400);
-  }
-  if (row.direction === 'LONG' && slNum >= tp1Num) {
-    return c.json({ error: 'در پوزیشن LONG، حد ضرر (SL) باید کمتر از تارگت ۱ (TP1) باشد.' }, 400);
-  }
-  if (row.direction === 'SHORT' && slNum <= tp1Num) {
-    return c.json({ error: 'در پوزیشن SHORT، حد ضرر (SL) باید بیشتر از تارگت ۱ (TP1) باشد.' }, 400);
-  }
-  if (nextTp2 !== null) {
-    const tp2Num = Number(nextTp2);
-    if (!Number.isFinite(tp2Num) || tp2Num <= 0 || (row.direction === 'LONG' ? tp2Num <= tp1Num : tp2Num >= tp1Num)) {
-      return c.json({ error: row.direction === 'LONG' ? 'TP2 باید بالاتر از TP1 باشد.' : 'TP2 باید پایین‌تر از TP1 باشد.' }, 400);
-    }
-    if (nextTp3 !== null) {
-      const tp3Num = Number(nextTp3);
-      if (!Number.isFinite(tp3Num) || tp3Num <= 0 || (row.direction === 'LONG' ? tp3Num <= tp2Num : tp3Num >= tp2Num)) {
-        return c.json({ error: row.direction === 'LONG' ? 'TP3 باید بالاتر از TP2 باشد.' : 'TP3 باید پایین‌تر از TP2 باشد.' }, 400);
-      }
-    }
-  } else if (nextTp3 !== null) {
-    const tp3Num = Number(nextTp3);
-    if (!Number.isFinite(tp3Num) || tp3Num <= 0 || (row.direction === 'LONG' ? tp3Num <= tp1Num : tp3Num >= tp1Num)) {
-      return c.json({ error: row.direction === 'LONG' ? 'TP3 باید بالاتر از TP1 باشد.' : 'TP3 باید پایین‌تر از TP1 باشد.' }, 400);
-    }
+  // PT-12: the TP/SL edit path uses the SAME order schema as MARKET/LIMIT entry. Entry-relative
+  // side checks are skipped on purpose — trailing the stop to/above break-even on an open position
+  // is legitimate — but SL-vs-TP1 crossing, staged TP ordering, positivity and tick size still apply.
+  const modifyGeometry = validateOrderGeometry(
+    {
+      symbol: row.symbol,
+      direction: row.direction,
+      orderType: 'MARKET',
+      marketType: (row.market_type === 'SPOT' ? 'SPOT' : 'FUTURES') as MarketType,
+      entryPrice: Number(row.entry_price ?? 0) || Number(nextTp1) || 0,
+      stopLoss: nextSl,
+      tp1: nextTp1,
+      tp2: nextTp2,
+      tp3: nextTp3,
+      raw: { stopLoss: nextSl, tp1: nextTp1, tp2: nextTp2 ?? undefined, tp3: nextTp3 ?? undefined },
+    },
+    { skipEntrySideChecks: true }
+  );
+  if (!modifyGeometry.ok) {
+    return c.json(
+      { error: modifyGeometry.error, code: modifyGeometry.code, violations: modifyGeometry.violations, schemaVersion: ORDER_SCHEMA_VERSION },
+      400
+    );
   }
 
   if (row.mode === 'LIVE' && (row.market_type ?? 'FUTURES') === 'FUTURES') {
@@ -4145,6 +4392,7 @@ interface ManualOrderRequestBody {
   setupTimestamp?: number | null;
   scannerVersion?: string | null;
   lockedEntryPrice?: string | null;
+  maxSlippagePct?: number | null;
 }
 
 function countSignificantDecimals(raw: string): number {
@@ -4160,6 +4408,44 @@ function countSignificantDecimals(raw: string): number {
   return s.split('.')[1]!.replace(/0+$/, '').length;
 }
 
+/**
+ * QA007-C01: one refusal shape for `/orders/preview` and `/orders/manual`, from the very first
+ * parse/enum check onwards.
+ *
+ * Before this, `marginMode: "INVALID"` answered `400 {"error": "..."}` with no `code`, no
+ * `schemaVersion` and no `violations`, while a bad TP geometry answered the full PT-12 contract.
+ * QA verified the invalid order was still rejected (no pending row, no reserve) — the defect was
+ * the response contract, not the enforcement. Both routes spread `...rest` of this object into the
+ * HTTP body, so adding the fields here fixes both endpoints at once.
+ */
+function manualOrderSchemaRefusal(
+  field: OrderSchemaField,
+  code: OrderSchemaCode,
+  opts?: { messageFa?: string; detail?: Record<string, unknown>; status?: 400 | 404 | 409 }
+): {
+  ok: false;
+  status: 400 | 404 | 409;
+  code: OrderSchemaCode;
+  error: string;
+  schemaVersion: string;
+  violations: OrderSchemaViolation[];
+  detail?: Record<string, unknown>;
+} {
+  const violation = buildOrderSchemaViolation(field, code, {
+    messageFa: opts?.messageFa,
+    detail: opts?.detail,
+  });
+  return {
+    ok: false as const,
+    status: opts?.status ?? (400 as const),
+    code,
+    error: violation.messageFa,
+    schemaVersion: ORDER_SCHEMA_VERSION,
+    violations: [violation],
+    ...(opts?.detail ? { detail: opts.detail } : {}),
+  };
+}
+
 async function validateAndPrepareManualOrder(
   env: Env,
   userId: string,
@@ -4171,12 +4457,16 @@ async function validateAndPrepareManualOrder(
 
   const rawMarket = body.marketType ?? cfgRow?.market_type ?? 'FUTURES';
   if (rawMarket !== 'FUTURES' && rawMarket !== 'SPOT') {
-    return { ok: false as const, status: 400 as const, error: 'نوع بازار باید FUTURES یا SPOT باشد.' };
+    return manualOrderSchemaRefusal('marketType', 'MARKET_TYPE_INVALID', {
+      detail: { received: String(rawMarket), allowed: ['FUTURES', 'SPOT'] },
+    });
   }
   const marketType: MarketType = rawMarket;
   const rawOrderType = body.orderType ?? 'MARKET';
   if (rawOrderType !== 'MARKET' && rawOrderType !== 'LIMIT') {
-    return { ok: false as const, status: 400 as const, error: 'نوع سفارش باید MARKET یا LIMIT باشد.' };
+    return manualOrderSchemaRefusal('orderType', 'ORDER_TYPE_INVALID', {
+      detail: { received: String(rawOrderType), allowed: ['MARKET', 'LIMIT'] },
+    });
   }
   const orderType: 'MARKET' | 'LIMIT' = rawOrderType;
 
@@ -4184,27 +4474,36 @@ async function validateAndPrepareManualOrder(
   if (body.marginMode !== undefined && body.marginMode !== null && String(body.marginMode).trim() !== '') {
     const mm = String(body.marginMode).trim().toUpperCase();
     if (mm !== 'ISOLATED' && mm !== 'CROSS') {
-      return { ok: false as const, status: 400 as const, error: 'حالت مارجین باید ISOLATED یا CROSS باشد.' };
+      return manualOrderSchemaRefusal('marginMode', 'MARGIN_MODE_INVALID', {
+        detail: { received: String(body.marginMode), allowed: ['ISOLATED', 'CROSS'] },
+      });
     }
     effectiveMarginMode = mm;
   }
 
   const cleanSymbol = String(body.symbol || '').trim().toUpperCase();
   if (!cleanSymbol || !/^[A-Z0-9_-]{3,24}$/.test(cleanSymbol) || (body.direction !== 'LONG' && body.direction !== 'SHORT')) {
-    return { ok: false as const, status: 400 as const, error: 'نماد معتبر و جهت معامله (LONG/SHORT) الزامی است.' };
+    return manualOrderSchemaRefusal('symbol', 'SYMBOL_OR_DIRECTION_INVALID', {
+      detail: {
+        symbol: cleanSymbol || null,
+        direction: body.direction === 'LONG' || body.direction === 'SHORT' ? body.direction : String(body.direction ?? null),
+        allowedDirections: ['LONG', 'SHORT'],
+      },
+    });
   }
   if (body.marginPct !== undefined && body.marginPct !== null) {
     const mp = Number(body.marginPct);
     if (!Number.isFinite(mp) || mp < 0.1 || mp > 100) {
-      return { ok: false as const, status: 400 as const, error: 'درصد سرمایه درگیر باید بین ۰.۱٪ تا ۱۰۰٪ باشد.' };
+      return manualOrderSchemaRefusal('marginPct', 'MARGIN_PCT_OUT_OF_RANGE', {
+        detail: { received: Number(body.marginPct), min: 0.1, max: 100 },
+      });
     }
   }
   if (marketType === 'SPOT' && body.direction === 'SHORT') {
-    return {
-      ok: false as const,
-      status: 400 as const,
-      error: 'در بازار اسپات امکان باز کردن پوزیشن Short مارجین وجود ندارد؛ فقط خرید (Buy / Long) یا بستن موجودی مجاز است.',
-    };
+    return manualOrderSchemaRefusal('direction', 'SPOT_SHORT_FORBIDDEN', {
+      messageFa: ORDER_PARSE_REASON_FA.SPOT_SHORT_FORBIDDEN,
+      detail: { marketType: 'SPOT', direction: 'SHORT' },
+    });
   }
 
   const { adapter } = await resolveUserExchangeAdapter(env, userId, cfgRow?.trading_mode === 'PAPER' ? 'paper' : undefined);
@@ -4214,11 +4513,23 @@ async function validateAndPrepareManualOrder(
     adapter.getInstrumentSpec(cleanSymbol, marketType),
   ]);
 
-  if (!liveMarketRow && !(liveMarketPrice > 0)) {
+  // PT-12: symbol allowlist. `liveMarketPrice > 0` alone is not evidence — in PAPER the simulator
+  // answers any string, which is how `NOTAREALCOINUSDT` used to be queued as a pending order.
+  const tradability = resolveSymbolTradability({
+    symbol: cleanSymbol,
+    marketType,
+    foundInMarketUniverse: Boolean(liveMarketRow),
+    isMajorCoin: MAJOR_LIQUID_COINS.includes(cleanSymbol),
+    adapterPrice: liveMarketPrice,
+  });
+  if (!tradability.ok) {
     return {
       ok: false as const,
       status: 400 as const,
-      error: `نماد معاملاتی ${cleanSymbol} یافت نشد یا در حال حاضر غیرفعال است.`,
+      error: tradability.error || `نماد معاملاتی ${cleanSymbol} یافت نشد یا در حال حاضر غیرفعال است.`,
+      code: tradability.code,
+      symbolEvidence: tradability.evidence,
+      schemaVersion: ORDER_SCHEMA_VERSION,
     };
   }
 
@@ -4229,18 +4540,19 @@ async function validateAndPrepareManualOrder(
     if (body.leverage !== undefined && body.leverage !== null) {
       const levNum = Number(body.leverage);
       if (!Number.isFinite(levNum) || levNum < 1 || levNum > 1) {
-        return { ok: false as const, status: 400 as const, error: 'در بازار اسپات فقط اهرم ۱× مجاز است.' };
+        return manualOrderSchemaRefusal('leverage', 'LEVERAGE_NOT_ALLOWED_SPOT', {
+          detail: { received: levNum, marketType: 'SPOT', maxAllowed: 1 },
+        });
       }
     }
     effectiveLeverage = 1;
   } else {
     const rawLev = body.leverage === undefined || body.leverage === null ? 1 : Number(body.leverage);
     if (!Number.isFinite(rawLev) || rawLev < 1 || rawLev > maxAllowedLev) {
-      return {
-        ok: false as const,
-        status: 400 as const,
-        error: `اهرم انتخابی باید بین ۱× تا حداکثر مجاز نماد (${maxAllowedLev}×) باشد.`,
-      };
+      return manualOrderSchemaRefusal('leverage', 'LEVERAGE_OUT_OF_RANGE', {
+        messageFa: `اهرم انتخابی باید بین ۱× تا حداکثر مجاز نماد (${maxAllowedLev}×) باشد.`,
+        detail: { received: rawLev, min: 1, maxAllowed: maxAllowedLev, symbol: cleanSymbol },
+      });
     }
     effectiveLeverage = rawLev;
   }
@@ -4249,17 +4561,10 @@ async function validateAndPrepareManualOrder(
   if (orderType === 'LIMIT') {
     const limPxNum = Number(body.limitPrice);
     if (!body.limitPrice || !Number.isFinite(limPxNum) || limPxNum <= 0) {
-      return { ok: false as const, status: 400 as const, error: 'برای سفارش لیمیت، وارد کردن قیمت ورود معتبر الزامی است.' };
-    }
-    if (liveMarketPrice > 0) {
-      const ratio = limPxNum / liveMarketPrice;
-      if (ratio < 0.1 || ratio > 10) {
-        return {
-          ok: false as const,
-          status: 400 as const,
-          error: `قیمت سفارش لیمیت (${limPxNum}) فاصله غیرمنطقی با قیمت فعلی بازار (${liveMarketPrice}) دارد.`,
-        };
-      }
+      return manualOrderSchemaRefusal('limitPrice', 'PRICE_NOT_POSITIVE', {
+        messageFa: 'برای سفارش لیمیت، وارد کردن قیمت ورود معتبر الزامی است.',
+        detail: { received: body.limitPrice === undefined ? null : String(body.limitPrice), orderType: 'LIMIT' },
+      });
     }
     refPx = limPxNum;
   } else {
@@ -4280,81 +4585,46 @@ async function validateAndPrepareManualOrder(
     }
   }
 
-  const slNum = Number(resolvedStopLoss);
-  const tp1Num = Number(resolvedTp1);
-  if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(tp1Num) || tp1Num <= 0) {
+  // PT-12: MARKET and LIMIT now share ONE schema (direction vs SL/TP, staged-TP ordering, tick size,
+  // min notional, LIMIT deviation). The same function re-runs at fill time in the executor.
+  const geometry = validateOrderGeometry(
+    {
+      symbol: cleanSymbol,
+      direction: body.direction,
+      orderType,
+      marketType,
+      entryPrice: refPx,
+      stopLoss: resolvedStopLoss,
+      tp1: resolvedTp1,
+      tp2: body.tp2 ?? null,
+      tp3: body.tp3 ?? null,
+      raw: {
+        limitPrice: orderType === 'LIMIT' ? String(body.limitPrice ?? '') : undefined,
+        stopLoss: resolvedStopLoss,
+        tp1: resolvedTp1,
+        tp2: body.tp2 !== undefined && body.tp2 !== null ? String(body.tp2) : undefined,
+        tp3: body.tp3 !== undefined && body.tp3 !== null ? String(body.tp3) : undefined,
+      },
+      livePrice: liveMarketPrice > 0 ? liveMarketPrice : undefined,
+      leverage: effectiveLeverage,
+      marginPct: body.marginPct ?? null,
+    },
+    { spec }
+  );
+  if (!geometry.ok) {
     return {
       ok: false as const,
       status: 400 as const,
-      error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} وارد کردن حد ضرر (SL) و تارگت ۱ (TP1) معتبر و مثبت الزامی است.`,
+      error: geometry.error || 'سفارش معتبر نیست.',
+      code: geometry.code,
+      violations: geometry.violations,
+      schemaVersion: ORDER_SCHEMA_VERSION,
     };
   }
-
-  // Validate price decimal precision / minimum tick size against instrument precision & anchor price
-  const anchorPrice = liveMarketPrice > 0 ? liveMarketPrice : refPx;
-  const maxAllowedDecimals =
-    anchorPrice >= 1000
-      ? Math.max(spec.quotePrecision || 2, 4)
-      : anchorPrice >= 1
-        ? Math.max(spec.quotePrecision || 4, 6)
-        : Math.max(spec.quotePrecision || 6, 10);
-  const minPriceStep = Math.pow(10, -maxAllowedDecimals);
-  for (const [label, rawPrice, numPrice] of [
-    ...(orderType === 'LIMIT' ? [['قیمت لیمیت', String(body.limitPrice ?? ''), refPx] as const] : []),
-    ['حد ضرر (SL)', resolvedStopLoss, slNum] as const,
-    ['تارگت ۱ (TP1)', resolvedTp1, tp1Num] as const,
-    ...(body.tp2 && String(body.tp2).trim() ? [['TP2', String(body.tp2), Number(body.tp2)] as const] : []),
-    ...(body.tp3 && String(body.tp3).trim() ? [['TP3', String(body.tp3), Number(body.tp3)] as const] : []),
-  ]) {
-    if (!Number.isFinite(numPrice) || numPrice < minPriceStep || countSignificantDecimals(rawPrice) > maxAllowedDecimals) {
-      return {
-        ok: false as const,
-        status: 400 as const,
-        error: `دقت اعشار ${label} (${rawPrice}) از حداقل تیک مجاز نماد ${cleanSymbol} (حداکثر ${maxAllowedDecimals} رقم اعشار) بیشتر یا غیرمنطقی است.`,
-      };
-    }
-  }
-
-  if (refPx > 0) {
-    if (body.direction === 'LONG' && (slNum >= refPx || tp1Num <= refPx)) {
-      return {
-        ok: false as const,
-        status: 400 as const,
-        error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} LONG باید حد ضرر کمتر از قیمت ${orderType === 'LIMIT' ? 'لیمیت' : 'ورود'} (${refPx}) و TP1 بیشتر از آن باشد.`,
-      };
-    }
-    if (body.direction === 'SHORT' && (slNum <= refPx || tp1Num >= refPx)) {
-      return {
-        ok: false as const,
-        status: 400 as const,
-        error: `در سفارش ${orderType === 'LIMIT' ? 'لیمیت' : 'مارکت'} SHORT باید حد ضرر بیشتر از قیمت ${orderType === 'LIMIT' ? 'لیمیت' : 'ورود'} (${refPx}) و TP1 کمتر از آن باشد.`,
-      };
-    }
-    let prevTp = tp1Num;
-    for (const [label, val] of [['TP2', body.tp2], ['TP3', body.tp3]] as const) {
-      if (val !== undefined && String(val).trim() !== '') {
-        const n = Number(val);
-        if (!Number.isFinite(n) || n <= 0) {
-          return { ok: false as const, status: 400 as const, error: `مقدار ${label} نامعتبر است.` };
-        }
-        if (body.direction === 'LONG' && (n <= refPx || n <= prevTp)) {
-          return {
-            ok: false as const,
-            status: 400 as const,
-            error: `در LONG مقدار ${label} باید بالاتر از قیمت ورود و تارگت قبلی (${prevTp}) باشد.`,
-          };
-        }
-        if (body.direction === 'SHORT' && (n >= refPx || n >= prevTp)) {
-          return {
-            ok: false as const,
-            status: 400 as const,
-            error: `در SHORT مقدار ${label} باید پایین‌تر از قیمت ورود و تارگت قبلی (${prevTp}) باشد.`,
-          };
-        }
-        prevTp = n;
-      }
-    }
-  }
+  const slNum = geometry.resolved.stopLoss ?? Number(resolvedStopLoss);
+  const tp1Num = geometry.resolved.tp1 ?? Number(resolvedTp1);
+  const maxAllowedDecimals = geometry.resolved.maxDecimals;
+  const minPriceStep = geometry.resolved.minPriceStep;
 
   const marginPct =
     body.marginPct !== undefined && body.marginPct !== null && Number.isFinite(Number(body.marginPct))
@@ -4376,6 +4646,15 @@ async function validateAndPrepareManualOrder(
     refPx,
     resolvedStopLoss,
     resolvedTp1,
+    // PT-12: evidence recorded on the pending row and echoed by /orders/preview.
+    livePrice: liveMarketPrice,
+    symbolEvidence: tradability.evidence,
+    schemaVersion: ORDER_SCHEMA_VERSION,
+    geometry: {
+      maxDecimals: maxAllowedDecimals,
+      minPriceStep,
+      minNotionalUsd: geometry.resolved.minNotionalUsd,
+    },
   };
 }
 
@@ -4384,7 +4663,10 @@ tradingRoutes.post('/orders/preview', async (c) => {
   const body = await c.req.json<ManualOrderRequestBody>();
   const prep = await validateAndPrepareManualOrder(c.env, user.id, body);
   if (!prep.ok) {
-    return c.json({ ok: false, error: prep.error }, prep.status);
+    // PT-12: forward the machine-readable refusal (code, per-field violations, symbol evidence)
+    // so the UI can point at the exact field instead of showing a bare sentence.
+    const { ok: _ok, status, ...rest } = prep;
+    return c.json({ ok: false, ...rest }, status);
   }
 
   const activeRow = await c.env.DB.prepare(
@@ -4477,20 +4759,25 @@ tradingRoutes.post('/orders/preview', async (c) => {
         ? Number((entryPx * (1 - 0.9 / prep.effectiveLeverage)).toFixed(pxDecs))
         : Number((entryPx * (1 + 0.9 / prep.effectiveLeverage)).toFixed(pxDecs));
 
+  const feeContract = await resolveOrderFeeRateContract(c.env.DB, user.id, effectiveModePreview);
+  const maxSlippagePct = normalizeMaxSlippagePct(body.maxSlippagePct);
+  const exchangeRateDecimal = feeContract.exchangeFeeRatePctPerSide / 100;
+
   const notionalUsd = round4(entryPx * Number(decision.quantity || 0));
-  const estimatedEntryFeeUsd = round4(notionalUsd * PAPER_EXCHANGE_EXEC_FEE_RATE);
-  const estimatedExitFeeUsd = round4(notionalUsd * PAPER_EXCHANGE_EXEC_FEE_RATE);
+  const estimatedEntryFeeUsd = round4(notionalUsd * exchangeRateDecimal);
+  const estimatedExitFeeUsd = round4(notionalUsd * exchangeRateDecimal);
   const estimatedFeesUsd = round4(estimatedEntryFeeUsd + estimatedExitFeeUsd);
   const feeNoticeFa =
     effectiveModePreview === 'PAPER'
-      ? 'کارمزد سرویس دلارینو: ۰٪ (رایگان) · کارمزد شبیه‌سازی‌شده اجرای صرافی: ۰.۰۵٪ ورود + ۰.۰۵٪ خروج'
-      : 'کارمزد سرویس دلارینو: ۳ سود اول ۰٪ (سپس ۳٪ از سود خالص) + کارمزد استاندارد صرافی';
+      ? `کارمزد سرویس دلارینو: ${feeContract.serviceFeeRatePct}٪ (رایگان) · کارمزد شبیه‌سازی‌شده اجرای صرافی: ${feeContract.exchangeFeeRatePctPerSide}٪ ورود + ${feeContract.exchangeFeeRatePctPerSide}٪ خروج`
+      : `کارمزد سرویس دلارینو: ${feeContract.serviceFeeRatePct}٪ از سود خالص پس از ۳ معامله سودده رایگان + کارمزد صرافی (${feeContract.exchangeFeeRoundtripPct}٪ تخمینی)`;
   const feeNoticeEn =
     effectiveModePreview === 'PAPER'
-      ? 'Dollarino Service Fee: 0% · Simulated Exchange Execution Fee: 0.05% entry + 0.05% exit'
-      : 'Dollarino Service Fee: First 3 wins 0% (then 3% net profit) + standard exchange fee';
+      ? `Dollarino Service Fee: ${feeContract.serviceFeeRatePct}% · Simulated Exchange Execution Fee: ${feeContract.exchangeFeeRatePctPerSide}% entry + ${feeContract.exchangeFeeRatePctPerSide}% exit`
+      : `Dollarino Service Fee: ${feeContract.serviceFeeRatePct}% net profit (first 3 wins 0%) + exchange fee (~${feeContract.exchangeFeeRoundtripPct}% RT)`;
 
-  const previewVersion = `pv_${Date.now()}`;
+  const previewVersion = `pv_${Date.now()}_${randomId('v').slice(-6)}`;
+  const effectiveScannerVersion = body.scannerVersion ?? DOLLARINO_VERSION;
   const previewMarginUsd = Number(decision.marginUsed || 0);
   const setupHash = await computeLockedSetupHash(
     {
@@ -4508,7 +4795,11 @@ tradingRoutes.post('/orders/preview', async (c) => {
       marginPct: prep.marginPct,
       marginUsd: previewMarginUsd,
       estimatedFeesUsd,
-      scannerVersion: body.scannerVersion ?? DOLLARINO_VERSION,
+      serviceFeeRatePct: feeContract.serviceFeeRatePct,
+      exchangeFeeRatePctPerSide: feeContract.exchangeFeeRatePctPerSide,
+      maxSlippagePct,
+      previewVersion,
+      scannerVersion: effectiveScannerVersion,
     },
     body.setupTimestamp ?? null
   );
@@ -4535,19 +4826,21 @@ tradingRoutes.post('/orders/preview', async (c) => {
       tp3: body.tp3 ? String(body.tp3) : null,
       riskRewardRatio: rrRatio,
       estimatedLiquidationPrice: estLiqPx,
-      serviceFeeRatePct: 0,
+      serviceFeeRatePct: feeContract.serviceFeeRatePct,
       serviceFeeUsd: 0,
-      exchangeFeeRatePctPerSide: 0.05,
-      exchangeFeeRoundtripPct: 0.1,
+      exchangeFeeRatePctPerSide: feeContract.exchangeFeeRatePctPerSide,
+      exchangeFeeRoundtripPct: feeContract.exchangeFeeRoundtripPct,
       estimatedEntryFeeUsd,
       estimatedExitFeeUsd,
       estimatedFeesUsd,
+      maxSlippagePct,
       feeNoticeFa,
       feeNoticeEn,
       availableBalanceUsd: Number(unreservedFree.toFixed(2)),
       effectiveCapitalUsd: Number(capSummary.effectiveCapitalUsd.toFixed(2)),
       approved: decision.approved,
       reasonMessage: decision.reasonMessage,
+      scannerVersion: effectiveScannerVersion,
       previewVersion,
       setupHash,
     },
@@ -4568,7 +4861,9 @@ tradingRoutes.post('/orders/manual', async (c) => {
   const body = await c.req.json<ManualOrderRequestBody>();
   const prep = await validateAndPrepareManualOrder(c.env, user.id, body);
   if (!prep.ok) {
-    return c.json({ ok: false, error: prep.error }, prep.status);
+    // PT-12: same machine-readable refusal as /orders/preview — one schema, one answer.
+    const { ok: _ok, status, ...rest } = prep;
+    return c.json({ ok: false, ...rest }, status);
   }
 
   const {
@@ -4736,9 +5031,13 @@ tradingRoutes.post('/orders/manual', async (c) => {
       const qty = decision.quantity;
       const exProvider = effectiveModeLimit === 'PAPER' ? 'paper' : resolvedWallet.provider;
       const id = randomId('ord');
+      const liveMarketPriceAtQueue = Number(prep.livePrice ?? 0);
+      const symbolEvidenceAtQueue = prep.symbolEvidence ?? null;
+      // PT-12: the pending row records which schema version accepted it, so the queue->fill gate can
+      // tell an order validated under the unified schema from a legacy row and re-check it either way.
       await c.env.DB.prepare(
-        `INSERT INTO pending_orders (id, user_id, mode, exchange_provider, symbol, strategy_key, direction, order_type, market_type, margin_pct, margin_mode, price, quantity, leverage, stop_loss, tp1, tp2, tp3)
-         VALUES (?, ?, ?, ?, ?, 'manual_limit', ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO pending_orders (id, user_id, mode, exchange_provider, symbol, strategy_key, direction, order_type, market_type, margin_pct, margin_mode, price, quantity, leverage, stop_loss, tp1, tp2, tp3, schema_version, validation_report_json)
+         VALUES (?, ?, ?, ?, ?, 'manual_limit', ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         id,
         user.id,
@@ -4755,7 +5054,16 @@ tradingRoutes.post('/orders/manual', async (c) => {
         resolvedStopLoss,
         resolvedTp1,
         body.tp2 ?? null,
-        body.tp3 ?? null
+        body.tp3 ?? null,
+        ORDER_SCHEMA_VERSION,
+        JSON.stringify({
+          schemaVersion: ORDER_SCHEMA_VERSION,
+          validatedAt: new Date().toISOString(),
+          referencePrice: prep.refPx,
+          livePriceAtQueue: liveMarketPriceAtQueue,
+          symbolEvidence: symbolEvidenceAtQueue,
+          violations: [],
+        })
       ).run();
 
       const doId = c.env.TRADING_BOT_DO.idFromName('global-coordinator');
@@ -4845,6 +5153,11 @@ tradingRoutes.post('/signals/execute', async (c) => {
       marginPct?: number | null;
       marginUsd?: number | null;
       estimatedFeesUsd?: number | null;
+      serviceFeeRatePct?: number | null;
+      exchangeFeeRatePctPerSide?: number | null;
+      maxSlippagePct?: number | null;
+      reviewId?: string | null;
+      staleConsentReviewId?: string | null;
       previewVersion?: string | null;
       scannerVersion?: string | null;
     } | null;
@@ -4956,9 +5269,10 @@ tradingRoutes.post('/signals/execute', async (c) => {
       usedBotMarginUsd: capSummary.usedMarginUsd,
       manualConfirmed: true,
     });
+    const liveFeeContract = await resolveOrderFeeRateContract(c.env.DB, user.id, liveMode);
     const liveMarginUsd = Number(liveEval.marginUsed || 0);
     const liveEstNotional = round4(entryNum * Number(liveEval.quantity || 0));
-    const liveEstFees = round4(liveEstNotional * PAPER_EXCHANGE_EXEC_FEE_RATE * 2);
+    const liveEstFees = round4(liveEstNotional * (liveFeeContract.exchangeFeeRatePctPerSide / 100) * 2);
 
     const marginUsdMismatch =
       ls.marginUsd !== undefined &&
@@ -4968,7 +5282,15 @@ tradingRoutes.post('/signals/execute', async (c) => {
       ls.estimatedFeesUsd !== undefined &&
       ls.estimatedFeesUsd !== null &&
       Math.abs(liveEstFees - Number(ls.estimatedFeesUsd)) > Math.max(0.25, Number(ls.estimatedFeesUsd) * 0.05);
+    const feeRateMismatch =
+      (ls.serviceFeeRatePct !== undefined &&
+        ls.serviceFeeRatePct !== null &&
+        Math.abs(Number(ls.serviceFeeRatePct) - liveFeeContract.serviceFeeRatePct) > 1e-4) ||
+      (ls.exchangeFeeRatePctPerSide !== undefined &&
+        ls.exchangeFeeRatePctPerSide !== null &&
+        Math.abs(Number(ls.exchangeFeeRatePctPerSide) - liveFeeContract.exchangeFeeRatePctPerSide) > 1e-4);
 
+    const effectiveMaxSlippagePct = normalizeMaxSlippagePct(ls.maxSlippagePct ?? DEFAULT_MAX_SLIPPAGE_PCT);
     const currentHash = await computeLockedSetupHash(
       {
         ...parsed,
@@ -4977,6 +5299,10 @@ tradingRoutes.post('/signals/execute', async (c) => {
         marginPct: ls.marginPct ?? liveMarginPct,
         marginUsd: ls.marginUsd ?? liveMarginUsd,
         estimatedFeesUsd: ls.estimatedFeesUsd ?? liveEstFees,
+        serviceFeeRatePct: ls.serviceFeeRatePct ?? liveFeeContract.serviceFeeRatePct,
+        exchangeFeeRatePctPerSide: ls.exchangeFeeRatePctPerSide ?? liveFeeContract.exchangeFeeRatePctPerSide,
+        maxSlippagePct: ls.maxSlippagePct ?? effectiveMaxSlippagePct,
+        previewVersion: ls.previewVersion ?? '',
         scannerVersion: ls.scannerVersion ?? DOLLARINO_VERSION,
       },
       ls.setupTimestamp ?? null
@@ -4992,7 +5318,15 @@ tradingRoutes.post('/signals/execute', async (c) => {
         ls.expectedLeverage !== null &&
         Math.round(Number(ls.expectedLeverage)) !== Math.round(Number(parsed.leverage)));
 
-    if (modeMismatch || marketMismatch || marginPctMismatch || marginUsdMismatch || feesMismatch || fieldMismatch) {
+    if (
+      modeMismatch ||
+      marketMismatch ||
+      marginPctMismatch ||
+      marginUsdMismatch ||
+      feesMismatch ||
+      feeRateMismatch ||
+      fieldMismatch
+    ) {
       return c.json(
         {
           ok: false,
@@ -5005,6 +5339,7 @@ tradingRoutes.post('/signals/execute', async (c) => {
             marginPctMismatch,
             marginUsdMismatch,
             feesMismatch,
+            feeRateMismatch,
             fieldMismatch,
           },
         },
@@ -5052,15 +5387,28 @@ tradingRoutes.post('/signals/execute', async (c) => {
       }
     }
 
+    const maxSlippagePctLimit = normalizeMaxSlippagePct(body.lockedSetup?.maxSlippagePct);
+    const maxDriftRatio = maxSlippagePctLimit / 100;
     const driftPct = livePx > 0 && entryPx > 0 ? Math.abs(livePx - entryPx) / entryPx : 0;
-    const isStale = (setupTs > 0 && ageSec > maxAgeSec) || barsAgo > 2 || driftPct > 0.015;
-    const hasExplicitStaleConsent = Boolean(body.lockedSetup?.allowStale && body.lockedSetup?.staleConsentAccepted === true);
+    const slippageExceeded = driftPct > maxDriftRatio;
+    const isStale = (setupTs > 0 && ageSec > maxAgeSec) || barsAgo > 2 || slippageExceeded;
+    const reqReviewId = typeof body.lockedSetup?.reviewId === 'string' ? body.lockedSetup.reviewId.trim() : '';
+    const consentReviewId =
+      typeof body.lockedSetup?.staleConsentReviewId === 'string'
+        ? body.lockedSetup.staleConsentReviewId.trim()
+        : '';
+    const reviewBoundConsentOk = !reqReviewId || (Boolean(consentReviewId) && consentReviewId === reqReviewId);
+    const hasExplicitStaleConsent = Boolean(
+      body.lockedSetup?.allowStale &&
+        body.lockedSetup?.staleConsentAccepted === true &&
+        reviewBoundConsentOk
+    );
     if (isStale && !hasExplicitStaleConsent) {
       return c.json(
         {
           ok: false,
           code: 'STALE_SIGNAL_REVALIDATION_REQUIRED',
-          error: 'این ستاپ اسکنر قدیمی شده یا قیمت بازار فاصله گرفته است؛ پیش از اجرا بازبینی مجدد و تایید صریح لازم است.',
+          error: 'این ستاپ اسکنر قدیمی شده یا قیمت بازار فراتر از لغزش مجاز فاصله گرفته است؛ پیش از اجرا بازبینی مجدد و تایید صریح لازم است.',
           details: {
             ageSec,
             maxAgeSec,
@@ -5068,6 +5416,9 @@ tradingRoutes.post('/signals/execute', async (c) => {
             livePrice: livePx > 0 ? livePx : null,
             entryPrice: entryPx,
             driftPct: round4(driftPct * 100),
+            maxSlippagePct: maxSlippagePctLimit,
+            slippageExceeded,
+            reviewId: reqReviewId || null,
           },
         },
         409
@@ -5269,6 +5620,27 @@ tradingRoutes.post('/signals/:id/dismiss', async (c) => {
 
 const ALLOWED_KLINE_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w']);
 
+/**
+ * PT-06: one validated candle path for every consumer (charts, AI, strategies, backtests).
+ * Adapters that expose the quality-aware method are used directly; anything else is validated here
+ * so raw provider rows can never reach a strategy silently.
+ */
+async function getValidatedKlines(
+  adapter: IExchangeAdapter,
+  symbol: string,
+  timeframe: Timeframe,
+  limit: number
+): Promise<{ candles: Candle[]; dataQuality: CandleDataQuality }> {
+  if (typeof adapter.getKlinesWithQuality === 'function') {
+    return adapter.getKlinesWithQuality(symbol, timeframe, limit);
+  }
+  const raw = await adapter.getKlines(symbol, timeframe, limit);
+  return sanitizeCandlesOHLCWithReport(raw, {
+    source: `${adapter.provider.toUpperCase()}_ADAPTER_FALLBACK`,
+    requestedLimit: limit,
+  });
+}
+
 tradingRoutes.get('/market/klines', async (c) => {
   const user = c.get('user');
   const symbol = normalizeCanonicalSymbol(c.req.query('symbol') || 'BTCUSDT');
@@ -5282,16 +5654,18 @@ tradingRoutes.get('/market/klines', async (c) => {
   const timeframe = rawTf as Timeframe;
   const limit = Math.min(1200, Math.max(30, Number(c.req.query('limit') || 200)));
   const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
-  const [rawCandles, ticker, orderBook] = await Promise.all([
-    adapter.getKlines(symbol, timeframe, limit),
+  const [klineRes, ticker, orderBook] = await Promise.all([
+    getValidatedKlines(adapter, symbol, timeframe, limit),
     adapter.getTickerPrice(symbol),
     adapter.getOrderBook(symbol, 15),
   ]);
-  const candles = sanitizeCandlesOHLC(rawCandles);
+  const candles = klineRes.candles;
   if (candles.length === 0 && !(Number(ticker) > 0)) {
     return c.json({ ok: false, error: `نماد معاملاتی ${symbol} یافت نشد.` }, 404);
   }
-  return c.json({ symbol, timeframe, ticker, candles, orderBook });
+  // PT-06: the response states where the data came from and what the boundary had to fix, so a
+  // repaired/dropped candle is never a silent transformation.
+  return c.json({ symbol, timeframe, ticker, candles, orderBook, dataQuality: klineRes.dataQuality });
 });
 
 tradingRoutes.get('/market/overview', async (c) => {
@@ -5306,16 +5680,17 @@ tradingRoutes.get('/market/overview', async (c) => {
   const htfTf = htfMap[timeframe] ?? '4h';
   const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
 
-  const [rawCandles, rawCandles4h, market24h, orderBook, cfg] = await Promise.all([
-    adapter.getKlines(symbol, timeframe, 500),
-    adapter.getKlines(symbol, htfTf, 200),
+  const [ltfRes, htfRes, market24h, orderBook, cfg] = await Promise.all([
+    getValidatedKlines(adapter, symbol, timeframe, 500),
+    getValidatedKlines(adapter, symbol, htfTf, 200),
     adapter.getMarket24h(symbol),
     adapter.getOrderBook(symbol, 15),
     c.env.DB.prepare('SELECT mixer_weights_json, mixer_threshold, kbos_params_json, strategy_key, active_custom_strategy_id FROM bot_configs WHERE user_id = ?')
       .bind(user.id).first<{ mixer_weights_json?: string; mixer_threshold?: number; kbos_params_json?: string; strategy_key?: string; active_custom_strategy_id?: string | null }>(),
   ]);
-  const candles = sanitizeCandlesOHLC(rawCandles);
-  const candles4h = sanitizeCandlesOHLC(rawCandles4h);
+  // PT-06: every candle that feeds the mixer, KBOS, the AI summary or a backtest is validated first.
+  const candles = ltfRes.candles;
+  const candles4h = htfRes.candles;
   if (candles.length === 0 && !(Number(market24h?.lastPrice || 0) > 0)) {
     return c.json({ ok: false, error: `نماد معاملاتی ${symbol} یافت نشد.` }, 404);
   }
@@ -5424,6 +5799,9 @@ tradingRoutes.get('/market/overview', async (c) => {
     spreadPct,
     imbalancePct,
     htfTrend,
+    // PT-06: provenance + repair/drop report for both the entry timeframe and the higher timeframe.
+    dataQuality: ltfRes.dataQuality,
+    htfDataQuality: htfRes.dataQuality,
     indicators: {
       ema20: e20.map((v, i) => ({ time: Math.floor(candles[i]!.timestamp / 1000), value: Number.isFinite(v) ? v : null })).filter((x) => x.value !== null),
       ema50: e50.map((v, i) => ({ time: Math.floor(candles[i]!.timestamp / 1000), value: Number.isFinite(v) ? v : null })).filter((x) => x.value !== null),
@@ -5599,6 +5977,8 @@ tradingRoutes.post('/scanner', async (c) => {
   const scannerMarginPct = Math.max(0.1, Math.min(100, Number(cfgRow?.margin_pct ?? 50)));
   const scannerTradingMode: 'PAPER' | 'LIVE' = cfgRow?.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER';
   const scannerMarketType: 'SPOT' | 'FUTURES' = cfgRow?.market_type === 'SPOT' ? 'SPOT' : 'FUTURES';
+  const scannerFeeContract = await resolveOrderFeeRateContract(c.env.DB, user.id, scannerTradingMode);
+  const scannerExchangeRateDecimal = scannerFeeContract.exchangeFeeRatePctPerSide / 100;
   const [scannerWallet, scannerOpenStats] = await Promise.all([
     resolveModeAwareWalletAndBalance(
       c.env,
@@ -5730,7 +6110,7 @@ tradingRoutes.post('/scanner', async (c) => {
       const estNotional = signalCard && sigEval
         ? round4(Number(signalCard.price || 0) * Number(sigEval.quantity || 0))
         : 0;
-      const estFees = signalCard ? round4(estNotional * PAPER_EXCHANGE_EXEC_FEE_RATE * 2) : 0;
+      const estFees = signalCard ? round4(estNotional * scannerExchangeRateDecimal * 2) : 0;
       const setupHash = signalCard
         ? await computeLockedSetupHash(
             {
@@ -5740,6 +6120,10 @@ tradingRoutes.post('/scanner', async (c) => {
               marginPct: scannerMarginPct,
               marginUsd: estMarginUsd,
               estimatedFeesUsd: estFees,
+              serviceFeeRatePct: scannerFeeContract.serviceFeeRatePct,
+              exchangeFeeRatePctPerSide: scannerFeeContract.exchangeFeeRatePctPerSide,
+              maxSlippagePct: DEFAULT_MAX_SLIPPAGE_PCT,
+              previewVersion: null,
               scannerVersion: DOLLARINO_VERSION,
             },
             setupTimestamp
@@ -5780,8 +6164,10 @@ tradingRoutes.post('/scanner', async (c) => {
               marginUsd: estMarginUsd,
               notionalUsd: estNotional,
               estimatedFeesUsd: estFees,
-              serviceFeeRatePct: 0,
-              exchangeFeeRoundtripPct: 0.1,
+              serviceFeeRatePct: scannerFeeContract.serviceFeeRatePct,
+              exchangeFeeRatePctPerSide: scannerFeeContract.exchangeFeeRatePctPerSide,
+              exchangeFeeRoundtripPct: scannerFeeContract.exchangeFeeRoundtripPct,
+              maxSlippagePct: DEFAULT_MAX_SLIPPAGE_PCT,
             }
           : null,
         signal: signalCard,
@@ -6599,11 +6985,71 @@ tradingRoutes.get('/strategies', async (c) => {
     is_active: number;
     created_at: string;
     updated_at: string;
+    validation_status?: string | null;
+    validated_code_hash?: string | null;
+    validation_report_json?: string | null;
+    validated_at?: string | null;
+    validation_engine_version?: string | null;
+    validated_language?: string | null;
+    validated_timeframe?: string | null;
   }>().catch(() => ({ results: [] }));
+
+  // QA007/PT-07: the list tells the UI which saved strategies are actually tradeable right now,
+  // and a verdict is only current when the WHOLE semantic identity still matches (code text,
+  // language, effective timeframe and validator version) — not merely the code text.
+  const codeHashes = await Promise.all(rows.results.map((r) => hashStrategyCode(r.code)));
+  const codeFingerprints = await Promise.all(
+    rows.results.map((r) =>
+      computeStrategyFingerprint({
+        code: r.code,
+        language: r.language,
+        timeframe: r.timeframe,
+        validatorVersion: STRATEGY_VALIDATOR_VERSION,
+      })
+    )
+  );
+  const userStrategies = rows.results.map((r, i) => {
+    const status = normalizeStrategyValidationStatus(r.validation_status);
+    const storedHash = r.validated_code_hash ? String(r.validated_code_hash) : null;
+    const report = parseStrategyValidationReport(r.validation_report_json);
+    const fingerprintMatches = Boolean(storedHash) && storedHash === codeFingerprints[i];
+    const staleReason = resolveStrategyStaleReason({
+      fingerprintMatches,
+      storedFingerprint: storedHash,
+      validatedEngineVersion: r.validation_engine_version ?? null,
+      validatedLanguage: r.validated_language ?? null,
+      validatedTimeframe: r.validated_timeframe ?? null,
+      report,
+      rowLanguage: r.language,
+      rowTimeframe: String(r.timeframe || '15m').trim().toLowerCase(),
+    });
+    const verdictCurrent = staleReason === 'NONE';
+    return {
+      ...r,
+      validation_status: verdictCurrent ? status : 'DRAFT',
+      validated_code_hash: storedHash,
+      code_hash: codeHashes[i],
+      code_fingerprint: codeFingerprints[i],
+      validation_hash_matches: verdictCurrent,
+      validation_fingerprint_matches: fingerprintMatches,
+      validation_stale: Boolean(storedHash) && !verdictCurrent,
+      validation_stale_reason: staleReason,
+      validation_stale_code: verdictCurrent ? null : staleReasonToCode(staleReason),
+      // QA007/PT-07: a report describing a different interpreter/timeframe/text is never shown as
+      // current — the UI would otherwise present a Pine verdict for a visual strategy.
+      validation_report: verdictCurrent ? report : null,
+      validated_at: verdictCurrent ? (r.validated_at ?? null) : null,
+      validation_engine_version: r.validation_engine_version ?? null,
+      validated_language: r.validated_language ?? null,
+      validated_timeframe: r.validated_timeframe ?? null,
+      tradeable: verdictCurrent && (status === 'VALIDATED' || status === 'ACTIVE'),
+    };
+  });
 
   return c.json({
     samples: SAMPLE_CUSTOM_STRATEGIES,
-    userStrategies: rows.results,
+    userStrategies,
+    validatorVersion: STRATEGY_VALIDATOR_VERSION,
   });
 });
 
@@ -6625,7 +7071,8 @@ tradingRoutes.post('/strategies/evaluate', async (c) => {
   const limit = Math.min(500, Math.max(120, Number(body.limit || 500)));
 
   const { adapter } = await resolveUserExchangeAdapter(c.env, user.id, 'paper');
-  const candles = await adapter.getKlines(symbol, tf, limit);
+  const klines = await getValidatedKlines(adapter, symbol, tf, limit);
+  const candles = klines.candles;
   const res = evaluateCustomStrategy(langMode, code, candles, tf);
 
   let backtestSummary = null;
@@ -6660,6 +7107,9 @@ tradingRoutes.post('/strategies/evaluate', async (c) => {
     overlay: res.overlay,
     errors: res.errors,
     warnings: res.warnings,
+    diagnostics: res.diagnostics ?? [],
+    validatorVersion: STRATEGY_VALIDATOR_VERSION,
+    dataQuality: klines.dataQuality,
     plots: res.plots,
     markers: res.markers,
     hlines: res.hlines ?? [],
@@ -6708,23 +7158,81 @@ tradingRoutes.post('/strategies', async (c) => {
     ).bind(body.id, user.id).first<{ id: string }>();
 
     if (existing) {
+      // QA007/PT-07: read the whole semantic identity that the previous verdict was about.
+      const before = await c.env.DB.prepare(
+        `SELECT code, language, timeframe FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`
+      )
+        .bind(existing.id, user.id)
+        .first<{ code: string; language?: CustomStrategyLanguage | null; timeframe?: string | null }>()
+        .catch(() => null);
+      const previousFingerprint = before?.code
+        ? await computeStrategyFingerprint({
+            code: before.code,
+            language: before.language ?? 'pine',
+            timeframe: before.timeframe ?? '15m',
+            validatorVersion: STRATEGY_VALIDATOR_VERSION,
+          })
+        : null;
       await c.env.DB.prepare(
         `UPDATE user_strategies SET name = ?, description = ?, language = ?, code = ?, timeframe = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`
       ).bind(name, description, langMode, code, tf, existing.id, user.id).run();
-      const row = await c.env.DB.prepare(`SELECT * FROM user_strategies WHERE id = ?`).bind(existing.id).first();
-      return c.json({ ok: true, strategy: row });
+      // QA007/PT-07: editing the source OR switching the interpreter/timeframe invalidates the
+      // previous verdict; editing only the name/description does not.
+      const invalidated = await invalidateStrategyOnSemanticChange(
+        c.env.DB,
+        user.id,
+        existing.id,
+        previousFingerprint
+      );
+      if (invalidated.invalidated) {
+        await c.env.DB.prepare(
+          `UPDATE bot_configs SET active_custom_strategy_id = NULL, strategy_key = CASE WHEN active_custom_strategy_id = ? THEN 'dollarino_v01' ELSE strategy_key END WHERE user_id = ?`
+        ).bind(existing.id, user.id).run().catch(() => null);
+        await logAudit(
+          c.env.DB,
+          user.id,
+          'SYSTEM',
+          'WARN',
+          `Custom strategy "${name}" changed after validation (${invalidated.staleReason}) — verdict reset to DRAFT and it was disarmed from autonomous execution.`
+        );
+      }
+      const row = await c.env.DB.prepare(`SELECT * FROM user_strategies WHERE id = ?`).bind(existing.id).first<UserStrategyValidationRow>();
+      const gate = await resolveStrategyValidationGate(c.env.DB, user.id, existing.id);
+      return c.json({ ok: true, strategy: row, validation: gate, invalidated: invalidated.invalidated });
     }
   }
 
   const id = randomId('strat');
+  // PT-07: a brand-new strategy starts DRAFT and is NOT auto-armed (`is_active = 0`).
   await c.env.DB.prepare(
-    `INSERT INTO user_strategies (id, user_id, name, description, language, code, timeframe, is_active)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
-  ).bind(id, user.id, name, description, langMode, code, tf).run();
+    `INSERT INTO user_strategies (id, user_id, name, description, language, code, timeframe, is_active, validation_status, validation_engine_version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'DRAFT', ?)`
+  ).bind(id, user.id, name, description, langMode, code, tf, STRATEGY_VALIDATOR_VERSION).run();
 
-  const row = await c.env.DB.prepare(`SELECT * FROM user_strategies WHERE id = ?`).bind(id).first();
-  await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Saved custom ${langMode.toUpperCase()} strategy: ${name}`);
-  return c.json({ ok: true, strategy: row });
+  const row = await c.env.DB.prepare(`SELECT * FROM user_strategies WHERE id = ?`).bind(id).first<UserStrategyValidationRow>();
+  const gate = await resolveStrategyValidationGate(c.env.DB, user.id, id);
+  await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Saved custom ${langMode.toUpperCase()} strategy: ${name} (validation_status=DRAFT)`);
+  return c.json({ ok: true, strategy: row, validation: gate, invalidated: false });
+});
+
+// PT-07: explicit validation endpoint — runs the evaluator over real closed candles and persists
+// VALIDATED/INVALID plus the code hash and a line-addressable report.
+tradingRoutes.post('/strategies/:id/validate', async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json<{ symbol?: string }>().catch(() => ({}) as { symbol?: string });
+  const symbol = normalizeCanonicalSymbol(body.symbol || 'BTCUSDT');
+  const { report, gate } = await validateAndPersistStrategy(c.env.DB, user.id, id, { symbol });
+  if (gate.code === 'STRATEGY_NOT_FOUND') return c.json({ ok: false, code: gate.code, error: gate.reasonFa }, 404);
+  if (gate.code === 'STRATEGY_VALIDATION_UNAVAILABLE') return c.json({ ok: false, code: gate.code, error: gate.reasonFa }, 503);
+  await logAudit(
+    c.env.DB,
+    user.id,
+    'SYSTEM',
+    gate.ok ? 'INFO' : 'WARN',
+    `Custom strategy ${id} validation -> ${gate.status} (validator ${STRATEGY_VALIDATOR_VERSION}, ${report?.candleCount ?? 0} candles, ${report?.errors.length ?? 0} errors)`
+  );
+  return c.json({ ok: gate.ok, status: gate.status, code: gate.code, error: gate.reasonFa || undefined, report, validation: gate });
 });
 
 tradingRoutes.delete('/strategies/:id', async (c) => {
@@ -6743,7 +7251,14 @@ tradingRoutes.post('/strategies/:id/activate', async (c) => {
   const row = await c.env.DB.prepare(
     `SELECT id, name, language, timeframe FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`
   ).bind(id, user.id).first<{ id: string; name: string; language: CustomStrategyLanguage; timeframe: string }>();
-  if (!row) return c.json({ error: 'Custom strategy not found' }, 404);
+  if (!row) return c.json({ error: 'Custom strategy not found', code: 'STRATEGY_NOT_FOUND' }, 404);
+
+  // PT-07: an unvalidated (or edited-since-validation, or INVALID) custom strategy must never be armed.
+  const gate = await resolveStrategyValidationGate(c.env.DB, user.id, id);
+  if (!gate.ok) {
+    await logAudit(c.env.DB, user.id, 'SYSTEM', 'WARN', `Blocked activation of custom strategy ${id}: ${gate.code} (${gate.status}).`);
+    return c.json({ ok: false, code: gate.code, error: gate.reasonFa, validation: gate, report: gate.report }, 409);
+  }
 
   const strategyKey = row.language === 'pine' ? 'custom_pine' : row.language === 'python' ? 'custom_python' : 'custom_visual';
   await toggleTradingEngine(c.env.DB, user.id, 'STRATEGY', true, {
@@ -6755,8 +7270,16 @@ tradingRoutes.post('/strategies/:id/activate', async (c) => {
     `UPDATE bot_configs SET strategy_key = ?, active_custom_strategy_id = ?, entry_timeframe = ?, updated_at = datetime('now') WHERE user_id = ?`
   ).bind(strategyKey, row.id, row.timeframe || '15m', user.id).run();
 
-  await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Activated custom ${row.language.toUpperCase()} strategy "${row.name}" for autonomous execution`);
-  return c.json({ ok: true, strategyKey, activeCustomStrategyId: row.id, name: row.name });
+  await markStrategyActiveStatus(c.env.DB, user.id, row.id, true);
+  await logAudit(c.env.DB, user.id, 'SYSTEM', 'INFO', `Activated custom ${row.language.toUpperCase()} strategy "${row.name}" for autonomous execution (validation_status=ACTIVE, validator ${STRATEGY_VALIDATOR_VERSION})`);
+  return c.json({
+    ok: true,
+    strategyKey,
+    activeCustomStrategyId: row.id,
+    name: row.name,
+    validation: { ...gate, status: 'ACTIVE' as const },
+    report: gate.report,
+  });
 });
 
 // =========================================================================

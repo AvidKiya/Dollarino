@@ -1,0 +1,105 @@
+Dollarino V11.7.5 / QA-009 R4 — GATES SNAPSHOT (typecheck / version guard / contrast / builds / D1 / identity)
+Generated: 2026-12-01T16:34:11Z UTC
+Executed with nothing else running (no wrangler worker, no vitest) — sequential, single process.
+
+== ENVIRONMENT ==
+node: v22.23.5
+npm: 10.9.9
+typescript (resolved from node_modules): 5.9.3
+wrangler: 4.169.1
+vitest: 4.1.12
+
+== GIT IDENTITY (before commit) ==
+HEAD: ab66a7f344e92866e48706f505452bc8cac925de
+branch: main
+tags: v11.7.3-qa007-r2 v11.7.4-qa008-r3 
+tracked files at HEAD: 632
+dirty paths: 107
+remotes: 0 (none — push is owner-side)
+
+== TYPECHECK (npm run typecheck) ==
+
+> @dollarino/core@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+
+> @dollarino/worker@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+
+> @dollarino/web@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+TYPECHECK_EXIT=0
+
+== VERSION GUARD (scripts/version-guard.mjs) ==
+  • Chrome extension version_name          11.7.5             (apps/extension/manifest.json)
+  • Edge extension manifest                11.7.5             (apps/extension/manifests/manifest.edge.json)
+  • Edge extension version_name            11.7.5             (apps/extension/manifests/manifest.edge.json)
+  • Firefox extension manifest             11.7.5             (apps/extension/manifests/manifest.firefox.json)
+  • Android app versionName                11.7.5             (apps/android/app/build.gradle.kts)
+  • Worker /api/health serves the constant ok                 (apps/worker/src/index.ts)
+  • Web PWA cache derives from APP_VERSION ok                 (apps/web/src/main.tsx)
+  • LandingPage derives UI versions from APP_VERSION ok                 (apps/web/src/pages/LandingPage.tsx)
+  • ServicesPage derives UI versions from APP_VERSION ok                 (apps/web/src/pages/ServicesPage.tsx)
+  • QuickWidgetsBar derives UI versions from APP_VERSION ok                 (apps/web/src/components/QuickWidgetsBar.tsx)
+
+✓ All surfaces on 11.7.5
+VERSION_GUARD_EXIT=0
+
+== TEXT CONTRAST AUDIT (scripts/audit-text-contrast.py) ==
+text-color usages resolved: 605   flagged (theme, class): 0
+CONTRAST_EXIT=0
+
+== WEB BUILD (npm run build) ==
+   1.0s     29%      1  1.0s  1.0s  plugin vite:prepare-out-dir · renderStart
+      -       -      2     -     -  plugin vite:css · transform
+
+A "-" means calls of that hook overlapped, so their times include other work.
+To see how much CPU time that hook uses, run the build with `node --cpu-prof`.
+
+Learn more at https://rolldown.rs/reference/InputOptions.checks#bundlertimings
+
+BUILD_EXIT=0
+
+== ANDROID BUNDLE (npm run build:android) ==
+dist/assets/CopyConnectPage-BVuj8cM4.js           203.05 kB │ gzip: 48.77 kB
+dist/assets/index-DxxGZUIR.js                     261.30 kB │ gzip: 90.44 kB
+dist/assets/AdminPage-DYuhC5hx.js                 278.66 kB │ gzip: 60.59 kB
+
+✓ built in 2.58s
+[Dollarino Android] Step 3/3: Syncing compiled assets into apps/android/app/src/main/assets/public...
+[Dollarino Android] Bundled 115 local web/UI files (v11.7.5) into Android APK assets.
+[Dollarino Android] Asset bundle ready! Open apps/android in Android Studio or run `gradle assembleDebug` (or pass --gradle) to compile the APK.
+ANDROID_EXIT=0
+
+== EXTENSIONS (node scripts/build-extensions.mjs) ==
+Built chrome: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension.zip (423669 bytes)
+Built chrome: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension-chrome.zip (423669 bytes)
+Built chrome: /home/user/exports/dollarino-extension-chrome-v11.7.5.zip (423669 bytes)
+Built edge: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension-edge.zip (423677 bytes)
+Built edge: /home/user/exports/dollarino-extension-edge-v11.7.5.zip (423677 bytes)
+Built firefox: /home/user/Dollarino/apps/web/public/downloads/dollarino-extension-firefox.zip (423745 bytes)
+Built firefox: /home/user/exports/dollarino-extension-firefox-v11.7.5.zip (423745 bytes)
+EXT_EXIT=0
+
+== D1 MIGRATION COUNT vs APPLIED (fresh state .wrangler/state-qa009r4) ==
+migrations/*.sql files: 61
+applied in the fresh state (✅ rows in MIGRATIONS-QA009R4.txt): 61
+MATCH=YES (migrations/*.sql = 61)
+│ 0059_qa_fixes_security_and_integrity.sql         │ ✅     │
+├──────────────────────────────────────────────────┼────────┤
+│ 0060_pt_pro_trader_data_honesty.sql              │ ✅     │
+├──────────────────────────────────────────────────┼────────┤
+│ 0061_qa007_strategy_verdict_identity.sql         │ ✅     │
+└──────────────────────────────────────────────────┴────────┘
+
+== EXTENSION ARTIFACT SIZES (exports/) ==
+423669 /home/user/exports/dollarino-extension-chrome-v11.7.5.zip
+423677 /home/user/exports/dollarino-extension-edge-v11.7.5.zip
+423745 /home/user/exports/dollarino-extension-firefox-v11.7.5.zip
+
+== PAPER GUARD: .dev.vars sha256 (must equal e0359a0e…fcb25d1) ==
+e0359a0e2d15929cd609f1ee526106e3e181d8d9d7f21998438e941acfcb25d1  .dev.vars
+
+SNAPSHOT_DONE

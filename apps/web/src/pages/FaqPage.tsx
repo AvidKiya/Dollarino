@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ThemedImg } from '../components/ThemedImg';
 import { ChevronDown, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { Lang } from '../lib/i18n';
@@ -33,7 +34,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
           title: 'شکار نهنگ‌ها، باکس مارجین ایزوله و خزانه ۲۴/۷',
           steps: [
             '۱. در صفحه «کپی‌ترید و اتصال»، از لیست «۱۰ تریدر برتر» یا تب «ولت‌های دلخواه من» آدرس ولت را انتخاب کنید (فقط خریدهای بعد از فالو کپی می‌شوند).',
-            '۲. با «تنظیم قوانین پرو» برای هر تریدر باکس سرمایه مستقل، سقف ضرر روزانه، TP1/2/3 + Moonbag، SL و Break-Even بگذارید و «بک‌تست ۷ روزه» بگیرید.',
+            '۲. با «تنظیم قوانین پرو» برای هر تریدر باکس سرمایه مستقل، سقف ضرر روزانه، TP1/2/3 + Moonbag، SL و Break-Even بگذارید و «شبیه‌سازی ۷ روزه» بگیرید (تخمینی با دادهٔ نمایشی، نه تاریخچهٔ تأییدشدهٔ کیف).',
             '۳. حالت اجرا را بین «Trust 1-Click» (تایید داخل تراست‌ولت شما) یا «خزانه ۲۴/۷» (سوآپ خودکار با کلید خصوصی قابل بک‌آپ) انتخاب کنید.',
           ],
         },
@@ -95,7 +96,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
           title: 'Top-10 Smart Money, Isolated Margin Boxes & 24/7 Copy-Vault',
           steps: [
             '1. On Copy-Trade Hub V2, select from the Top-10 leaderboard or add any custom wallet (strictly copies new positions opened after follow time).',
-            '2. Configure each trader’s isolated margin box, daily loss limit, TP1/2/3 + Moonbag, SL, Trailing & Break-Even, then run the 7-day backtest.',
+            '2. Configure each trader’s isolated margin box, daily loss limit, TP1/2/3 + Moonbag, SL, Trailing & Break-Even, then run the 7-day simulation (estimated, on demo data — not verified wallet history).',
             '3. Pick Manual Trust Wallet Approval or 24/7 Auto Copy-Vault (automated execution with password-verified private key backup).',
           ],
         },
@@ -270,7 +271,7 @@ export function FaqPage({ lang }: { lang: Lang }) {
         {tutorials.map((tut) => (
           <div key={tut.title} className="panel rounded-[26px] overflow-hidden border hairline flex flex-col">
             <div className="relative h-36 overflow-hidden">
-              <img src={tut.img} alt={tut.title} className="w-full h-full object-cover" />
+              <ThemedImg src={tut.img} alt={tut.title} className="w-full h-full object-cover" />
               <div className="absolute inset-0 bg-gradient-to-t from-[#081022] via-[#081022]/35 to-transparent flex items-end p-4">
                 <div>
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-black">

@@ -69,6 +69,14 @@ export function InlineMyAiHub({
   const [rules, setRules] = useState<TrainedAIRules | null>(null);
   const [isActive, setIsActive] = useState(false);
   const [isTrained, setIsTrained] = useState(false);
+  /** PT-05: the shared readiness verdict returned by GET /api/my-ai (one invariant, every surface). */
+  const [readiness, setReadiness] = useState<{
+    readyForTrading: boolean;
+    blockedCode: string | null;
+    blockedReasonFa: string | null;
+    selectedButNotReady: boolean;
+    isActiveForTrading: boolean;
+  } | null>(null);
   const [messages, setMessages] = useState<MyAiMessage[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -97,11 +105,19 @@ export function InlineMyAiHub({
           training_notes?: string;
           rules: TrainedAIRules;
         };
+        readiness?: {
+          readyForTrading: boolean;
+          blockedCode: string | null;
+          blockedReasonFa: string | null;
+          selectedButNotReady: boolean;
+          isActiveForTrading: boolean;
+        } | null;
         messages: MyAiMessage[];
       }>('/api/my-ai');
       setAgentName(res.agent.name);
       setRules(res.agent.rules);
       setIsActive(Boolean(res.agent.is_active_for_trading));
+      setReadiness(res.readiness ?? null);
       setIsTrained(
         typeof res.agent.isTrained === 'boolean'
           ? res.agent.isTrained
@@ -319,6 +335,19 @@ export function InlineMyAiHub({
               <PauseCircle className="w-3.5 h-3.5" />
               <span>{isFa ? 'توقف' : 'Pause'}</span>
             </button>
+          )}
+          {readiness && !readiness.readyForTrading && (
+            <div className="mb-2 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-200 text-[11px] leading-5">
+              <span className="font-black">{isFa ? 'آماده معامله نیست: ' : 'Not ready to trade: '}</span>
+              {readiness.blockedReasonFa || (isFa ? 'ابتدا حداقل یک قانون یا استراتژی آموزش دهید.' : 'Teach at least one rule or strategy first.')}
+              {readiness.selectedButNotReady && (
+                <span className="block mt-0.5 opacity-80">
+                  {isFa
+                    ? 'این موتور در انتخاب شما ثبت شده است، اما تا پایان آموزش/شفاف‌سازی در فهرست موتورهای قابل معامله قرار نمی‌گیرد.'
+                    : 'This engine is recorded as selected, but stays out of the tradable engine list until training/clarification completes.'}
+                </span>
+              )}
+            </div>
           )}
           <button
             type="button"

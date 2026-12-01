@@ -17,11 +17,15 @@ import {
   type StrategySignalOutput,
 } from '@dollarino/core';
 import { runAutonomousAITrader } from '../ai/providers.js';
-import { randomId } from '../crypto.js';
+import { randomId, sha256Hex } from '../crypto.js';
 import type { Env } from '../env.js';
 import { resolveUserExchangeAdapter } from '../exchanges/factory.js';
 import { getExchangeMarkets, MAJOR_LIQUID_COINS } from '../exchanges/markets.js';
-import { compileTrainedRulesToVisualDef, DEFAULT_TRAINED_RULES, type TrainedAIRules } from '../routes/my-ai.js';
+import { compileTrainedRulesToVisualDef } from '../routes/my-ai.js';
+// PT-05: the engine layer reads the rule contract and readiness from the shared modules, not from
+// the HTTP route module, so API / toggle / bulk-select / executor all apply ONE invariant.
+import { DEFAULT_TRAINED_RULES, type TrainedAIRules } from './my-ai-rules.js';
+import { resolveMyAiReadinessFromRow } from './my-ai-readiness.js';
 import { publishSignalBroadcast, publishSignalClosedCard } from '../telegram/publisher.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { checkPreTradeOnboardingGate } from './onboarding-gate.js';
@@ -389,16 +393,26 @@ export class TradingBotCoordinator implements DurableObject {
       copyCount = metaCached.copyCount;
     } else {
       const [agentRow, activeCopyRow] = await Promise.all([
-        this.env.DB.prepare(`SELECT is_active_for_trading FROM user_ai_agents WHERE user_id = ? LIMIT 1`)
+        this.env.DB.prepare(
+          `SELECT is_active_for_trading, training_notes, system_rules_json, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+        )
           .bind(userId)
-          .first<{ is_active_for_trading: number }>()
+          .first<{
+            is_active_for_trading: number;
+            training_notes: string | null;
+            system_rules_json: string | null;
+            last_trained_at: string | null;
+          }>()
           .catch(() => null),
         this.env.DB.prepare(`SELECT COUNT(*) as cnt FROM copy_subscriptions WHERE user_id = ? AND is_active = 1`)
           .bind(userId)
           .first<{ cnt: number }>()
           .catch(() => ({ cnt: 0 })),
       ]);
-      agentActive = Boolean(agentRow?.is_active_for_trading);
+      // QA007/PT-05: the executor consumes `armed AND eligible` — the same value the API, the
+      // engine selector and the dashboard report. The raw switch alone is never enough: an armed
+      // but untrained/ambiguous agent must produce no signals.
+      agentActive = resolveMyAiReadinessFromRow(agentRow).effectiveActive;
       copyCount = Number(activeCopyRow?.cnt ?? 0);
       await this.state.storage.put(metaKey, { ts: Date.now(), agentActive, copyCount }).catch(() => {});
     }
@@ -474,25 +488,36 @@ export class TradingBotCoordinator implements DurableObject {
           }>(),
       runMyAi
         ? this.env.DB.prepare(
-            `SELECT name, training_notes, system_rules_json, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+            `SELECT name, training_notes, system_rules_json, last_trained_at, is_active_for_trading FROM user_ai_agents WHERE user_id = ? LIMIT 1`
           )
             .bind(userId)
-            .first<{ name: string; training_notes: string; system_rules_json: string; last_trained_at: string | null }>()
+            .first<{
+              name: string;
+              training_notes: string;
+              system_rules_json: string;
+              last_trained_at: string | null;
+              is_active_for_trading?: number | null;
+            }>()
             .catch(() => null)
         : Promise.resolve(null),
       runStrategy && cfg.active_custom_strategy_id &&
       (cfg.strategy_key === 'custom_pine' || cfg.strategy_key === 'custom_python' || cfg.strategy_key === 'custom_visual')
-        ? this.env.DB.prepare(`SELECT language, code FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`)
+        ? this.env.DB.prepare(
+            `SELECT language, code, validation_status, validated_code_hash FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`
+          )
             .bind(cfg.active_custom_strategy_id, userId)
-            .first<{ language: CustomStrategyLanguage; code: string }>()
+            .first<{
+              language: CustomStrategyLanguage;
+              code: string;
+              validation_status?: string | null;
+              validated_code_hash?: string | null;
+            }>()
             .catch(() => null)
         : Promise.resolve(null),
     ]);
 
-    const myAiTrained = Boolean(
-      prefetchedAgent &&
-        (prefetchedAgent.last_trained_at || String(prefetchedAgent.training_notes || '').trim().length > 0)
-    );
+    // PT-05: identical readiness invariant as the API/engine selector (engine/my-ai-readiness.ts).
+    const myAiTrained = resolveMyAiReadinessFromRow(prefetchedAgent).readyForTrading;
     let effectiveRunMyAi = runMyAi;
     if (runMyAi && !myAiTrained) {
       effectiveRunMyAi = false;
@@ -721,7 +746,12 @@ export class TradingBotCoordinator implements DurableObject {
     activeScanModes: { centralAi: boolean; myAi: boolean; strategy: boolean },
     prefetched?: {
       agentRow?: { name: string; training_notes?: string | null; system_rules_json: string; last_trained_at?: string | null } | null;
-      customStratRow?: { language: CustomStrategyLanguage; code: string } | null;
+      customStratRow?: {
+        language: CustomStrategyLanguage;
+        code: string;
+        validation_status?: string | null;
+        validated_code_hash?: string | null;
+      } | null;
     }
   ): Promise<boolean> {
     const marketType: MarketType = cfg.market_type ?? 'FUTURES';
@@ -1057,26 +1087,24 @@ export class TradingBotCoordinator implements DurableObject {
           prefetched?.agentRow !== undefined
             ? prefetched.agentRow
             : await this.env.DB.prepare(
-                `SELECT name, training_notes, system_rules_json, last_trained_at FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+                `SELECT name, training_notes, system_rules_json, last_trained_at, is_active_for_trading FROM user_ai_agents WHERE user_id = ? LIMIT 1`
               )
                 .bind(userId)
-                .first<{ name: string; training_notes: string; system_rules_json: string; last_trained_at: string | null }>()
+                .first<{
+              name: string;
+              training_notes: string;
+              system_rules_json: string;
+              last_trained_at: string | null;
+              is_active_for_trading?: number | null;
+            }>()
                 .catch(() => null);
-        const rowTrained = Boolean(
-          agentRow && (agentRow.last_trained_at || String(agentRow.training_notes || '').trim().length > 0)
-        );
-        if (!agentRow || !rowTrained) {
+        // PT-05: single readiness gate — an untrained or still-ambiguous agent produces NO signals,
+        // no matter which door armed it (activate route, bulk selector, toggle or legacy config).
+        const rowReadiness = resolveMyAiReadinessFromRow(agentRow);
+        if (!agentRow || !rowReadiness.readyForTrading) {
           continue;
         }
-        let rules: TrainedAIRules = DEFAULT_TRAINED_RULES;
-        try {
-          rules = { ...DEFAULT_TRAINED_RULES, ...(JSON.parse(agentRow.system_rules_json || '{}') as Partial<TrainedAIRules>) };
-        } catch {
-          rules = DEFAULT_TRAINED_RULES;
-        }
-        if (rules.needsClarification) {
-          continue;
-        }
+        const rules: TrainedAIRules = rowReadiness.rules;
         myAiDirectionGuard = rules.directionMode;
         const visualDef = compileTrainedRulesToVisualDef(rules, agentRow.name);
         const evalRes = evaluateCustomStrategy('visual', JSON.stringify(visualDef), ltfClosed, cfg.entry_timeframe);
@@ -1091,13 +1119,41 @@ export class TradingBotCoordinator implements DurableObject {
           const customRow =
             prefetched?.customStratRow !== undefined
               ? prefetched.customStratRow
-              : await this.env.DB.prepare(`SELECT language, code FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`)
+              : await this.env.DB.prepare(
+                  `SELECT language, code, validation_status, validated_code_hash FROM user_strategies WHERE id = ? AND user_id = ? LIMIT 1`
+                )
                   .bind(cfg.active_custom_strategy_id, userId)
-                  .first<{ language: CustomStrategyLanguage; code: string }>();
+                  .first<{
+                    language: CustomStrategyLanguage;
+                    code: string;
+                    validation_status?: string | null;
+                    validated_code_hash?: string | null;
+                  }>();
 
           if (customRow?.code) {
+            // PT-07: an executor-level gate on top of the evaluator — a strategy marked INVALID, or
+            // whose stored code no longer matches the hash it was validated with, never trades.
+            const codeHash = await sha256Hex(customRow.code);
+            const validationGateOk =
+              String(customRow.validation_status || 'DRAFT') !== 'INVALID' &&
+              (!customRow.validated_code_hash || customRow.validated_code_hash === codeHash);
             const evalRes = evaluateCustomStrategy(customRow.language, customRow.code, ltfClosed, cfg.entry_timeframe);
-            if (evalRes.valid) outputs = evalRes.signals;
+            if (evalRes.valid && validationGateOk) {
+              outputs = evalRes.signals;
+            } else if (!validationGateOk) {
+              const warnKey = `strat_invalid_warn_${userId}_${cfg.active_custom_strategy_id}`;
+              const lastWarn = (await this.state.storage.get<number>(warnKey)) ?? 0;
+              if (Date.now() - lastWarn > 6 * 3600_000) {
+                await this.state.storage.put(warnKey, Date.now()).catch(() => {});
+                await logAudit(
+                  this.env.DB,
+                  userId,
+                  'SYSTEM',
+                  'WARN',
+                  `Custom strategy ${cfg.active_custom_strategy_id} is not validated (status=${customRow.validation_status || 'DRAFT'}, hash match=${customRow.validated_code_hash === codeHash}); it produced no signals. Re-validate it in the Strategy IDE.`
+                ).catch(() => {});
+              }
+            }
           }
         }
 

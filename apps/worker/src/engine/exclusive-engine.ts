@@ -1,4 +1,13 @@
 import { logAudit } from './executor.js';
+import { describeStrategyBlocked, resolveStrategyValidationGate } from './strategy-validation.js';
+import {
+  describeMyAiBlocked,
+  resolveMyAiReadiness,
+  resolveMyAiReadinessFromRow,
+  type MyAiAgentRowLike,
+  type MyAiBlockedCode,
+  type MyAiReadiness,
+} from './my-ai-readiness.js';
 
 export type TradingEngineChoice =
   | 'CENTRAL_AI'
@@ -24,6 +33,25 @@ export interface ActiveEngineState {
   myAiActive: boolean;
   sniperEnabled: boolean;
   activeCopyTradersCount: number;
+  /** PT-05: MY_AI readiness, reported by every engine endpoint so no surface can disagree. */
+  myAiTrained: boolean;
+  myAiReadyForTrading: boolean;
+  myAiBlockedCode: MyAiBlockedCode;
+  myAiBlockedReasonFa: string | null;
+  /** PT-05: the user asked for MY_AI but it is not ready — "selected, not tradable". */
+  myAiSelectedButNotReady: boolean;
+  /** QA007/PT-05: the stored explicit switch, reported separately from eligibility. */
+  myAiArmedByUser: boolean;
+  /** QA007/PT-05: armed AND eligible (identical to `myAiActive`, named for the contract). */
+  myAiEffectiveActive: boolean;
+}
+
+/** PT-05: an engine the user requested that the readiness invariant refused to arm. */
+export interface BlockedEngineSelection {
+  engine: TradingEngineChoice;
+  code: string;
+  reasonFa: string;
+  selectedButNotReady: boolean;
 }
 
 export function normalizeEngineArray(raw: unknown): TradingEngineChoice[] {
@@ -113,7 +141,8 @@ export async function getActiveEngineState(db: D1Database, userId: string): Prom
   const [cfg, agent, copyCnt] = await Promise.all([
     db
       .prepare(
-        `SELECT bot_state, strategy_key, active_engines_json, COALESCE(sniper_enabled, 0) AS sniper_enabled
+        `SELECT bot_state, strategy_key, active_engines_json, COALESCE(sniper_enabled, 0) AS sniper_enabled,
+                COALESCE(my_ai_requested, 0) AS my_ai_requested
          FROM bot_configs WHERE user_id = ? LIMIT 1`
       )
       .bind(userId)
@@ -122,12 +151,16 @@ export async function getActiveEngineState(db: D1Database, userId: string): Prom
         strategy_key: string;
         active_engines_json?: string | null;
         sniper_enabled?: number;
+        my_ai_requested?: number;
       }>()
       .catch(() => null),
     db
-      .prepare(`SELECT is_active_for_trading FROM user_ai_agents WHERE user_id = ? LIMIT 1`)
+      .prepare(
+        `SELECT id, user_id, name, training_notes, system_rules_json, is_active_for_trading, last_trained_at
+         FROM user_ai_agents WHERE user_id = ? LIMIT 1`
+      )
       .bind(userId)
-      .first<{ is_active_for_trading: number }>()
+      .first<MyAiAgentRowLike>()
       .catch(() => null),
     db
       .prepare(`SELECT COUNT(*) as cnt FROM copy_subscriptions WHERE user_id = ? AND is_active = 1`)
@@ -138,7 +171,24 @@ export async function getActiveEngineState(db: D1Database, userId: string): Prom
 
   const botState = cfg?.bot_state || 'STOPPED';
   const strategyKey = cfg?.strategy_key || 'dollarino_v01';
-  const myAiActive = Boolean(agent?.is_active_for_trading);
+  // PT-05: readiness is derived from the same invariant everywhere, never from the raw flag alone.
+  const myAiReadiness = resolveMyAiReadinessFromRow(agent);
+  const myAiActive = myAiReadiness.isActiveForTrading && myAiReadiness.readyForTrading;
+  const myAiRequested = (() => {
+    // PT-05: intent is stored separately from the tradable list, so "selected but not ready"
+    // survives a refresh and can never be confused with "armed".
+    if (Number(cfg?.my_ai_requested ?? 0) === 1) return true;
+    const raw = cfg?.active_engines_json;
+    if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+      try {
+        const arr = JSON.parse(raw) as unknown;
+        if (Array.isArray(arr)) return normalizeEngineArray(arr).includes('MY_AI');
+      } catch {
+        // fall through to the heuristic below
+      }
+    }
+    return strategyKey === 'my_custom_ai' || myAiReadiness.isActiveForTrading;
+  })();
   const sniperEnabled = Boolean(cfg?.sniper_enabled);
   const activeCopyTradersCount = Number(copyCnt?.cnt ?? 0);
   const isBotRunning = botState === 'RUNNING_PAPER' || botState === 'RUNNING_LIVE';
@@ -168,6 +218,13 @@ export async function getActiveEngineState(db: D1Database, userId: string): Prom
     myAiActive,
     sniperEnabled,
     activeCopyTradersCount,
+    myAiTrained: myAiReadiness.isTrained,
+    myAiReadyForTrading: myAiReadiness.readyForTrading,
+    myAiBlockedCode: myAiReadiness.blockedCode,
+    myAiBlockedReasonFa: myAiReadiness.blockedReasonFa,
+    myAiSelectedButNotReady: Boolean(myAiRequested && !myAiReadiness.readyForTrading),
+    myAiArmedByUser: myAiReadiness.armedByUser,
+    myAiEffectiveActive: myAiActive,
   };
 }
 
@@ -175,6 +232,11 @@ export async function getActiveEngineState(db: D1Database, userId: string): Prom
  * Sets the exact user-selected set of active engines (single OR simultaneous).
  * Does NOT auto-start the bot (bot_state stays unchanged unless explicitly changed elsewhere).
  * Strictly enforces isolation: engines NOT in `engines` never fire trades!
+ *
+ * PT-05: MY_AI goes through the SAME readiness invariant as `POST /api/my-ai/activate`. An
+ * untrained (or still-ambiguous) agent is recorded as *requested* but is never written into the
+ * tradable engine list, never flips `is_active_for_trading`, never becomes `strategy_key`, and the
+ * caller gets an explicit `blockedEngines` entry instead of a silent success.
  */
 export async function setActiveTradingEngines(
   db: D1Database,
@@ -185,33 +247,64 @@ export async function setActiveTradingEngines(
     customStrategyId?: string | null;
     auditSource?: string;
   }
-): Promise<ActiveEngineState> {
+): Promise<ActiveEngineState & { blockedEngines: BlockedEngineSelection[]; myAiReadiness: MyAiReadiness }> {
   const unique = normalizeEngineArray(engines);
   const hasCentralAi = unique.includes('CENTRAL_AI');
-  const hasMyAi = unique.includes('MY_AI');
+  const requestsMyAi = unique.includes('MY_AI');
   const hasStrategy = unique.includes('STRATEGY');
   const hasCopy = unique.includes('COPY_TRADE');
   const hasSniper = unique.includes('LISTING_SNIPER');
 
+  const myAiReadiness = await resolveMyAiReadiness(db, userId);
+  const myAiBlocked = requestsMyAi ? describeMyAiBlocked(myAiReadiness) : null;
+  const hasMyAi = requestsMyAi && !myAiBlocked;
+  const blockedEngines: BlockedEngineSelection[] = myAiBlocked ? [myAiBlocked] : [];
+
   const currentCfg = await db
-    .prepare(`SELECT strategy_key FROM bot_configs WHERE user_id = ? LIMIT 1`)
+    .prepare(`SELECT strategy_key, active_custom_strategy_id FROM bot_configs WHERE user_id = ? LIMIT 1`)
     .bind(userId)
-    .first<{ strategy_key: string }>()
+    .first<{ strategy_key: string; active_custom_strategy_id?: string | null }>()
     .catch(() => null);
 
+  // PT-07: STRATEGY is armed only when the referenced custom strategy passed validation for the
+  // exact code text stored now. Otherwise it is recorded as blocked, exactly like an untrained MY_AI.
+  const strategyCandidateId = opts?.customStrategyId ?? currentCfg?.active_custom_strategy_id ?? null;
+  const strategyGate = hasStrategy && strategyCandidateId
+    ? await resolveStrategyValidationGate(db, userId, strategyCandidateId)
+    : null;
+  const strategyBlocked = hasStrategy && strategyGate && !strategyGate.ok
+    ? {
+        engine: 'STRATEGY' as TradingEngineChoice,
+        code: String(strategyGate.code || 'STRATEGY_NOT_VALIDATED'),
+        reasonFa: describeStrategyBlocked(strategyGate),
+        selectedButNotReady: true,
+      }
+    : null;
+  const hasValidStrategy = hasStrategy && !strategyBlocked;
+  if (strategyBlocked) blockedEngines.push(strategyBlocked);
+
+  // What is actually persisted as tradable: MY_AI/STRATEGY only when their invariants allow it.
+  let tradable = hasMyAi ? unique : unique.filter((e) => e !== 'MY_AI');
+  if (!hasValidStrategy) tradable = tradable.filter((e) => e !== 'STRATEGY');
+
   let nextStrategyKey = opts?.strategyKey || currentCfg?.strategy_key || 'dollarino_v01';
-  if (hasStrategy && (nextStrategyKey === 'ai_autonomous_agent' || nextStrategyKey === 'my_custom_ai' || nextStrategyKey === 'copy_trade')) {
+  if (hasValidStrategy && (nextStrategyKey === 'ai_autonomous_agent' || nextStrategyKey === 'my_custom_ai' || nextStrategyKey === 'copy_trade')) {
     nextStrategyKey = 'dollarino_v01';
   } else if (!hasStrategy) {
     if (hasCentralAi) nextStrategyKey = 'ai_autonomous_agent';
     else if (hasMyAi) nextStrategyKey = 'my_custom_ai';
     else if (hasCopy) nextStrategyKey = 'copy_trade';
   }
+  // An untrained MY_AI must never leave the account keyed to `my_custom_ai`.
+  if (!hasMyAi && nextStrategyKey === 'my_custom_ai' && !opts?.strategyKey) {
+    nextStrategyKey = hasCentralAi ? 'ai_autonomous_agent' : hasCopy ? 'copy_trade' : 'dollarino_v01';
+  }
 
   const aiGateEnabled = hasCentralAi ? 1 : 0;
   const sniperEnabled = hasSniper ? 1 : 0;
+  const myAiRequestedFlag = requestsMyAi ? 1 : 0;
 
-  if (opts?.customStrategyId !== undefined) {
+  if (opts?.customStrategyId !== undefined && hasValidStrategy) {
     await db
       .prepare(
         `UPDATE bot_configs
@@ -220,10 +313,19 @@ export async function setActiveTradingEngines(
              active_custom_strategy_id = ?,
              ai_gate_enabled = ?,
              sniper_enabled = ?,
+             my_ai_requested = ?,
              updated_at = datetime('now')
          WHERE user_id = ?`
       )
-      .bind(JSON.stringify(unique), nextStrategyKey, opts.customStrategyId, aiGateEnabled, sniperEnabled, userId)
+      .bind(
+        JSON.stringify(tradable),
+        nextStrategyKey,
+        opts.customStrategyId,
+        aiGateEnabled,
+        sniperEnabled,
+        myAiRequestedFlag,
+        userId
+      )
       .run()
       .catch(() => {});
   } else {
@@ -234,28 +336,33 @@ export async function setActiveTradingEngines(
              strategy_key = ?,
              ai_gate_enabled = ?,
              sniper_enabled = ?,
+             my_ai_requested = ?,
              updated_at = datetime('now')
          WHERE user_id = ?`
       )
-      .bind(JSON.stringify(unique), nextStrategyKey, aiGateEnabled, sniperEnabled, userId)
+      .bind(JSON.stringify(tradable), nextStrategyKey, aiGateEnabled, sniperEnabled, myAiRequestedFlag, userId)
       .run()
       .catch(() => {});
   }
 
-  if (hasMyAi) {
+  if (requestsMyAi) {
+    // Creating the row is safe: it starts UNTRAINED and inactive, exactly like the MyAI page does.
     await db
       .prepare(
         `INSERT OR IGNORE INTO user_ai_agents (id, user_id, name, training_notes, system_rules_json, is_active_for_trading)
-         VALUES (?, ?, 'هوش مصنوعی شخصی من', '', '{}', 1)`
+         VALUES (?, ?, 'هوش مصنوعی شخصی من', '', '{}', 0)`
       )
       .bind(`myai_${userId.slice(-12)}`, userId)
       .run()
       .catch(() => {});
   }
 
+  // PT-05: the stored flag is a pure function of readiness — never of the request alone.
+  const postInsertReadiness = requestsMyAi ? await resolveMyAiReadiness(db, userId) : myAiReadiness;
+  const armedFlag = requestsMyAi && postInsertReadiness.readyForTrading ? 1 : 0;
   await db
     .prepare(`UPDATE user_ai_agents SET is_active_for_trading = ?, updated_at = datetime('now') WHERE user_id = ?`)
-    .bind(hasMyAi ? 1 : 0, userId)
+    .bind(armedFlag, userId)
     .run()
     .catch(() => {});
 
@@ -272,11 +379,14 @@ export async function setActiveTradingEngines(
     db,
     userId,
     'SYSTEM',
-    'INFO',
-    `Active engines updated -> [${unique.join(', ') || 'NONE'}]${opts?.auditSource ? ` via ${opts.auditSource}` : ''}`
+    blockedEngines.length ? 'WARN' : 'INFO',
+    `Active engines updated -> [${tradable.join(', ') || 'NONE'}]` +
+      `${blockedEngines.length ? ` | blocked: ${blockedEngines.map((b) => `${b.engine}(${b.code})`).join(', ')}` : ''}` +
+      `${opts?.auditSource ? ` via ${opts.auditSource}` : ''}`
   ).catch(() => {});
 
-  return getActiveEngineState(db, userId);
+  const state = await getActiveEngineState(db, userId);
+  return { ...state, blockedEngines, myAiReadiness: postInsertReadiness };
 }
 
 export async function toggleTradingEngine(
@@ -285,11 +395,14 @@ export async function toggleTradingEngine(
   engine: TradingEngineChoice,
   enabled: boolean,
   opts?: { strategyKey?: string; customStrategyId?: string | null; auditSource?: string }
-): Promise<ActiveEngineState> {
+): Promise<ActiveEngineState & { blockedEngines: BlockedEngineSelection[]; myAiReadiness: MyAiReadiness }> {
   const cur = await getActiveEngineState(db, userId);
   const next = new Set<TradingEngineChoice>(cur.activeEngines);
   if (enabled) next.add(engine);
   else next.delete(engine);
+  // PT-05: a "requested but not ready" MY_AI must survive a toggle of another engine, otherwise
+  // turning CENTRAL_AI on/off would silently erase the user's MY_AI request.
+  if (engine !== 'MY_AI' && cur.myAiSelectedButNotReady) next.add('MY_AI');
   return setActiveTradingEngines(db, userId, Array.from(next), opts);
 }
 

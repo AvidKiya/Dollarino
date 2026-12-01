@@ -45,7 +45,7 @@ import { ConfirmTradeSheet, type PendingTradeConfirmation } from '../components/
 import { SymbolPicker, type ExchangeMarket } from '../components/SymbolPickerModal';
 import { TpSlModeSwitch } from '../components/TpSlModeSwitch';
 import { TrustWalletTradePlaybook } from '../components/TrustWalletTradePlaybook';
-import { apiFetch } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
 import { coinDisplayName, formatTomanEq } from '../lib/format';
 import type { Lang } from '../lib/i18n';
 import {
@@ -79,6 +79,20 @@ interface OverviewResponse {
   };
   kbosOverlays?: KbosChartOverlays;
   customOverlays?: CustomStrategyChartOverlay | null;
+  /** PT-06: where these candles came from and what the validity boundary had to repair. */
+  dataQuality?: CandleDataQualityUi;
+  htfDataQuality?: CandleDataQualityUi;
+}
+
+/** PT-06: the slice of the worker's CandleDataQuality report the terminal displays. */
+interface CandleDataQualityUi {
+  source: string;
+  receivedCount: number;
+  validCount: number;
+  repairedCount: number;
+  droppedCount: number;
+  duplicateCount: number;
+  lastCandleOpen: boolean;
 }
 
 interface ChartAIResult {
@@ -105,6 +119,23 @@ interface PriceAlertItem {
   is_active: number;
   triggered_at?: string | null;
   created_at: string;
+}
+
+/**
+ * PT-12: pull the machine-readable geometry violations out of an order refusal so the ticket can
+ * point at the exact field (SL side, TP ordering, tick size, min notional, stale price ...) instead
+ * of only repeating one generic sentence.
+ */
+function extractOrderViolations(err: unknown): Array<{ field: string; code: string; messageFa: string }> {
+  if (!(err instanceof ApiError)) return [];
+  const raw = err.payload?.violations;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((v) => {
+      const o = (v ?? {}) as { field?: unknown; code?: unknown; messageFa?: unknown };
+      return { field: String(o.field ?? ''), code: String(o.code ?? ''), messageFa: String(o.messageFa ?? '') };
+    })
+    .filter((v) => v.field || v.code);
 }
 
 function fmtPx(v?: number | string): string {
@@ -207,10 +238,16 @@ export function TerminalPage({
     serviceFeeRatePct?: number;
     exchangeFeeRoundtripPct?: number;
     estimatedFeesUsd?: number;
+    maxSlippagePct?: number;
+    previewVersion?: string;
+    scannerVersion?: string;
     approved: boolean;
     reasonMessage: string;
   } | null>(null);
   const [previewError, setPreviewError] = useState('');
+  /** PT-12: per-field order-schema refusals (shared by the live preview and the submit path). */
+  const [orderViolations, setOrderViolations] = useState<Array<{ field: string; code: string; messageFa: string }>>([]);
+  const previewSeqRef = useRef(0);
   const [marginPct, setMarginPct] = useState<number>(Math.max(1, Math.min(100, Number(data.config.margin_pct || 10))));
   const [easyUsdDraft, setEasyUsdDraft] = useState<string | null>(null);
   const [stopLoss, setStopLoss] = useState('');
@@ -572,6 +609,9 @@ export function TerminalPage({
       estimatedFeesUsd: serverPreview?.estimatedFeesUsd ?? Number((marginEst * effectiveLev * 0.001).toFixed(4)),
       serviceFeeRatePct: serverPreview?.serviceFeeRatePct ?? 0,
       exchangeFeeRoundtripPct: serverPreview?.exchangeFeeRoundtripPct ?? 0.1,
+      maxSlippagePct: serverPreview?.maxSlippagePct ?? 1.5,
+      previewVersion: serverPreview?.previewVersion ?? null,
+      scannerVersion: serverPreview?.scannerVersion ?? null,
       riskRewardRatio: serverPreview?.riskRewardRatio,
       stopLoss: effSl,
       tp1: effTp1,
@@ -584,6 +624,7 @@ export function TerminalPage({
   const placeOrder = async () => {
     setSubmitting(true);
     setOrderMsg('');
+    setOrderViolations([]);
     try {
       const res = await apiFetch<{ ok: boolean; error?: string; pendingOrderId?: string }>('/api/trading/orders/manual', {
         method: 'POST',
@@ -616,6 +657,8 @@ export function TerminalPage({
     } catch (err) {
       setPendingConfirm(null);
       tgNotifyHaptic('error');
+      // PT-12: the refusal carries field-level violations; show them, not just the headline.
+      setOrderViolations(extractOrderViolations(err));
       setOrderMsg(err instanceof Error ? err.message : 'Order failed');
     } finally {
       setSubmitting(false);
@@ -719,6 +762,8 @@ export function TerminalPage({
     if (orderType === 'MARKET' && !(lastPx > 0)) return;
 
     let cancelled = false;
+    const seq = ++previewSeqRef.current;
+    const ctrl = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
         const res = await apiFetch<{
@@ -735,11 +780,15 @@ export function TerminalPage({
             serviceFeeRatePct?: number;
             exchangeFeeRoundtripPct?: number;
             estimatedFeesUsd?: number;
+            maxSlippagePct?: number;
+            previewVersion?: string;
+            scannerVersion?: string;
             approved: boolean;
             reasonMessage: string;
           };
         }>('/api/trading/orders/preview', {
           method: 'POST',
+          signal: ctrl.signal,
           body: JSON.stringify({
             symbol,
             direction: effectiveSide,
@@ -755,18 +804,21 @@ export function TerminalPage({
             tp3: tp3 || undefined,
           }),
         });
-        if (!cancelled && res.ok && res.preview) {
+        if (!cancelled && previewSeqRef.current === seq && res.ok && res.preview) {
           setServerPreview(res.preview);
           setPreviewError('');
+          setOrderViolations([]);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && previewSeqRef.current === seq && !(err instanceof DOMException && err.name === 'AbortError')) {
           setPreviewError(err instanceof Error ? err.message : '');
+          setOrderViolations(extractOrderViolations(err));
         }
       }
     }, 280);
     return () => {
       cancelled = true;
+      ctrl.abort();
       window.clearTimeout(timer);
     };
   }, [symbol, effectiveSide, orderType, marketType, marginMode, marginPct, effectiveLev, limitPrice, stopLoss, tp1, tp2, tp3, lastPx]);
@@ -1047,14 +1099,14 @@ export function TerminalPage({
               <button
                 type="button"
                 onClick={() => void onChangeMarketType('FUTURES')}
-                className={`px-3 py-1 rounded-full text-[10px] font-black transition ${marketType === 'FUTURES' ? 'ios-pill-active' : 'text-dim'}`}
+                className={`px-3 py-1.5 min-h-[28px] rounded-full text-[10px] font-black transition ${marketType === 'FUTURES' ? 'ios-pill-active' : 'text-dim'}`}
               >
                 {isFa ? 'فیوچرز' : 'Futures'}
               </button>
               <button
                 type="button"
                 onClick={() => void onChangeMarketType('SPOT')}
-                className={`px-3 py-1 rounded-full text-[10px] font-black transition ${marketType === 'SPOT' ? 'ios-pill-active' : 'text-dim'}`}
+                className={`px-3 py-1.5 min-h-[28px] rounded-full text-[10px] font-black transition ${marketType === 'SPOT' ? 'ios-pill-active' : 'text-dim'}`}
               >
                 {isFa ? 'اسپات' : 'Spot'}
               </button>
@@ -1548,14 +1600,14 @@ export function TerminalPage({
                 <button
                   type="button"
                   onClick={() => void onChangeMarketType('FUTURES')}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-black transition ${marketType === 'FUTURES' ? 'ios-pill-active' : 'text-dim'}`}
+                  className={`min-h-[28px] px-2.5 py-1 rounded-full text-[11px] font-black inline-flex items-center transition ${marketType === 'FUTURES' ? 'ios-pill-active' : 'text-dim'}`}
                 >
                   {isFa ? 'فیوچرز' : 'Futures'}
                 </button>
                 <button
                   type="button"
                   onClick={() => void onChangeMarketType('SPOT')}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-black transition ${marketType === 'SPOT' ? 'ios-pill-active' : 'text-dim'}`}
+                  className={`min-h-[28px] px-2.5 py-1 rounded-full text-[11px] font-black inline-flex items-center transition ${marketType === 'SPOT' ? 'ios-pill-active' : 'text-dim'}`}
                 >
                   {isFa ? 'اسپات' : 'Spot'}
                 </button>
@@ -1606,7 +1658,7 @@ export function TerminalPage({
                   key={s}
                   type="button"
                   onClick={() => setSymbol(s)}
-                  className={`px-2 py-1 rounded-lg text-[10.5px] font-black transition inline-flex items-center gap-1 shrink-0 ${
+                  className={`min-h-[28px] px-2 py-1 rounded-lg text-[10.5px] font-black transition inline-flex items-center gap-1 shrink-0 ${
                     symbol === s ? 'btn-gold shadow-sm' : 'surface-soft text-dim hover:text-main'
                   }`}
                 >
@@ -1707,6 +1759,44 @@ export function TerminalPage({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         {/* Left 8 Columns: TradingView Superchart / Multi-Chart Grid + Pine Dock + Live Bid/Ask Pulse */}
         <div className="xl:col-span-8 min-w-0 panel rounded-[26px] p-3 sm:p-4 flex flex-col justify-between gap-3">
+          {/* PT-06: the chart states its own data provenance — a repaired/dropped candle is never silent. */}
+          {snap?.dataQuality && (
+            <div
+              className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 rounded-xl bg-[var(--soft)] hairline text-[10px] text-dim"
+              dir="auto"
+              data-testid="terminal-candle-data-quality"
+            >
+              <span className="font-black text-sub">{isFa ? 'داده کندل' : 'Candle data'}</span>
+              <span dir="ltr" className="font-bold text-brand">{snap.dataQuality.source}</span>
+              <span dir="ltr">
+                {snap.dataQuality.validCount}/{snap.dataQuality.receivedCount}
+              </span>
+              {(snap.dataQuality.repairedCount > 0 ||
+                snap.dataQuality.droppedCount > 0 ||
+                snap.dataQuality.duplicateCount > 0) && (
+                <span dir="ltr" className="text-amber-300 font-bold">
+                  {isFa ? 'اصلاح' : 'repaired'} {snap.dataQuality.repairedCount} ·{' '}
+                  {isFa ? 'حذف' : 'dropped'} {snap.dataQuality.droppedCount} ·{' '}
+                  {isFa ? 'تکراری' : 'dup'} {snap.dataQuality.duplicateCount}
+                </span>
+              )}
+              {snap.dataQuality.source === 'NONE' && (
+                <span className="text-loss font-bold">
+                  {isFa ? 'منبع داده در دسترس نیست — کندلی نمایش داده نمی‌شود' : 'No data source available — no candles shown'}
+                </span>
+              )}
+              {snap.dataQuality.lastCandleOpen && (
+                <span className="text-amber-300">
+                  {isFa ? 'کندل آخر هنوز بسته نشده' : 'last candle still forming'}
+                </span>
+              )}
+              {snap.htfDataQuality && (
+                <span dir="ltr" className="opacity-75">
+                  HTF: {snap.htfDataQuality.source} {snap.htfDataQuality.validCount}/{snap.htfDataQuality.receivedCount}
+                </span>
+              )}
+            </div>
+          )}
           {layoutMode !== '1x1' ? (
             <MultiChartGrid
               lang={lang}
@@ -2211,6 +2301,16 @@ export function TerminalPage({
               {(previewError || (serverPreview && !serverPreview.approved && serverPreview.reasonMessage)) && (
                 <div className="pt-1 text-[10px] font-bold text-loss">
                   {previewError || serverPreview?.reasonMessage}
+                </div>
+              )}
+              {orderViolations.length > 0 && (
+                <div className="pt-1 space-y-1" data-testid="order-schema-violations">
+                  {orderViolations.map((v, i) => (
+                    <div key={`${v.field}-${v.code}-${i}`} className="text-[10px] leading-4 text-loss" dir="auto">
+                      <b dir="ltr">{v.field}</b> · <span dir="ltr">{v.code}</span>
+                      {v.messageFa ? <span> — {v.messageFa}</span> : null}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

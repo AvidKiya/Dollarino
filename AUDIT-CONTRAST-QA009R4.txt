@@ -1,0 +1,6 @@
+Dollarino V11.7.5 / QA-009 round 4 — text contrast audit
+generated: 2026-12-01T16:03:42Z (UTC)
+command: python3 scripts/audit-text-contrast.py
+--------------------------------------------------------------------------------
+
+text-color usages resolved: 605   flagged (theme, class): 0

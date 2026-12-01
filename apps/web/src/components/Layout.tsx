@@ -1050,10 +1050,10 @@ export function Layout({
             {isFa ? 'سازنده: آوید کیا' : 'Creator: Avid Kiya'}
           </p>
           <div className="flex flex-wrap gap-2" dir="ltr">
-            <a href="https://t.me/avidkiya" target="_blank" rel="noreferrer" className="hover:text-main underline">
+            <a href="https://t.me/avidkiya" target="_blank" rel="noreferrer" className="min-h-[28px] inline-flex items-center hover:text-main underline">
               TG: @avidkiya
             </a>
-            <a href="https://instagram.com/avid_kiya" target="_blank" rel="noreferrer" className="hover:text-main underline">
+            <a href="https://instagram.com/avid_kiya" target="_blank" rel="noreferrer" className="min-h-[28px] inline-flex items-center hover:text-main underline">
               IG/X: @avid_kiya
             </a>
           </div>
@@ -1061,14 +1061,14 @@ export function Layout({
 
         <div className="flex items-center justify-between text-[11px] font-semibold text-dim px-1">
           {onOpenSupport ? (
-            <button type="button" onClick={onOpenSupport} className="inline-flex items-center gap-1 hover:text-main transition">
+            <button type="button" onClick={onOpenSupport} className="min-h-[28px] inline-flex items-center gap-1 hover:text-main transition">
               <Headphones className="w-3 h-3 text-jade" />
               <span>{isFa ? 'پشتیبانی آنلاین' : 'Support'}</span>
             </button>
           ) : (
             <span className="truncate">{user.username}</span>
           )}
-          <button type="button" onClick={() => void onLogout()} className="inline-flex items-center gap-1 hover:text-loss transition">
+          <button type="button" onClick={() => void onLogout()} className="min-h-[28px] inline-flex items-center gap-1 hover:text-loss transition">
             <LogOut className="w-3 h-3" />
             <span>{isFa ? 'خروج' : 'Sign Out'}</span>
           </button>
@@ -1437,7 +1437,7 @@ export function Layout({
                 <button
                   type="button"
                   onClick={() => selectTab('portfolio')}
-                  className="hidden md:inline-flex items-center gap-1.5 panel rounded-full px-3 py-1 text-xs font-bold shrink-0"
+                  className="hidden md:inline-flex items-center gap-1.5 panel rounded-full min-h-[32px] px-3 py-1 text-xs font-bold shrink-0"
                 >
                   <Wallet className="w-3.5 h-3.5" style={{ color: 'var(--jade)' }} />
                   <span dir="ltr" className="tabular text-main font-num">

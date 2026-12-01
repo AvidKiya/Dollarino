@@ -832,6 +832,7 @@ export function DedicatedAiChatSurface({
                 <button
                   type="button"
                   onClick={onCloseFloating}
+                  aria-label={isFa ? 'جمع کردن به گوی' : 'Minimize to orb'}
                   title={isFa ? 'جمع کردن به گوی' : 'Minimize to orb'}
                   className="h-8 w-8 rounded-full btn-ghost grid place-items-center"
                 >
@@ -1206,11 +1207,12 @@ interface OrbPos {
 function clampOrbY(y: number, authenticated = true): number {
   if (typeof window === 'undefined') return 320;
   const mobile = (document.documentElement.clientWidth || window.innerWidth) < 640;
-  const orbSize = mobile ? ORB_MOBILE_SIZE : ORB_SIZE;
-  const bottomReserve = mobile ? (authenticated ? 112 : 16) : 24;
-  const min = mobile ? 132 : 112;
-  const max = Math.max(min + 40, window.innerHeight - orbSize - bottomReserve);
-  return Math.min(max, Math.max(min, y));
+  const shortViewport = window.innerHeight <= 500;
+  const orbSize = shortViewport ? ORB_MOBILE_SIZE : mobile ? ORB_MOBILE_SIZE : ORB_SIZE;
+  const bottomReserve = shortViewport ? 12 : mobile ? (authenticated ? 112 : 16) : 24;
+  const min = shortViewport ? 64 : mobile ? 132 : 112;
+  const hardCeiling = Math.max(min, window.innerHeight - orbSize - bottomReserve);
+  return Math.min(hardCeiling, Math.max(min, y));
 }
 
 function defaultOrbSide(lang: Lang): 'left' | 'right' {
@@ -1329,7 +1331,8 @@ export function FloatingAiChat({
   // Hide floating orb when user is already inside the dedicated full-page AI Chat view
   if (authenticated && activeTab === 'aichat') return null;
 
-  const currentOrbSize = vw < 640 ? ORB_MOBILE_SIZE : ORB_SIZE;
+  const shortViewport = typeof window !== 'undefined' && window.innerHeight <= 500;
+  const currentOrbSize = vw < 640 || shortViewport ? ORB_MOBILE_SIZE : ORB_SIZE;
   const restX = pos.side === 'right' ? Math.max(ORB_MARGIN, vw - currentOrbSize - ORB_MARGIN) : ORB_MARGIN;
   const activeX = dragCoords ? dragCoords.x : restX;
   const activeY = dragCoords ? dragCoords.y : clampOrbY(pos.y, authenticated);
@@ -1347,9 +1350,9 @@ export function FloatingAiChat({
           />
           <div
             dir={isFa ? 'rtl' : 'ltr'}
-            className={`fixed inset-x-0 bottom-0 h-[84dvh] rounded-t-[28px] sm:inset-x-auto sm:bottom-16 ${
+            className={`fixed inset-x-0 bottom-0 h-[min(84dvh,calc(100dvh-1rem))] rounded-t-[28px] sm:inset-x-auto sm:bottom-16 ${
               pos.side === 'left' ? 'sm:left-5' : 'sm:right-5'
-            } sm:w-[420px] sm:h-[560px] sm:max-h-[80vh] sm:rounded-[28px] z-[180] liquid-ai-sheet overflow-hidden flex flex-col pop-in`}
+            } sm:w-[420px] sm:h-[560px] sm:max-h-[calc(100dvh-5rem)] sm:rounded-[28px] z-[180] liquid-ai-sheet overflow-hidden flex flex-col pop-in`}
           >
             <DedicatedAiChatSurface
               lang={lang}

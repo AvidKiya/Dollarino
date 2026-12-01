@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -307,7 +308,7 @@ export function OnboardingAcademyModal({
                 className="absolute inset-2 rounded-full blur-xl opacity-20 animate-pulse"
                 style={{ background: 'radial-gradient(circle, #38BDF8 0%, #1652F0 55%, #F59E0B 100%)' }}
               />
-              <img
+              <ThemedImg
                 src={stepMeta.img}
                 alt={isFa ? stepMeta.titleFa : stepMeta.titleEn}
                 className="relative z-10 h-28 w-28 sm:h-32 sm:w-32 object-contain drop-shadow-[0_10px_18px_rgba(13,71,161,0.2)] animate-float"

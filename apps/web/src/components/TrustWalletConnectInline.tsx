@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ThemedImg } from './ThemedImg';
 import {
   Bot,
   CheckCircle2,
@@ -391,7 +392,7 @@ export function TrustWalletConnectInline({
       {/* Bespoke Trust Wallet + Dollarino Pipeline Artwork Header */}
       {!compact && (
         <div className="relative rounded-3xl overflow-hidden border border-sky-400/25 shadow-xl">
-          <img
+          <ThemedImg
             src="/images/trust-wallet-connect-banner.webp"
             alt="Dollarino x Trust Wallet Multi-Chain Hub"
             className="w-full h-40 sm:h-48 object-cover opacity-90"

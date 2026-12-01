@@ -755,6 +755,22 @@ export interface SmartWalletTraderItem {
   last_synced_at: string;
   trader_category?: 'HOLDER' | 'SCALPER' | 'SWING' | 'SNIPER';
   wallet_holdings?: SmartWalletHoldingItem[];
+  /** PT-08: raw stored provenance of the headline stats. */
+  stats_provenance?: string | null;
+  /** PT-08: resolved provenance — always present after server-side enrichment. */
+  statsProvenance?: string;
+  /**
+   * QA007/PT-08: the ONLY field that may produce a "واقعی / Verified" badge. True requires
+   * receipt-backed evidence for every sample (chain + wallet + block + time + BUY/SELL fills + fee)
+   * and a non-demo provenance. `is_bot_filtered` is a safety attribute, not proof of performance.
+   */
+  statsVerifiable?: boolean;
+  /** QA007/PT-08: curated demo seed — must never compete in the real leaderboard. */
+  isDemoSeed?: boolean;
+  /** QA007/PT-08: samples were synthesized/modelled rather than replayed from fills. */
+  hasSyntheticSamples?: boolean;
+  /** QA007/PT-08: how many samples carry a verified source document. */
+  verified_tx_count?: number | null;
 }
 
 export interface CopyFollowRuleItem {

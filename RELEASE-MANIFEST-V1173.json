@@ -1,0 +1,466 @@
+{
+  "releaseId": "v11.7.3-pt-pro-trader-20261129",
+  "version": "11.7.3",
+  "generatedAtUtc": "2026-11-30T03:28:04Z",
+  "baselineReference": {
+    "priorReleaseId": "v11.7.2-dev007-qa005-20261129",
+    "priorManifest": "RELEASE-MANIFEST-QA005.json",
+    "gitPresentInWorkspace": false,
+    "versionSourceOfTruth": [
+      "apps/worker/src/version.ts (DOLLARINO_VERSION)",
+      "apps/web/src/lib/version.ts (APP_VERSION)"
+    ],
+    "note": "This workspace is not a git repository, so every change is referenced by file path + function/constant name + release version V11.7.3 instead of a commit SHA."
+  },
+  "scope": "Pro-Trader independent audit findings PT-01 .. PT-13 (uploads/Dollarino-Pro-Trader-Report.md), Section 9 developer report contract",
+  "section9Report": "PT-FIX-REPORT-V11.7.3.md",
+  "toolchain": {
+    "node": "v22.23.5",
+    "npm": "10.9.9",
+    "wrangler": "4.169.1",
+    "vitest": "4.1.12",
+    "vite": "8.4.0",
+    "miniflare": "5.20261127.1-beta"
+  },
+  "dataMigration": {
+    "file": "migrations/0060_pt_pro_trader_data_honesty.sql",
+    "totalMigrationScripts": 60,
+    "appliedToLocalD1FromScratch": "60/60 (MIGRATIONS_EXIT=0)",
+    "columns": {
+      "user_strategies": [
+        "validation_status (default 'DRAFT')",
+        "validated_code_hash",
+        "validation_report_json",
+        "validated_at",
+        "validation_engine_version"
+      ],
+      "bot_configs": [
+        "my_ai_requested (default 0)"
+      ],
+      "smart_wallet_traders": [
+        "stats_provenance (default 'UNVERIFIED')",
+        "verified_tx_count (default 0)"
+      ],
+      "pending_orders": [
+        "schema_version",
+        "validation_report_json"
+      ]
+    },
+    "indexes": [
+      "idx_user_strategies_validation",
+      "idx_smart_wallet_provenance",
+      "idx_pending_schema_version"
+    ]
+  },
+  "verification": {
+    "typecheck": "npm run typecheck (core + worker + web) -> exit 0",
+    "build": "npm run build (version-guard + core + vite build) -> exit 0",
+    "versionGuard": "All surfaces on 11.7.3",
+    "tests": {
+      "command": "npm test",
+      "core": {
+        "files": 2,
+        "tests": 30,
+        "status": "passed"
+      },
+      "web": {
+        "files": 2,
+        "tests": 8,
+        "status": "passed"
+      },
+      "worker": {
+        "files": 49,
+        "tests": 252,
+        "status": "passed"
+      },
+      "exitCode": 0,
+      "log": "TEST-V1173.txt"
+    },
+    "liveSmoke": {
+      "runner": "wrangler dev --local 4.169.1 on 0.0.0.0:8787 (local D1, real Bitunix market data)",
+      "script": "scripts/smoke-v1173-pt.py",
+      "checksPassed": "23/23",
+      "log": "SMOKE-V1173-PT.txt",
+      "coveredContracts": [
+        "health/version",
+        "404 version disclosure",
+        "auth 401",
+        "onboarding gate",
+        "dashboard no-store",
+        "PT-05 readiness + 400 MY_AI_UNTRAINED + selectedButNotReady",
+        "PT-06 dataQuality + timeframe 400",
+        "PT-07 DRAFT->VALIDATED->edit->409 STRATEGY_CODE_CHANGED",
+        "PT-08/09 OK_UNVERIFIED + isHistoricalPerformance=false",
+        "PT-12 violations + schemaVersion 2.0.0-pt12",
+        "PT-13 422 SNIPER_CONFIG_INVALID + fieldErrors"
+      ]
+    },
+    "androidBundle": "86 local web/UI files bundled at v11.7.3",
+    "extensionZips": "chrome/edge/firefox rebuilt at v11.7.3"
+  },
+  "ptCoverage": {
+    "PT-01": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt01-global-budget-cap.test.ts (3/3)",
+      "files": [
+        "apps/worker/src/services/capital-budget.ts",
+        "apps/worker/src/dex/smart-copy.ts",
+        "apps/worker/src/engine/listing-sniper.ts",
+        "apps/worker/src/engine/executor.ts",
+        "apps/worker/src/routes/trading.ts"
+      ]
+    },
+    "PT-02": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt02-sniper-candidate-validation.test.ts (4/4)",
+      "files": [
+        "apps/worker/src/engine/listing-sniper.ts",
+        "apps/worker/src/routes/trading.ts"
+      ]
+    },
+    "PT-03": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt03-myai-direction-and-guard.test.ts (5/5)",
+      "files": [
+        "apps/worker/src/engine/my-ai-rules.ts",
+        "apps/worker/src/routes/my-ai.ts",
+        "apps/worker/src/engine/executor.ts",
+        "apps/worker/src/telegram/handler.ts"
+      ]
+    },
+    "PT-04": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt04-myai-percent-vs-atr.test.ts (4/4)",
+      "files": [
+        "apps/worker/src/engine/my-ai-rules.ts",
+        "apps/worker/src/engine/executor.ts",
+        "apps/worker/src/routes/my-ai.ts",
+        "apps/web/src/pages/MyAiPage.tsx",
+        "apps/web/src/components/InlineMyAiHub.tsx"
+      ]
+    },
+    "PT-05": {
+      "status": "fixed",
+      "priority": "P2",
+      "tests": "apps/worker/src/__tests__/pt05-myai-unified-readiness.test.ts (8/8)",
+      "files": [
+        "apps/worker/src/engine/my-ai-readiness.ts",
+        "apps/worker/src/engine/my-ai-rules.ts",
+        "apps/worker/src/engine/exclusive-engine.ts",
+        "apps/worker/src/engine/bot-do.ts",
+        "apps/worker/src/routes/my-ai.ts",
+        "apps/worker/src/routes/trading.ts",
+        "apps/worker/src/telegram/handler.ts",
+        "apps/web/src/pages/MyAiPage.tsx",
+        "apps/web/src/components/InlineMyAiHub.tsx",
+        "migrations/0060_pt_pro_trader_data_honesty.sql"
+      ]
+    },
+    "PT-06": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt06-klines-data-quality.test.ts (8/8)",
+      "files": [
+        "apps/worker/src/exchanges/markets.ts",
+        "apps/worker/src/exchanges/base.ts",
+        "apps/worker/src/exchanges/paper.ts",
+        "apps/worker/src/exchanges/bitunix.ts",
+        "apps/worker/src/exchanges/hyperliquid.ts",
+        "apps/worker/src/exchanges/kcex.ts",
+        "apps/worker/src/exchanges/toobit.ts",
+        "apps/worker/src/routes/trading.ts",
+        "apps/web/src/pages/TerminalPage.tsx",
+        "apps/web/src/pages/RadarLabPage.tsx"
+      ]
+    },
+    "PT-07": {
+      "status": "fixed",
+      "priority": "P2",
+      "tests": "apps/worker/src/__tests__/pt07-strategy-validation-lifecycle.test.ts (9/9)",
+      "validatorVersion": "1.0.0-pt07",
+      "files": [
+        "packages/core/src/custom-strategy-engine.ts",
+        "apps/worker/src/engine/strategy-validation.ts",
+        "apps/worker/src/routes/trading.ts",
+        "apps/worker/src/engine/bot-do.ts",
+        "apps/worker/src/engine/exclusive-engine.ts",
+        "apps/web/src/components/StrategyIdePanel.tsx",
+        "migrations/0060_pt_pro_trader_data_honesty.sql"
+      ]
+    },
+    "PT-08": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt08-pt09-copy-simulation.test.ts (8/8) + apps/worker/src/__tests__/smart-copy-v2.test.ts (4/4)",
+      "files": [
+        "apps/worker/src/dex/smart-copy.ts",
+        "apps/worker/src/routes/copy-trade.ts",
+        "apps/web/src/components/SmartCopyProHub.tsx",
+        "migrations/0060_pt_pro_trader_data_honesty.sql"
+      ]
+    },
+    "PT-09": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "apps/worker/src/__tests__/pt08-pt09-copy-simulation.test.ts (8/8)",
+      "files": [
+        "apps/worker/src/dex/smart-copy.ts",
+        "apps/web/src/components/SmartCopyProHub.tsx"
+      ]
+    },
+    "PT-10": {
+      "status": "fixed",
+      "priority": "P1",
+      "tests": "packages/core/src/__tests__/pt10-pt11-backtester-fills.test.ts (10/10)",
+      "files": [
+        "packages/core/src/backtester.ts",
+        "packages/core/src/types.ts"
+      ]
+    },
+    "PT-11": {
+      "status": "fixed",
+      "priority": "P2",
+      "tests": "packages/core/src/__tests__/pt10-pt11-backtester-fills.test.ts (10/10)",
+      "files": [
+        "packages/core/src/backtester.ts",
+        "packages/core/src/types.ts"
+      ]
+    },
+    "PT-12": {
+      "status": "fixed",
+      "priority": "P2",
+      "tests": "apps/worker/src/__tests__/pt12-pt13-order-schema-sniper-config.test.ts (11/11)",
+      "schemaVersion": "2.0.0-pt12",
+      "files": [
+        "apps/worker/src/engine/order-schema.ts",
+        "apps/worker/src/routes/trading.ts",
+        "apps/worker/src/engine/executor.ts",
+        "apps/web/src/lib/api.ts",
+        "apps/web/src/pages/TerminalPage.tsx",
+        "migrations/0060_pt_pro_trader_data_honesty.sql"
+      ]
+    },
+    "PT-13": {
+      "status": "fixed",
+      "priority": "P2",
+      "tests": "apps/worker/src/__tests__/pt12-pt13-order-schema-sniper-config.test.ts (11/11) + migrated apps/worker/src/__tests__/v1191-overhaul.test.ts",
+      "files": [
+        "apps/worker/src/routes/trading.ts",
+        "apps/web/src/components/SniperWorkbench.tsx",
+        "apps/web/src/lib/api.ts"
+      ]
+    }
+  },
+  "legacyTestsMigratedNotReverted": [
+    {
+      "file": "apps/worker/src/__tests__/v11-upgrade.test.ts",
+      "reason": "assumed an untrained MY_AI could join a 5-engine selection; PT-05 now blocks it, so the test trains the agent first (direct D1 UPDATE of user_ai_agents)."
+    },
+    {
+      "file": "apps/worker/src/__tests__/v1191-overhaul.test.ts",
+      "reason": "asserted silent clamping of sniper config; PT-13 now answers 422 SNIPER_CONFIG_INVALID with fieldErrors."
+    },
+    {
+      "file": "apps/worker/src/__tests__/section1-demo-accounting-and-engines.test.ts",
+      "reason": "asserted a silent 200 on toggling an untrained MY_AI; PT-05 now returns 400 MY_AI_UNTRAINED while persisting my_ai_requested=1."
+    },
+    {
+      "file": "apps/worker/src/__tests__/smart-copy-v2.test.ts",
+      "reason": "backtest expectations encoded pre-PT-08/09 invented performance; rewritten to the provenance contract."
+    },
+    {
+      "file": "apps/worker/src/__tests__/{section10-security-and-surfaces,v1172-release,telegram-bot,v1191-overhaul}.test.ts",
+      "reason": "version assertions now derive from DOLLARINO_VERSION instead of hardcoding 11.7.2, so a version bump fails only on real drift."
+    }
+  ],
+  "productionFilesTouched": [
+    "apps/web/src/components/InlineMyAiHub.tsx",
+    "apps/web/src/components/SmartCopyProHub.tsx",
+    "apps/web/src/components/SniperWorkbench.tsx",
+    "apps/web/src/components/StrategyIdePanel.tsx",
+    "apps/web/src/lib/api.ts",
+    "apps/web/src/pages/MyAiPage.tsx",
+    "apps/web/src/pages/RadarLabPage.tsx",
+    "apps/web/src/pages/TerminalPage.tsx",
+    "apps/worker/src/dex/smart-copy.ts",
+    "apps/worker/src/engine/bot-do.ts",
+    "apps/worker/src/engine/exclusive-engine.ts",
+    "apps/worker/src/engine/executor.ts",
+    "apps/worker/src/engine/my-ai-readiness.ts",
+    "apps/worker/src/engine/my-ai-rules.ts",
+    "apps/worker/src/engine/order-schema.ts",
+    "apps/worker/src/engine/strategy-validation.ts",
+    "apps/worker/src/exchanges/base.ts",
+    "apps/worker/src/exchanges/bitunix.ts",
+    "apps/worker/src/exchanges/hyperliquid.ts",
+    "apps/worker/src/exchanges/kcex.ts",
+    "apps/worker/src/exchanges/markets.ts",
+    "apps/worker/src/exchanges/paper.ts",
+    "apps/worker/src/exchanges/toobit.ts",
+    "apps/worker/src/routes/my-ai.ts",
+    "apps/worker/src/routes/trading.ts",
+    "apps/worker/src/telegram/handler.ts",
+    "packages/core/src/backtester.ts",
+    "packages/core/src/custom-strategy-engine.ts",
+    "packages/core/src/types.ts"
+  ],
+  "testFilesTouched": [
+    "apps/worker/src/__tests__/pt01-global-budget-cap.test.ts",
+    "apps/worker/src/__tests__/pt02-sniper-candidate-validation.test.ts",
+    "apps/worker/src/__tests__/pt03-myai-direction-and-guard.test.ts",
+    "apps/worker/src/__tests__/pt04-myai-percent-vs-atr.test.ts",
+    "apps/worker/src/__tests__/pt05-myai-unified-readiness.test.ts",
+    "apps/worker/src/__tests__/pt06-klines-data-quality.test.ts",
+    "apps/worker/src/__tests__/pt07-strategy-validation-lifecycle.test.ts",
+    "apps/worker/src/__tests__/pt08-pt09-copy-simulation.test.ts",
+    "apps/worker/src/__tests__/pt12-pt13-order-schema-sniper-config.test.ts",
+    "apps/worker/src/__tests__/section1-demo-accounting-and-engines.test.ts",
+    "apps/worker/src/__tests__/smart-copy-v2.test.ts",
+    "apps/worker/src/__tests__/v11-upgrade.test.ts",
+    "apps/worker/src/__tests__/v1191-overhaul.test.ts",
+    "packages/core/src/__tests__/pt10-pt11-backtester-fills.test.ts"
+  ],
+  "newFiles": [
+    "apps/worker/src/engine/my-ai-readiness.ts",
+    "apps/worker/src/engine/my-ai-rules.ts",
+    "apps/worker/src/engine/order-schema.ts",
+    "apps/worker/src/engine/strategy-validation.ts",
+    "apps/worker/src/__tests__/pt01-global-budget-cap.test.ts",
+    "apps/worker/src/__tests__/pt02-sniper-candidate-validation.test.ts",
+    "apps/worker/src/__tests__/pt03-myai-direction-and-guard.test.ts",
+    "apps/worker/src/__tests__/pt04-myai-percent-vs-atr.test.ts",
+    "apps/worker/src/__tests__/pt05-myai-unified-readiness.test.ts",
+    "apps/worker/src/__tests__/pt06-klines-data-quality.test.ts",
+    "apps/worker/src/__tests__/pt07-strategy-validation-lifecycle.test.ts",
+    "apps/worker/src/__tests__/pt08-pt09-copy-simulation.test.ts",
+    "apps/worker/src/__tests__/pt12-pt13-order-schema-sniper-config.test.ts",
+    "packages/core/src/__tests__/pt10-pt11-backtester-fills.test.ts",
+    "migrations/0060_pt_pro_trader_data_honesty.sql",
+    "scripts/smoke-v1173-pt.py",
+    "PT-FIX-REPORT-V11.7.3.md",
+    "RELEASE-MANIFEST-V1173.json",
+    "TEST-V1173.txt",
+    "SMOKE-V1173-PT.txt",
+    "VERIFY-V1173.txt"
+  ],
+  "artifacts": {
+    "completeProject": {
+      "fileName": "dollarino-complete-project-v11.7.3.zip",
+      "bytes": null,
+      "sha256": null
+    },
+    "androidStudioProject": {
+      "fileName": "dollarino-android-studio-project-v11.7.3.zip",
+      "bytes": null,
+      "sha256": null
+    },
+    "evidencePack": {
+      "fileName": "dollarino-pt-evidence-v11.7.3.zip",
+      "bytes": null,
+      "sha256": null
+    },
+    "extensionChrome": {
+      "fileName": "dollarino-extension-chrome-v11.7.3.zip",
+      "bytes": null,
+      "sha256": null
+    },
+    "extensionEdge": {
+      "fileName": "dollarino-extension-edge-v11.7.3.zip",
+      "bytes": null,
+      "sha256": null
+    },
+    "extensionFirefox": {
+      "fileName": "dollarino-extension-firefox-v11.7.3.zip",
+      "bytes": null,
+      "sha256": null
+    }
+  },
+  "securityNotes": [
+    "Secrets are NOT packaged: `.dev.vars` is excluded from every ZIP (only `.dev.vars.example` with placeholders ships).",
+    "node_modules, .wrangler state and apps/web/dist are excluded from the source ZIP.",
+    "ALLOW_LIVE_TRADING stays 'false' in every test environment; the live smoke ran in PAPER mode only."
+  ],
+  "maintainerChecklist": [
+    "1. Unpack dollarino-complete-project-v11.7.3.zip into a clean checkout (Node >= 22.12.0).",
+    "2. Create .dev.vars from .dev.vars.example with fresh secrets (openssl rand -hex 32 / -base64 32).",
+    "3. Run: npm ci && node scripts/version-guard.mjs && npm run typecheck && npm run build && npm test",
+    "4. Apply migrations to the target D1 (60 scripts total): npx wrangler d1 migrations apply dollarino-db --remote",
+    "5. Deploy worker + assets: npx wrangler deploy (verify /api/health reports version 11.7.3).",
+    "6. Re-run scripts/smoke-v1173-pt.py against the deployed origin (expects 23/23).",
+    "7. Rebuild mobile/extension artifacts if the sources change: node scripts/build-extensions.mjs && node scripts/build-android.mjs",
+    "8. Tag the release v11.7.3-pt and attach PT-FIX-REPORT-V11.7.3.md for QA retest of PT-01..PT-13."
+  ],
+  "qaRetestRequired": [
+    "PT-01",
+    "PT-02",
+    "PT-03",
+    "PT-04",
+    "PT-05",
+    "PT-06",
+    "PT-07",
+    "PT-08",
+    "PT-09",
+    "PT-10",
+    "PT-11",
+    "PT-12",
+    "PT-13"
+  ],
+  "note": {
+    "artifactHashOrdering": "evidencePack sha256 is computed after the ZIP is built, so the manifest copy inside that ZIP carries the previous evidencePack hash by construction; all other hashes are final."
+  },
+  "driveUploads": {},
+  "gitIdentity": {
+    "note": "D14: the complete project ZIP is the git tree verbatim (membership = git ls-files at this commit). The manifest copy INSIDE the zip is this pre-hash snapshot; the standalone manifest in /home/user/exports carries the final artifact hashes + driveUploads.",
+    "commit": "(recorded in the standalone RELEASE-MANIFEST-V1173.json shipped beside this package; tag v11.7.3-qa007-r2 of this repository)",
+    "tag": "v11.7.3-qa007-r2",
+    "trackedFiles": 610,
+    "repository": "local origin pending authenticated push to github.com/AvidKiya/Dollarino"
+  },
+  "qa007Round2": {
+    "scope": [
+      "PT-05",
+      "PT-07",
+      "PT-08",
+      "QA007-C01",
+      "light-mode artwork variants",
+      "readability/contrast",
+      "D14 local identity",
+      "D12 rebuilds"
+    ],
+    "workerTests": {
+      "files": 52,
+      "tests": 304,
+      "log": "TEST-QA007R2.txt"
+    },
+    "newSuites": {
+      "qa007-pt05-sticky-off.test.ts": 9,
+      "qa007-c01-order-error-contract.test.ts": 9,
+      "qa007-pt08-evidence-honesty.test.ts": 25,
+      "pt07-strategy-validation-lifecycle.test.ts": 18
+    },
+    "smoke": {
+      "checks": 26,
+      "passed": 26,
+      "log": "SMOKE-V1173-QA007R2.txt"
+    },
+    "contrastAudit": {
+      "usagesResolved": 605,
+      "flagsRemaining": 0,
+      "log": "AUDIT-CONTRAST-QA007.txt"
+    },
+    "lightVariants": 31,
+    "migrationsAppliedLocally": 61,
+    "notDone": [
+      "GitHub push (no credentials in environment) — local commit/tag only",
+      "D12 physical-device/extension acceptance matrix (requires hardware)"
+    ],
+    "ledgersUntouched": [
+      "FTU-01..FTU-09",
+      "VD-01..VD-24"
+    ]
+  }
+}

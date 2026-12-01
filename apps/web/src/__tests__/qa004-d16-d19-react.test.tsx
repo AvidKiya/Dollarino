@@ -5,6 +5,7 @@ import type { Timeframe } from '@dollarino/core';
 import { ConfirmTradeSheet } from '../components/ConfirmTradeSheet';
 import { MultiChartGrid } from '../components/tv/MultiChartGrid';
 import * as apiMod from '../lib/api';
+import { ApiError } from '../lib/api';
 import {
   loadSavedMultiPanes,
   restoreTerminalSessionState,
@@ -554,5 +555,263 @@ describe('QA-004 D16 & D19 Real React Mount Regressions (jsdom)', () => {
     expect(screen.getByText('$777.77 USDT')).toBeTruthy();
     expect(screen.queryByText('$111.11 USDT')).toBeNull();
     expect(screen.getByText(/8×/)).toBeTruthy();
+    expect(screen.getByText(/Preview pv_new_B/)).toBeTruthy();
+    expect(screen.getByText(/Scanner v11\.7\.2/)).toBeTruthy();
+  });
+
+  it('DEV-007 D19 RadarLabPage close & reopen + preview loading/error disable + per-review consent + positive/negative execute', async () => {
+    let resolveSlowFirstPreview!: (v: unknown) => void;
+    const slowFirstPreview = new Promise((res) => {
+      resolveSlowFirstPreview = res;
+    });
+    let resolvePendingThirdPreview!: (v: unknown) => void;
+    const pendingThirdPreview = new Promise((res) => {
+      resolvePendingThirdPreview = res;
+    });
+
+    let previewIdx = 0;
+    const executeBodies: Array<Record<string, unknown>> = [];
+    let force409OnExecute = false;
+
+    const scanResultItem = {
+      symbol: 'ETHUSDT',
+      base: 'ETH',
+      nameEn: 'Ethereum',
+      price: 3400,
+      rsi: 58,
+      trend: 'BULLISH',
+      signalDirection: 'LONG',
+      signalConfidence: 84,
+      signalLeverage: 5,
+      formatted: 'ETHUSDT LONG @ 3400 SL 3300 TP1 3550',
+      setupTimestamp: Date.now() - 2400_000,
+      barsAgo: 4,
+      signalAgeSec: 2400,
+      isStaleSetup: true,
+      setupHash: 'hash_eth_scan',
+      scannerVersion: '11.7.2',
+      setupPreview: {
+        tradingMode: 'PAPER',
+        marketType: 'FUTURES',
+        marginPct: 25,
+        marginUsd: 222.22,
+        notionalUsd: 1111.1,
+        estimatedFeesUsd: 1.11,
+        serviceFeeRatePct: 0,
+        exchangeFeeRatePctPerSide: 0.05,
+        exchangeFeeRoundtripPct: 0.1,
+        maxSlippagePct: 1.5,
+      },
+      signal: {
+        symbol: 'ETHUSDT',
+        direction: 'LONG',
+        timeframe: '15m',
+        price: '3400',
+        stopLoss: '3300',
+        tp1: '3550',
+        tp2: '3650',
+        tp3: '3800',
+        leverage: 5,
+      },
+    };
+
+    vi.spyOn(apiMod, 'apiFetch').mockImplementation((path: string, init?: RequestInit) => {
+      if (path.includes('/api/trading/scanner')) {
+        return Promise.resolve({
+          ok: true,
+          scannedCount: 1,
+          totalUniverse: 1,
+          hasMore: false,
+          nextOffset: 1,
+          results: [scanResultItem],
+        });
+      }
+      if (path.includes('/api/trading/orders/preview')) {
+        previewIdx++;
+        if (previewIdx === 1) {
+          return slowFirstPreview;
+        }
+        if (previewIdx === 2) {
+          // Error preview response on second open
+          return Promise.resolve({
+            ok: false,
+            error: 'Risk guard temporarily rejected preview',
+            preview: { approved: false, reasonMessage: 'Risk guard temporarily rejected preview' },
+          });
+        }
+        if (previewIdx === 3) {
+          return pendingThirdPreview;
+        }
+        // 4th preview succeeds cleanly
+        return Promise.resolve({
+          ok: true,
+          preview: {
+            tradingMode: 'PAPER',
+            marketType: 'FUTURES',
+            marginPct: 25,
+            marginUsd: 888.88,
+            notionalUsd: 4444.4,
+            estimatedFeesUsd: 4.44,
+            serviceFeeRatePct: 0,
+            exchangeFeeRatePctPerSide: 0.05,
+            exchangeFeeRoundtripPct: 0.1,
+            maxSlippagePct: 1.25,
+            leverage: 5,
+            stopLoss: '3300',
+            tp1: '3550',
+            tp2: '3650',
+            tp3: '3800',
+            scannerVersion: '11.7.2',
+            previewVersion: 'pv_eth_4',
+            setupHash: 'hash_eth_locked_4',
+            approved: true,
+          },
+        });
+      }
+      if (path.includes('/api/trading/signals/execute')) {
+        const parsedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        executeBodies.push(parsedBody);
+        if (force409OnExecute) {
+          return Promise.reject(
+            new ApiError('Setup changed after preview — please re-preview', 409, 'SETUP_CHANGED_CONFIRM_REQUIRED')
+          );
+        }
+        return Promise.resolve({ ok: true, tradeId: 'trd_dev007_ok' });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    render(
+      <RadarLabPage
+        lang="en"
+        data={makeMinimalDashboard()}
+        markets={[] as never}
+        onTradeSymbol={vi.fn()}
+        onRefresh={onRefresh}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Scan Trust Wallet Assets|اسکن/i }));
+    const execTrigger = await screen.findByRole('button', { name: /Execute Setup/i });
+
+    // Dialog #1: open, check stale consent checkbox, keep preview #1 pending, then CLOSE via Cancel
+    fireEvent.click(execTrigger);
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    const cb1 = screen.getByRole('checkbox') as HTMLInputElement;
+    expect(cb1.checked).toBe(false);
+    fireEvent.click(cb1);
+    expect(cb1.checked).toBe(true);
+    // Loading preview disables Confirm
+    const loadingBtns = screen.getAllByRole('button');
+    const confirmDuringLoad1 = loadingBtns[loadingBtns.length - 1] as HTMLButtonElement;
+    expect(confirmDuringLoad1.disabled).toBe(true);
+    fireEvent.click(confirmDuringLoad1);
+    expect(executeBodies.length).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Dialog #2 (reopen same signal): stale consent MUST be reset to unchecked; preview #2 fails -> Confirm remains disabled
+    fireEvent.click(execTrigger);
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+    await waitFor(() => expect(screen.getByText(/Risk guard temporarily rejected preview/i)).toBeTruthy());
+
+    // Even if user checks stale consent during previewError, Confirm MUST stay disabled and NEVER submit
+    fireEvent.click(screen.getByRole('checkbox'));
+    const confirmOnErr = screen.getByRole('button', { name: /Confirm/i }) as HTMLButtonElement;
+    expect(confirmOnErr.disabled).toBe(true);
+    fireEvent.click(confirmOnErr);
+    expect(executeBodies.length).toBe(0);
+
+    // Late resolution from Dialog #1 must NOT affect Dialog #2
+    await act(async () => {
+      resolveSlowFirstPreview({
+        ok: true,
+        preview: {
+          marginUsd: 123.45,
+          estimatedFeesUsd: 0.99,
+          previewVersion: 'pv_closed_dialog_1',
+          setupHash: 'hash_closed_1',
+          approved: true,
+        },
+      });
+    });
+    expect(screen.queryByText('$123.45 USDT')).toBeNull();
+    expect(screen.getByText(/Risk guard temporarily rejected preview/i)).toBeTruthy();
+
+    // Close Dialog #2 and reopen Dialog #3 (loadingPreview=true), resolve pending #3 -> succeeds; test Retry -> #4
+    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+    fireEvent.click(execTrigger);
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+
+    // While preview #3 is still loading, Confirm is disabled and ignores clicks
+    const allBtns3 = screen.getAllByRole('button');
+    const loadingBtn3 = allBtns3[allBtns3.length - 1] as HTMLButtonElement;
+    expect(loadingBtn3.disabled).toBe(true);
+    fireEvent.click(loadingBtn3);
+    expect(executeBodies.length).toBe(0);
+
+    await act(async () => {
+      resolvePendingThirdPreview({
+        ok: true,
+        preview: {
+          tradingMode: 'PAPER',
+          marketType: 'FUTURES',
+          marginPct: 25,
+          marginUsd: 555.55,
+          notionalUsd: 2777.75,
+          estimatedFeesUsd: 2.78,
+          serviceFeeRatePct: 0,
+          exchangeFeeRatePctPerSide: 0.05,
+          maxSlippagePct: 1.5,
+          leverage: 5,
+          stopLoss: '3300',
+          tp1: '3550',
+          scannerVersion: '11.7.2',
+          previewVersion: 'pv_eth_3',
+          setupHash: 'hash_eth_locked_3',
+          approved: true,
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByText('$555.55 USDT')).toBeTruthy());
+
+    // Without checking stale consent on Dialog #3, Confirm is disabled
+    const confirmBeforeConsent = screen.getByRole('button', { name: /Confirm/i }) as HTMLButtonElement;
+    expect(confirmBeforeConsent.disabled).toBe(true);
+
+    // Check stale consent for Dialog #3, trigger negative 409 SETUP_CHANGED_CONFIRM_REQUIRED first
+    fireEvent.click(screen.getByRole('checkbox'));
+    force409OnExecute = true;
+    const confirmBtn3 = screen.getByRole('button', { name: /Confirm/i }) as HTMLButtonElement;
+    expect(confirmBtn3.disabled).toBe(false);
+    fireEvent.click(confirmBtn3);
+    await waitFor(() => expect(screen.getByText(/Setup changed after preview/i)).toBeTruthy());
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect((screen.getByRole('button', { name: /Confirm/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Retry Preview -> loads #4 ($888.88, pv_eth_4) -> Confirm succeeds cleanly with review-bound consent!
+    force409OnExecute = false;
+    fireEvent.click(screen.getByRole('button', { name: /Retry Preview/i }));
+    await waitFor(() => expect(screen.getByText('$888.88 USDT')).toBeTruthy());
+    expect(screen.getByText(/Preview pv_eth_4/)).toBeTruthy();
+    expect(screen.getByText(/1\.25%/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    expect(executeBodies.length).toBe(2);
+    const finalLocked = executeBodies[1]!.lockedSetup as Record<string, unknown>;
+    expect(finalLocked.previewVersion).toBe('pv_eth_4');
+    expect(finalLocked.setupHash).toBe('hash_eth_locked_4');
+    expect(finalLocked.serviceFeeRatePct).toBe(0);
+    expect(finalLocked.exchangeFeeRatePctPerSide).toBe(0.05);
+    expect(finalLocked.maxSlippagePct).toBe(1.25);
+    expect(typeof finalLocked.reviewId).toBe('string');
+    expect(finalLocked.staleConsentAccepted).toBe(true);
+    expect(finalLocked.staleConsentReviewId).toBe(finalLocked.reviewId);
   });
 });
