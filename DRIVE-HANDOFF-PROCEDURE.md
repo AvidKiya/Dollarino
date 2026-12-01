@@ -1,8 +1,20 @@
 # رویه تحویل گوگل‌درایو — Dollarino (Drive Handoff Procedure)
 
-**نسخه:** 1.0 · **تاریخ:** 2026-11-30 · **دامنه:** تمام دورهای تحویل (QA-00x / Vx.y.z)
+**نسخه:** 1.1 · **تاریخ به‌روزرسانی:** 2026-11-30 (دور QA-008 R3 / V11.7.4) · **دامنه:** تمام دورهای تحویل (QA-00x / Vx.y.z)
 **نیمه اجرایی:** `scripts/prepare-drive-handoff.py` → خروجی `drive-handoff-plan.json`
 **الزام:** هر تحویل روی درایو باید دقیقاً طبق این رویه انجام شود؛ هر انحراف باید در `DEV-WORKLOG.md` ثبت شود.
+**اسناد هم‌خانواده:** استقرار کلادفلر → `DEPLOY-CLOUDFLARE-V11.7.4.md` و `DEPLOY-CLOUDFLARE.md` · انتشار GitHub → `D14-PUSH-KIT-QA008R3.md` · پذیرش دستگاه → `D12-ACCEPTANCE-PLAN-QA008R3.md`.
+
+### تغییرات نسخه 1.1 (از دل دور R3)
+
+1. **قاعدهٔ ۸ اضافه شد:** artifactهای فریزشدهٔ دورهای قبل هرگز بازنویسی/repack نمی‌شوند؛ همهٔ
+   بسته‌سازها نام را از نسخهٔ سورس مشتق می‌کنند.
+2. **`package-release.py --round`** اجباری شد؛ نام‌های ZIP دیگر hardcode نیستند.
+3. **ریشهٔ `package.json` یک سطحِ نسخه است** (چون `build-android.mjs` از آن می‌خواند) و هم در
+   `sync-version.mjs` نوشته و هم در `version-guard.mjs` بررسی می‌شود.
+4. **`deploy-production.sh` gates-only شد:** اجرای بی‌پرچم هیچ چیز منتشر نمی‌کند.
+5. دام‌های تازه در §۱۱: پاس کاذب روی مجموعهٔ خالی، پین نسخه در اسکریپت‌ها، shim جعلی `tsc` با exit 0،
+   رگرسیون HEAD بین نوبت‌ها.
 
 ---
 
@@ -15,6 +27,12 @@
 5. **بدون استقرار/معامله واقعی.** این رویه مجوز deploy تولید، LIVE trading یا پول واقعی نیست.
 6. **شناسه ساختگی ممنوع.** هر `file_id` باید از `list_files`/`get_file`/نتیجه آپلود همان نشست بیاید.
 7. **سند = تگ.** بسته‌ها از درخت تگ ساخته می‌شوند، نه از working tree؛ کامیت‌های پس از انتشار (مستندات) داخل ZIP نمی‌روند.
+8. **artifact فریزشدهٔ دور قبل هرگز بازنویسی نمی‌شود.** ZIP/باندل/manifest دورهای گذشته در manifest با
+   `sha256` ثبت شده‌اند؛ دور جدید فقط فایل‌های **جدید با نام version-suffixed** می‌سازد. پیش از هر اجرای
+   بسته‌ساز، `sha256sum -c` روی artifactهای دور قبل بگیرید و پس از اجرا دوباره — هر تغییر = توقف.
+9. **هیچ پینِ نسخه‌ای در اسکریپت.** هر اسکریپتِ پروب/بسته‌سازی/استقرار باید نسخه، تعداد مایگریشن و
+   policy version را **از سورس** بخواند. یک رشتهٔ hardcode مثل `RELEASE_VERSION="11.7.3"` در دور بعد
+   به یک FAIL کاذب (یا بدتر: PASS کاذب) تبدیل می‌شود.
 
 ---
 
@@ -45,6 +63,8 @@
 | دود زنده | `python3 scripts/smoke-*.py` روی worker لوکال | `SMOKE-…-<ROUND>.txt` |
 | ممیزی کنتراست | `python3 scripts/audit-text-contrast.py` | `AUDIT-CONTRAST-….txt` |
 | هویت انتشار | `git commit` + `git tag -a` | `VERIFY-<ROUND>.txt` |
+| پروب مستقل QA | `python3 scripts/reverify-qa00<round>.py <url>` روی worker لوکال | `REVERIFY-QA<ROUND>.txt` |
+| مهاجرت‌های D1 (فهرست) | `wrangler d1 migrations apply --local` روی state تازه | `MIGRATIONS-<ROUND>.txt` |
 
 ⚠️ اجرای هم‌زمان گیت سنگین با `npm test` باعث starve شدن CPU و timeout شدن تست‌های legacy می‌شود؛ تست کامل را **جدای** اجرا کنید.
 
@@ -53,9 +73,12 @@
 ## ۴) بسته‌سازی و اثبات تطابق (D14)
 
 ```bash
-python3 scripts/package-release.py --from-tag <TAG>       # ساخت ZIP از درخت تگ
-python3 scripts/package-release.py --verify-tag <TAG>     # اثبات: باید IDENTICAL بدهد
+python3 scripts/package-release.py --from-tag <TAG> --round <ROUND>   # ساخت ZIP از درخت تگ
+python3 scripts/package-release.py --verify-tag <TAG>                 # اثبات: باید IDENTICAL بدهد
 ```
+
+`--round` انتخاب می‌کند کدام بستهٔ شواهد ساخته شود (`QA007-R2` یا `QA008-R3`)؛ بستهٔ شواهدِ دورهای
+قبل **هرگز** بازسازی نمی‌شود. نام همهٔ ZIPها از `apps/worker/src/version.ts` مشتق می‌شود.
 
 - عضویت = `git ls-tree -r --name-only <TAG>`؛ بایت هر عضو با `git show <TAG>:<path>` خوانده می‌شود.
 - ZipInfo قطعی (timestamp ثابت، `0644`) → اجرای دوباره همان hash را می‌دهد.
@@ -112,7 +135,11 @@ python3 scripts/package-release.py --verify-tag <TAG>     # اثبات: باید
 | اکستنشن | `dollarino-extension-<kind>-v<ver>-<round>.zip` | `dollarino-extension-chrome-v11.7.3-qa007r2.zip` |
 | شواهد | `dollarino-<round>-evidence-v<ver>.zip` | `dollarino-qa007-r2-evidence-v11.7.3.zip` |
 | manifest | `RELEASE-MANIFEST-V<ver بدون نقطه>-<ROUND>.json` | `RELEASE-MANIFEST-V1173-QA007R2.json` |
-| گزارش | `<QA-ID>-RESPONSE-V<ver>-R<n>.md` | `QA007-RESPONSE-V11.7.3-R2.md` |
+| گزارش | `<QA-ID>-RESPONSE-V<ver>-R<n>.md` | `QA008-RESPONSE-V11.7.4-R3.md` |
+| لاگ گیت | `TEST-<ROUND>.txt` / `SMOKE-<ROUND>.txt` / `REVERIFY-<ROUND>.txt` / `MIGRATIONS-<ROUND>.txt` / `VERIFY-<ROUND>.txt` | `TEST-QA008R3.txt` |
+| رویهٔ استقرار | `DEPLOY-CLOUDFLARE-V<ver>.md` (+ `DEPLOY-CLOUDFLARE.md` عمومی) | `DEPLOY-CLOUDFLARE-V11.7.4.md` |
+| کیت انتشار | `D14-PUSH-KIT-<ROUND>.md` | `D14-PUSH-KIT-QA008R3.md` |
+| برنامهٔ پذیرش | `D12-ACCEPTANCE-PLAN-<ROUND>.md` | `D12-ACCEPTANCE-PLAN-QA008R3.md` |
 | دفتر باز | `OPEN-ITEMS-LEDGER-<ROUND>.md` | `OPEN-ITEMS-LEDGER-QA007R2.md` |
 | نسخه قدیمی | `[SUPERSEDED-<PREV-ROUND>] <نام قبلی>` | `[SUPERSEDED-QA007-R1] …` |
 
@@ -172,6 +199,12 @@ python3 scripts/package-release.py --verify-tag <TAG>     # اثبات: باید
 | اجرای هم‌زمان گیت و `npm test` | تست کامل جدای همه گیت‌ها |
 | چک smoke با کلید/endpoint اشتباه → `rows=0` و پاس کاذب | assert کنید `len(rows) > 0`؛ endpoint درست از کد خوانده شود |
 | نظر درایو > ۴۰۹۶ بایت | به چند نظر بشکنید |
+| پاس کاذب روی مجموعهٔ خالی (`rows=0` ولی «PASS») | هر پروب باید `len(...) > 0` را assert کند؛ نمونه‌ها از `recent_trades_json` **پارس** شوند نه از کلید `sampleTrades` |
+| پین نسخه/policy در اسکریپت پروب | مقدار را از سورس بخوانید (regex روی `version.ts` / `tx-evidence.ts`) |
+| `tsc` جعلی/کهنه با exit 0 | `npm ls typescript` + `node -p "require('./node_modules/typescript/package.json').version"` (واقعی = 5.9.3) |
+| رگرسیون HEAD بین نوبت‌ها | اول هر نوبت `git log --oneline -3` و `git status --porcelain`؛ بازیابی از باندل پس‌از-freeze با `fetch` + `update-ref` + `git reset -q` |
+| `build-android.mjs` نسخه را از ریشهٔ `package.json` می‌خواند | ریشهٔ `package.json` هم هدف `sync-version.mjs` و هم بررسی `version-guard.mjs` است |
+| `deploy-production.sh` را فقط برای گیت اجرا کردید | پیش‌فرض gates-only است؛ انتشار فقط با `--yes-deploy` |
 
 ---
 
@@ -183,12 +216,13 @@ npm run typecheck && npm run build && node scripts/version-guard.mjs
 node scripts/build-extensions.mjs && node scripts/build-android.mjs --skip-web-build
 timeout 1400 npm test > TEST-<ROUND>.txt; echo "EXIT=$?"
 python3 scripts/smoke-<...>.py > SMOKE-<ROUND>.txt
+python3 scripts/reverify-qa00<round>.py > REVERIFY-<ROUND>.txt
 
 # 2) هویت انتشار
 git add -A && git commit -m "<round summary>" && git tag -a <TAG> -m "<round>"
 
 # 3) بسته‌سازی + اثبات
-python3 scripts/package-release.py --from-tag <TAG>
+python3 scripts/package-release.py --from-tag <TAG> --round <ROUND>
 python3 scripts/package-release.py --verify-tag <TAG>     # → IDENTICAL
 
 # 4) آماده‌سازی تحویل (hash + جاروب + نقشه)

@@ -18,9 +18,9 @@ listed as a checklist instead. The plan is deterministic, so re-running it produ
 
 Usage
 -----
-    python3 scripts/prepare-drive-handoff.py --tag v11.7.3-qa007-r2 --round QA007-R2 \
-        --version 11.7.3 --prev-round QA007-R1
-    python3 scripts/prepare-drive-handoff.py --tag v11.7.3-qa007-r2 --round QA007-R2 --rebuild
+    python3 scripts/prepare-drive-handoff.py --tag v11.7.4-qa008-r3 --round QA008-R3 \
+        --version 11.7.4 --prev-round QA007-R2
+    python3 scripts/prepare-drive-handoff.py --tag v11.7.4-qa008-r3 --round QA008-R3 --rebuild
 """
 from __future__ import annotations
 
@@ -87,9 +87,15 @@ SECRET_FILENAMES = {'.dev.vars', '.git-credentials', '.netrc', 'credentials.json
 def artifact_specs(round_id: str, version: str, tag: str) -> list[dict]:
     """Ordered handoff inventory. `src` is resolved against EXPORTS first, then the repo root."""
     v = version
-    r = round_id.lower()                  # e.g. 'qa007-r2'  -> evidence pack names
-    rc = r.replace('-', '')               # e.g. 'qa007r2'   -> extension suffixes
-    RU = rc.upper()                       # e.g. 'QA007R2'   -> the convention actually used on Drive
+    r = round_id.lower()                  # e.g. 'qa008-r3'  -> evidence pack names
+    rc = r.replace('-', '')               # e.g. 'qa008r3'   -> extension suffixes
+    RU = rc.upper()                       # e.g. 'QA008R3'   -> the convention actually used on Drive
+    # The QA id and round number come from the round id itself. They used to be pinned to
+    # 'QA007-RESPONSE-V{v}-R2.md', so the next round demanded the previous round's report filename.
+    # The zero padding must be preserved: 'qa008-r3' -> QA008 / R3, not QA8 / R3.
+    m = re.match(r'^qa(\d+)-r(\d+)$', r)
+    qa_num, round_num = (m.group(1), m.group(2)) if m else ('', '')
+    report_name = f'QA{qa_num}-RESPONSE-V{v}-R{round_num}.md' if qa_num else f'RESPONSE-V{v}-{round_id}.md'
     return [
         # binaries — source folder
         {'key': 'completeProject', 'src': f'dollarino-complete-project-v{v}.zip',
@@ -115,8 +121,8 @@ def artifact_specs(round_id: str, version: str, tag: str) -> list[dict]:
         {'key': 'manifest', 'src': f'RELEASE-MANIFEST-V{v.replace(".", "")}.json',
          'target': f'RELEASE-MANIFEST-V{v.replace(".", "")}-{RU}.json', 'folder': 'docs',
          'kind': 'doc', 'required': True},
-        {'key': 'responseReport', 'src': f'QA007-RESPONSE-V{v}-R2.md', 'alts': [f'RESPONSE-V{v}-{round_id}.md'],
-         'target': f'QA007-RESPONSE-V{v}-R2.md', 'folder': 'docs', 'kind': 'doc', 'required': True},
+        {'key': 'responseReport', 'src': report_name, 'alts': [f'RESPONSE-V{v}-{round_id}.md'],
+         'target': report_name, 'folder': 'docs', 'kind': 'doc', 'required': True},
         {'key': 'handoffNote', 'src': f'HANDOFF-{round_id}.md',
          'target': f'HANDOFF-{round_id}.md', 'folder': 'docs', 'kind': 'doc', 'required': True},
         {'key': 'worklog', 'src': f'DEV-WORKLOG-V{v}-{rc.upper()}.md',
@@ -130,6 +136,16 @@ def artifact_specs(round_id: str, version: str, tag: str) -> list[dict]:
          'target': f'drive-handoff-plan-{RU}.json', 'folder': 'docs', 'kind': 'doc', 'required': False},
         {'key': 'reconstructionNote', 'src': f'D14-RECONSTRUCTION-{RU}.md',
          'target': f'D14-RECONSTRUCTION-{RU}.md', 'folder': 'docs', 'kind': 'doc', 'required': False},
+        # owner-executed release steps for this round: GitHub push kit, device acceptance plan,
+        # and the Cloudflare release procedure (round-specific + the general guide).
+        {'key': 'pushKit', 'src': f'D14-PUSH-KIT-{RU}.md',
+         'target': f'D14-PUSH-KIT-{RU}.md', 'folder': 'docs', 'kind': 'doc', 'required': False},
+        {'key': 'deviceAcceptancePlan', 'src': f'D12-ACCEPTANCE-PLAN-{RU}.md',
+         'target': f'D12-ACCEPTANCE-PLAN-{RU}.md', 'folder': 'docs', 'kind': 'doc', 'required': False},
+        {'key': 'deployProcedure', 'src': f'DEPLOY-CLOUDFLARE-V{v}.md',
+         'target': f'DEPLOY-CLOUDFLARE-V{v}.md', 'folder': 'docs', 'kind': 'doc', 'required': False},
+        {'key': 'deployProcedureGeneral', 'src': 'DEPLOY-CLOUDFLARE.md',
+         'target': 'DEPLOY-CLOUDFLARE.md', 'folder': 'docs', 'kind': 'doc', 'required': False},
         # restart-proof release identity (see §4.1 of the procedure): git bundle create --all
         {'key': 'gitBundle', 'src': f'dollarino-git-bundle-{tag}.bundle',
          'target': f'dollarino-git-bundle-{tag}.bundle', 'folder': 'source', 'kind': 'binary', 'required': True},
@@ -138,9 +154,11 @@ def artifact_specs(round_id: str, version: str, tag: str) -> list[dict]:
 
 GATE_LOGS = [
     {'key': 'workerTests', 'src': 'TEST-{R}.txt', 'markers': ['pass'], 'note': 'npm test capture; must show 0 failures'},
-    {'key': 'liveSmoke', 'src': 'SMOKE-V{VN}-{R}.txt', 'alts': ['SMOKE-V{V}-{R}.txt'], 'markers': ['/'], 'note': 'live local worker smoke; last line must be N/N'},
+    {'key': 'liveSmoke', 'src': 'SMOKE-V{VN}-{R}.txt', 'alts': ['SMOKE-V{V}-{R}.txt', 'SMOKE-{R}.txt'], 'markers': ['/'], 'note': 'live local worker smoke; last line must be N/N'},
     {'key': 'gatesSnapshot', 'src': 'VERIFY-{R}.txt', 'markers': ['exit 0', 'EXIT=0'], 'note': 'typecheck/build/version-guard/D1/identity snapshot'},
-    {'key': 'contrastAudit', 'src': 'AUDIT-CONTRAST-QA007.txt', 'markers': ['flag'], 'note': 'text-contrast audit; flags must be 0'},
+    {'key': 'contrastAudit', 'src': 'AUDIT-CONTRAST-{R}.txt', 'alts': ['AUDIT-CONTRAST-QA007.txt'], 'markers': ['flag'], 'note': 'text-contrast audit; flags must be 0'},
+    {'key': 'independentProbe', 'src': 'REVERIFY-{R}.txt', 'alts': ['REVERIFY-QA007R3.txt'], 'markers': ['/'], 'note': 'round-specific independent HTTP probe'},
+    {'key': 'd1Migrations', 'src': 'MIGRATIONS-{R}.txt', 'markers': ['61'], 'note': 'fresh local D1 state; applied count must equal the migrations/ file count'},
 ]
 
 
@@ -152,9 +170,16 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def resolve(path_hint: str, alts: list[str] | None = None) -> str | None:
+def resolve(path_hint: str, alts: list[str] | None = None, prefer_root: bool = False) -> str | None:
+    """EXPORTS first for binaries (that is where the packager writes them), ROOT first for docs.
+
+    Docs used to be resolved EXPORTS-first too, which silently picked up the PREVIOUS round's copy
+    left in exports/ (e.g. a stale OPEN-ITEMS-LEDGER.md) and recorded its hash in the plan while the
+    current file was the one actually uploaded. Round-specific staleness is a real hazard here.
+    """
+    bases = (ROOT, EXPORTS) if prefer_root else (EXPORTS, ROOT)
     for hint in [path_hint, *(alts or [])]:
-        for base in (EXPORTS, ROOT):
+        for base in bases:
             p = os.path.join(base, hint)
             if os.path.isfile(p):
                 return p
@@ -269,19 +294,25 @@ def main() -> int:
     print('4. artifact inventory:')
     artifacts = []
     for spec in artifact_specs(args.round, args.version, args.tag):
-        path = resolve(spec['src'], spec.get('alts'))
+        path = resolve(spec['src'], spec.get('alts'), prefer_root=spec.get('kind') == 'doc')
         if not path:
             msg = f"missing artifact for '{spec['key']}': {spec['src']}"
             (errors if spec['required'] else warnings).append(msg)
             print(f"   [MISSING] {spec['key']:22s} {spec['src']}")
             continue
         size = os.path.getsize(path)
-        digest = sha256_file(path)
+        if spec['key'] == 'handoffPlan':
+            # This IS the plan file. Hashing it here would record the hash of the PREVIOUS run's copy
+            # inside the new one, so the published digest would never match the published file.
+            digest = 'self (written after hashing; a file must never contain its own hash)'
+        else:
+            digest = sha256_file(path)
         artifacts.append({**{k: v for k, v in spec.items() if k not in ('src', 'alts')},
                           'localPath': path, 'bytes': size, 'sha256': digest,
                           'targetFolderId': FOLDERS[spec['folder']]['id'],
                           'targetFolderName': FOLDERS[spec['folder']]['name']})
-        print(f"   [ok] {spec['key']:22s} {size:>10,} B  {digest[:20]}…  -> {spec['folder']}/{spec['target']}")
+        shown = digest[:20] + '…' if len(digest) == 64 else digest[:34] + '…'
+        print(f"   [ok] {spec['key']:22s} {size:>10,} B  {shown}  -> {spec['folder']}/{spec['target']}")
 
     # 5. gate evidence
     print('5. gate evidence:')

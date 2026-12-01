@@ -373,15 +373,23 @@ copyTradeRoutes.post('/smart-wallets/custom', async (c) => {
   // QA-008 reachability: the body is validated against an allow-list BEFORE anything is stored, so a
   // caller cannot smuggle a receipt, a tx hash or a performance stat into a custom wallet. The
   // rejection names the offending fields instead of dropping them silently.
+  // QA-009 §6: that allow-list is now literal. Unknown keys are refused with their own code instead of
+  // being ignored, so a 200 response always means "exactly these three fields were accepted".
   const rawBody: unknown = await c.req.json().catch(() => ({}));
   const parsed = inspectCustomWalletInput(rawBody);
   if (!parsed.ok) {
     return c.json(
       {
         ok: false,
-        code: parsed.rejectedFields.length > 0 ? 'EVIDENCE_FIELDS_NOT_SETTABLE' : 'INVALID_CUSTOM_WALLET_INPUT',
+        code:
+          parsed.rejectedFields.length > 0
+            ? 'EVIDENCE_FIELDS_NOT_SETTABLE'
+            : parsed.unknownFields.length > 0
+              ? 'UNKNOWN_FIELDS_NOT_ACCEPTED'
+              : 'INVALID_CUSTOM_WALLET_INPUT',
         error: parsed.error,
         rejectedFields: parsed.rejectedFields,
+        unknownFields: parsed.unknownFields,
         allowedFields: CUSTOM_WALLET_ALLOWED_FIELDS,
       },
       400

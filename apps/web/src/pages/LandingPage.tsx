@@ -1447,8 +1447,13 @@ export function LandingPage({
                       },
                       {
                         icon: Trophy,
-                        title: isFa ? 'آمار ۷ روزه قبل از انتخاب' : '7-Day Preview Before Following',
-                        desc: isFa ? 'می‌توانی عملکرد گذشته‌اش را شبیه‌سازی ببینی.' : 'Preview historical performance before copying.',
+                        // QA-010 / PT-08 + VD-13: "preview historical performance" claimed a track record
+                        // this build cannot prove (no on-chain history pipeline; QA009-E2E still open). The
+                        // card now names what the feature really is: an estimated simulation on demo data.
+                        title: isFa ? 'شبیه‌سازی ۷ روزه قبل از انتخاب' : '7-Day Simulation Before Following',
+                        desc: isFa
+                          ? 'عملکرد را به‌صورت شبیه‌سازی تخمینی با دادهٔ نمایشی می‌بینی، نه تاریخچهٔ تأییدشدهٔ کیف.'
+                          : 'See an estimated simulation on demo data — not verified on-chain wallet history.',
                       },
                     ].map((f) => {
                       const FIcon = f.icon;

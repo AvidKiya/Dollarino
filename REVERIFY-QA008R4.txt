@@ -1,0 +1,45 @@
+Dollarino V11.7.5 / QA-009 round 4 — QA-008 regression re-verification on V11.7.5
+generated: 2026-12-01T16:06:40Z (UTC)
+worker: wrangler dev --ip 0.0.0.0 --port 8799 (PAPER, ALLOW_LIVE_TRADING=false, fresh .wrangler/state-qa009r4, 61/61 migrations)
+command: python3 scripts/reverify-qa008.py http://127.0.0.1:8799
+--------------------------------------------------------------------------------
+
+== QA-008 / PT-08 independent HTTP re-verification against http://127.0.0.1:8799 ==
+
+===== 0. release identity =====
+PASS | health: 200 and the served version is the one the source declares | status=200 served=11.7.5 source=11.7.5 release=V11.7.5
+PASS | probe expectations were read from source, not hardcoded | policy=1.2.0-qa009-d simulator=2.1.0-qa007-pt08
+
+===== 1. reachability — can anything forge evidence over HTTP? =====
+PASS | custom wallet refuses a complete fabricated sourceReceipt | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['sourceReceipt'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses a real-shaped 64-byte Solana signature as sourceTxHash | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['sourceTxHash'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses a receipt-carrying recent_trades_json | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['recent_trades_json'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses a HISTORICAL_VERIFIED stats_provenance stamp | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['stats_provenance'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses performance stats (roi_30d_pct / win_rate) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['roi_30d_pct', 'win_rate'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses verified_tx_count | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['verified_tx_count'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses camelCase verifiedTxCount | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['verifiedTxCount'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses mixed-case SourceReceipt | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['SourceReceipt'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | custom wallet refuses fills only | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['fills'] allowed=['walletAddress', 'chainId', 'displayName']
+PASS | no wallet was stored by any refused attempt | status=200 customWallets=0
+PASS | a clean custom wallet (3 allowed fields) is still accepted | status=200 id=cwallet_49999c346a31aa1c08e8478c performanceStatsVerified=False
+PASS | the stored row is unverified by construction (USER_CUSTOM_UNVERIFIED, 0 verified tx) | provenance=USER_CUSTOM_UNVERIFIED verifiable=False verifiedTx=0
+PASS | synthesised samples exist AND none carries a tx hash or a receipt | samples=5 withEvidence=0
+
+===== 2. roots A/B/C as the API and the UI see them =====
+PASS | report: no verified history can be claimed through the reachable path | status=200 verdict=OK_UNVERIFIED historical=False data=DEMO_SYNTHETIC history=UNVERIFIED_MODEL verifiable=False verified=0
+PASS | report: the policy/simulator versions it prints are the ones the source declares | policy=1.2.0-qa009-d simulator=2.1.0-qa007-pt08 receiptRequired=True
+PASS | report: every sample is judged NO_SOURCE_TX (root C — a hash alone is never evidence) | samples=5 codes=['NO_SOURCE_TX']
+PASS | report: the user-facing reason is a real Persian sentence, not a bare enum | reasonFa=هیچ تراکنش منبعی برای این نمونه ثبت نشده است؛ عدد حاصل مدل تخمینی است، نه تاریخچهٔ واقعی.
+PASS | root B over HTTP: junk cost fields fall back to the documented defaults, never to 0 | junk={'slippagePct': 1, 'swapFeePct': 0.3, 'roundTripCostPct': 2.6, 'gasFeeUsd': 0.25, 'totalCostUsd': 4.5} clean={'slippagePct': 1, 'swapFeePct': 0.3, 'roundTripCostPct': 2.6, 'gasFeeUsd': 0.25, 'totalCostUsd': 4.5}
+PASS | root B positive control: an explicit numeric 0 cost is honoured, not overridden | zero={'slippagePct': 0, 'swapFeePct': 0, 'roundTripCostPct': 0, 'gasFeeUsd': 0, 'totalCostUsd': 0}
+PASS | API list row and backtest report agree about the same wallet | list(verifiable=False, verifiedTx=0) report(verifiable=False, verified=0)
+
+===== 3. discovery rows — no unearned verification anywhere in the list =====
+PASS | every discovery row carries an explicit provenance | missing=[]
+PASS | no demo/seed row claims verified or HISTORICAL_VERIFIED | offenders=[]
+PASS | no row claims HISTORICAL_VERIFIED without receipt-backed samples | offenders=[]
+PASS | discovery exposes rows (the probe is not passing on an empty list) | rows=18
+
+----------------------------------------------------------------------------
+QA-008 RE-VERIFICATION: 26/26 checks passed against http://127.0.0.1:8799
+policy=1.2.0-qa009-d simulator=2.1.0-qa007-pt08 version=11.7.5

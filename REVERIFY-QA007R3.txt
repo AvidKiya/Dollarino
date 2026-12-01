@@ -1,0 +1,35 @@
+== QA-007 R2 independent re-verification against http://127.0.0.1:8799 ==
+health: status=200 version=11.7.4 release=V11.7.4 surface=worker
+
+===== QA007-C01 — manual-order error contract =====
+PASS | C01 /orders/manual marginMode=INVALID carries the full contract (smoke only probes preview) | {"status": 400, "ok": false, "code": "MARGIN_MODE_INVALID", "schema": "2.0.0-pt12", "field": "marginMode", "vcode": "MARGIN_MODE_INVALID", "fa": true, "errorMatchesViolation": true, "leakedOrderId": null}
+PASS | C01 preview and manual return the SAME contract (code/schema/field/messageFa) | {"status": 400, "ok": false, "code": "MARGIN_MODE_INVALID", "schema": "2.0.0-pt12", "field": "marginMode", "vcode": "MARGIN_MODE_INVALID", "fa": true, "errorMatchesViolation": true, "leakedOrderId": null}
+PASS | C01 contract is general, not marginMode-specific (6 other refusals across 5 codes) | all 6 refusals carried code+schema+field+messageFa
+PASS | C01 marginMode normalises case/whitespace (no MARGIN_MODE_INVALID for '  cRoSs ') | status=400 code=PRICE_NOT_FINITE
+PASS | C01 refusals leave NO pending/reserve/used-margin side-effect | dashboard order/position/reserve snapshot unchanged
+
+===== PT-05 — MyAI sticky OFF / three separate axes =====
+PASS | PT-05 untrained baseline: three axes exposed separately and all disarmed | ready=False armed=False eff=False active=0
+PASS | PT-05 an UNTRAINED agent cannot be armed on any of the three arming surfaces (fail-closed) | activate=400/MY_AI_UNTRAINED toggle=400 engines=200 armedAfter=False
+PASS | PT-05 explicit OFF survives 3x (my-ai + dashboard + engines) reads — no surface re-activates | off=200 reads=[(0, False, False, False, False, False), (0, False, False, False, False, False), (0, False, False, False, False, False)]
+PASS | PT-05 executor view: MY_AI is not an active/tradable engine while disarmed | activeEngines=None myAiActive=False tradable=None
+
+===== PT-07 — validator identity (language/timeframe/name) =====
+PASS | PT-07 validator identity exposed on the list surface | validatorVersion=1.1.0-qa007-pt07 fingerprintSchema=None
+PASS | PT-07 baseline VALIDATED over real candles | candles=500
+PASS | PT-07 language-only change (same code) invalidates with its OWN code | stale_code=STRATEGY_LANGUAGE_CHANGED status=DRAFT report=withheld validated_language=pine
+PASS | PT-07 activate refused for the language-changed strategy (409 + same code) | status=409 code=STRATEGY_LANGUAGE_CHANGED
+PASS | PT-07 timeframe-only change (same code) invalidates as STRATEGY_TIMEFRAME_CHANGED | stale_code=STRATEGY_TIMEFRAME_CHANGED status=DRAFT validated_timeframe=15m activate=409/STRATEGY_TIMEFRAME_CHANGED
+PASS | PT-07 NEGATIVE: name/description-only edit does NOT invalidate (still VALIDATED + activatable) | revalidated=True status=VALIDATED stale_code=None activate=200
+
+===== PT-08 — evidence honesty (hash length is not proof) =====
+PASS | PT-08 a request carrying fabricated trade evidence is REFUSED and the field is named | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['sampleTrades']
+PASS | PT-08 the same wallet without evidence fields is accepted only as UNVERIFIED | status=200 id=cwallet_78313e68b3aa37b815f6522e performanceStatsVerified=False
+PASS | PT-08 a long well-formed hash does NOT buy verification (no HISTORICAL_VERIFIED, not historical) | status=200 provenance=DEMO_SYNTHETIC historical=False verifiable=None verdict=OK_UNVERIFIED
+PASS | PT-08 evidence policy + simulator versions exposed on the report and equal to the source | policy=1.1.0-qa008-pt08 (source=1.1.0-qa008-pt08) simulator=2.1.0-qa007-pt08 (source=2.1.0-qa007-pt08) receiptRequired=True
+PASS | PT-08 discovery: every row carries provenance, no demo row claims verified/real | rows=18 missingProvenance=0 demoLies=0
+PASS | PT-08 no row claims HISTORICAL_VERIFIED without receipt-backed samples | offenders=[]
+PASS | PT-08 same origin: a demo wallet in discovery stays demo in its backtest report | wallet=swt_top_1_solana listProvenance=DEMO_SEED isDemoSeed=True reportProvenance=DEMO_SYNTHETIC historical=False
+
+------------------------------------------------------------------------
+INDEPENDENT RE-VERIFICATION: 23/23 checks passed against http://127.0.0.1:8799

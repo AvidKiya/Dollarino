@@ -1,1 +1,0 @@
-import{nt as e,tt as t}from"./index-uerdjNPp.js";import{t as n}from"./react-vendor-pDninLMV.js";var r=n();function i({src:n,...i}){let a=e();return(0,r.jsx)(`img`,{...i,src:t(n,a)})}export{i as t};

@@ -2,6 +2,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { decryptVaultJson, encryptVaultJson, randomId } from '../crypto.js';
+import { sameWalletOnChain } from '../dex/chain-address-identity.js';
 import {
   evaluateUserFeeStanding,
   isValidBlockchainTxHash,
@@ -1180,12 +1181,18 @@ export async function autoDetectUserTransferOnchain(
         };
         for (const tx of tj.data || []) {
           if (!tx.transaction_id || !tx.value) continue;
-          if (tronSender && (tx.from || '').toLowerCase() !== tronSender.toLowerCase()) continue;
-          if ((tx.to || '').toLowerCase() !== receiverAddress.toLowerCase()) continue;
+          // QA-009 (QA009-D defect class, deposit path): TRON is base58check, so case is identity.
+          // Lowercasing both sides would have credited a treasury deposit that was actually sent to a
+          // different wallet whose address differed only in letter case.
+          if (tronSender && !sameWalletOnChain('tron', tx.from, tronSender)) continue;
+          if (!sameWalletOnChain('tron', tx.to, receiverAddress)) continue;
           const dec = Number(tx.token_info?.decimals ?? 6);
           const amt = Number(tx.value) / Math.pow(10, dec);
           if (amt < minExpected - 0.1) continue;
           const usedBefore = await db
+            // LOWER() stays here on purpose: a TRON transaction id is 64 HEX characters, so case carries
+            // no identity. (A base58 Solana signature would be a different story — this branch never
+            // sees one; it only runs over TronGrid TRC20 transfers.)
             .prepare(`SELECT id FROM treasury_deposits WHERE LOWER(tx_hash) = LOWER(?) LIMIT 1`)
             .bind(tx.transaction_id)
             .first()

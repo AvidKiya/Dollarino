@@ -15,31 +15,12 @@ import { signJwt } from '../crypto.js';
 import type { Env } from '../env.js';
 import worker from '../index.js';
 import { splitSqlStatements } from './helpers/split-sql.js';
-import { installExchangeFetchStub, realFetch } from './helpers/exchange-stub.js';
+import {
+  installExchangeFetchStub,
+  makeSyntheticCandles,
+  realFetch,
+} from './helpers/exchange-stub.js';
 
-function makeSyntheticCandles(count = 240, stepMs = 900_000): Candle[] {
-  const out: Candle[] = [];
-  const startTs = Date.UTC(2026, 0, 1);
-  let price = 60000;
-  for (let i = 0; i < count; i++) {
-    const wave = Math.sin(i / 8) * 420 + Math.cos(i / 17) * 280 + (i % 9 === 0 ? 180 : -35);
-    const open = price;
-    const close = Math.max(1000, open + wave * 0.28);
-    const high = Math.max(open, close) + Math.abs(Math.sin(i * 1.3)) * 180 + 40;
-    const low = Math.min(open, close) - Math.abs(Math.cos(i * 1.7)) * 180 - 40;
-    const volume = 120 + (i % 15) * 45 + Math.abs(wave) * 0.5;
-    out.push({
-      timestamp: startTs + i * stepMs,
-      open: Number(open.toFixed(2)),
-      high: Number(high.toFixed(2)),
-      low: Number(low.toFixed(2)),
-      close: Number(close.toFixed(2)),
-      volume: Number(volume.toFixed(2)),
-    });
-    price = close;
-  }
-  return out;
-}
 
 
 describe('Pine Script v5/v6 Runtime & TradingView Supercharts Support', () => {
@@ -180,8 +161,6 @@ describe('Worker Trading Routes for Pine v6 & 1w Timeframe', () => {
     mf = createTestMiniflare({
       modules: true,
       script: 'export default { fetch() { return new Response("ok"); } }',
-      // Unique DB name + isolated persistence: parallel suites must never share a D1
-      // store, otherwise seeded rows leak across files and assertions flake.
       d1Databases: { DB: 'test-pine-v6-supercharts' },
       d1Persist: false,
     });

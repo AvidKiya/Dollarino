@@ -1,0 +1,224 @@
+{
+  "specVersion": 1,
+  "round": "QA010-R5",
+  "roundLabel": "QA-010 round 5 (R5)",
+  "roundSuffix": "qa010-r5",
+  "logSuffix": "QA010R5",
+  "releaseIdTopic": "wallet-identity-keys-and-provenance-honesty",
+  "expectedVersion": "11.7.6",
+  "expectedTag": "v11.7.6-qa010-r5",
+  "outputName": "RELEASE-MANIFEST-V{assetTag}.json",
+  "evidenceZip": "dollarino-qa010-r5-evidence-v{version}.zip",
+  "bundles": {
+    "release": "dollarino-git-bundle-{tag}.bundle",
+    "postFreeze": "dollarino-postfreeze-qa010r5.bundle"
+  },
+  "previousRelease": {
+    "tag": "v11.7.5-qa009-r4",
+    "commit": "a068a3d9f24ad9b28774d8d55d41c73414f9640f",
+    "manifest": "RELEASE-MANIFEST-V1175.json",
+    "mainHeadAfterPostFreezeDocs": "da814e58c9c09f212be743391863606c0a67d2f1",
+    "trackedFiles": 638
+  },
+  "publicMain": "e860ae41cea2cd8e1d91473182a9c02cc44fd914",
+  "artifacts": {
+    "completeProject": "dollarino-complete-project-v{version}.zip",
+    "androidStudioProject": "dollarino-android-studio-project-v{version}.zip",
+    "extensionChrome": "dollarino-extension-chrome-v{version}.zip",
+    "extensionEdge": "dollarino-extension-edge-v{version}.zip",
+    "extensionFirefox": "dollarino-extension-firefox-v{version}.zip"
+  },
+  "body": {
+    "baselineReference": {
+      "priorReleaseId": "v11.7.5-qa009-r4",
+      "priorManifest": "RELEASE-MANIFEST-V1175.json",
+      "priorTag": "v11.7.5-qa009-r4",
+      "priorCommit": "a068a3d9f24ad9b28774d8d55d41c73414f9640f",
+      "priorTrackedFiles": 638,
+      "priorMainHeadAfterPostFreezeDocs": "da814e58c9c09f212be743391863606c0a67d2f1",
+      "versionSourceOfTruth": [
+        "apps/worker/src/version.ts (DOLLARINO_VERSION)",
+        "apps/web/src/lib/version.ts (APP_VERSION)",
+        "apps/web/public/sw.js (CACHE_NAME)",
+        "apps/extension/manifest.json + manifests/manifest.{edge,firefox}.json (version)",
+        "apps/android/app/build.gradle.kts (versionName/versionCode)",
+        "package.json (version — build-android.mjs reads it)"
+      ],
+      "note": "Every identity value in this manifest is read from source and git at run time and cross-checked against this spec; the spec carries prose and file-name templates only. A bump can never silently describe the previous release."
+    },
+    "scope": "QA-010: QA009-ASSET (three LOWER(token_address) queries folded case on case-sensitive asset alphabets) + PT-08/VD-13 (the public banner promised a real 7-day wallet backtest the product cannot produce) + QA009-TONSQL (TON friendly vs raw were not equated in SQL) + QA010-C01 (the manifest builder inside the frozen tag still parsed argv[1] as a pass name) + QA010-D14KIT (all three D14 push-kit paths failed when replayed). Two more instances of the same key/address defect class were found by our own new sweep (auth.ts reset/registration, public-proof.ts audit lookup) and fixed in the same commit set. FTU-01..09 and VD-01..24 untouched by agreement. QA-010 is NOT a LIVE authorization.",
+    "sectionReport": "QA010-RESPONSE-V11.7.6-R5.md",
+    "companionDocs": [
+      "D14-PUSH-KIT-QA010R5.md",
+      "D12-ACCEPTANCE-PLAN-QA010R5.md",
+      "DEPLOY-CLOUDFLARE-V11.7.6.md",
+      "DEPLOY-CLOUDFLARE.md",
+      "DRIVE-HANDOFF-PROCEDURE.md",
+      "OPEN-ITEMS-LEDGER.md",
+      "DEV-WORKLOG.md",
+      "HANDOFF-QA010-R5.md"
+    ],
+    "toolchain": {
+      "node": "v22.23.5",
+      "npm": "10.9.9",
+      "wrangler": "4.169.1",
+      "vitest": "4.1.12",
+      "typescript": "5.9.3",
+      "miniflare": "5.20261127.1-beta",
+      "note": "Node 22 is mandatory (package.json engines >=22.12.0). The toolchain lives at /home/user/.cache/nodedl (a snapshot-excluded directory): it is environment, never delivery. VERIFY-QA010R5.txt records the resolved versions from node_modules, because a stale or shim tsc prints 'not the tsc command' with exit code 0."
+    },
+    "dataMigration": {
+      "schemaChangedThisRound": true,
+      "totalMigrationScripts": 63,
+      "range": "0001_init.sql .. 0063_qa010_banner_provenance_honesty.sql",
+      "newThisRound": [
+        "0062_qa010_wallet_identity_keys.sql — four nullable TEXT key columns on users + four indexes; NO backfill and no data rewrite",
+        "0063_qa010_banner_provenance_honesty.sql — corrected seeded banner copy, sweeps any banner promising a real backtest, purges the runtime_snapshots banner cache"
+      ],
+      "appliedToLocalD1FromScratch": "63/63 on a fresh .wrangler state (63 ✅ rows in the final render; MIGRATIONS-QA010R5.txt)",
+      "deployOrder": "migrations BEFORE the worker deploy this round: the new code writes the key columns in the same statement as the address, so deploying the worker first would fail with 'no such column'. The reverse order is safe (columns are nullable and invisible to old code). DEPLOY-CLOUDFLARE-V11.7.6.md states this as a hard rule.",
+      "rollback": "rolling the worker back to V11.7.5 needs no schema revert; reverting 0063's copy is a manual UPDATE plus a cache purge and is not recommended (the corrected copy is the honest one)",
+      "log": "MIGRATIONS-QA010R5.txt"
+    },
+    "verification": {
+      "typecheck": "npm run typecheck (core + worker + web) -> exit 0, no diagnostics (TYPECHECK-QA010R5.txt)",
+      "versionGuard": "node scripts/version-guard.mjs -> exit 0, '✓ All surfaces on 11.7.6'",
+      "tests": {
+        "command": "npm test  (run ALONE — see incidentNotes.testGatePollution)",
+        "core": { "files": 2, "tests": 30, "status": "passed" },
+        "web": { "files": 3, "tests": 16, "status": "passed" },
+        "worker": { "files": 59, "tests": 472, "status": "passed" },
+        "total": { "files": 64, "tests": 518 },
+        "exitCode": 0,
+        "log": "TEST-QA010R5.txt",
+        "baseline": "QA-009 R4 was 445 tests / 60 files; +73 tests / +4 files this round (three QA010 worker suites + one web suite; the QA-009 sweep grew 21 -> 23)"
+      },
+      "newSuites": [
+        { "file": "apps/worker/src/__tests__/qa010-asset-identity-sql.test.ts", "tests": 24,
+          "covers": "the published ASSET_IDENTITY_RULES matrix, the three real-D1 predicates that used LOWER(token_address), the upstream executeSmartCopySignalForRule / executeSniperBuyForCandidate paths with the screener mocked, and source guards over the six rewired files" },
+        { "file": "apps/worker/src/__tests__/qa010-wallet-identity-keys.test.ts", "tests": 30,
+          "covers": "TON spelling expansion, the real connect route on Miniflare D1 (key stored with the text; fraud flag lands on the referral row), legacy NULL-key rows, disconnect clearing keys, the EVM case-variant flag, the input layer's acceptance/rejection table, plus the QA-010 sweep finds: buildWalletLookupMatch in both directions and the privileged-account reset clearing keys with addresses" },
+        { "file": "apps/worker/src/__tests__/qa010-banner-provenance.test.ts", "tests": 9,
+          "covers": "a FRESH database serves the corrected copy; an UPGRADED database (old promise restored + an admin-created banner + a stale cached payload) is corrected by 0063; GET /api/public/banners really returns it; the web fallback constants are word-for-word the DDL text" },
+        { "file": "apps/web/src/__tests__/qa010-copy-provenance.test.ts", "tests": 8,
+          "covers": "the fallback banners the UI renders without the API, the forbidden-claim/qualifier rule itself, the renamed landing/FAQ/hub copy (comments stripped so quoted old promises cannot pass), the per-trader provenance footer, and the deliberate non-regression that strategy backtests keep their own honest wording" }
+      ],
+      "migratedSuites": [
+        { "file": "apps/worker/src/__tests__/qa009-wallet-identity-sweep.test.ts",
+          "reason": "it carried a verbatim copy of the fraud SQL; once the route moved to the canonical builder the copy tested nothing. It now imports and EXECUTES the shipped builder, and its source guards pin the route to the builder call instead of to a SQL string." },
+        { "file": "scripts/reverify-qa009.py",
+          "reason": "two checks pinned the OLD structure (caseFlipEffect counted over the whole file; the fraud SQL expected inside routes/trustwallet.ts). Migrated to assert the new, stronger structure: five wallet rules bounded to their array, and the predicate living in services/wallet-identity-keys.ts with the route pinned to calling the builder. Same intent, new location." },
+        { "file": "scripts/reverify-qa007.py, scripts/reverify-qa008.py, scripts/reverify-qa009.py, scripts/reverify-qa010.py",
+          "reason": "the QA010-C01 lesson applied to our own probes: --help and any non-URL argument are now refused without contacting a worker or registering a probe user." }
+      ],
+      "liveSmoke": {
+        "runner": "wrangler dev --local 4.169.1 on 0.0.0.0:8799, ALLOW_LIVE_TRADING=false (PAPER), fresh migrated D1 state, single clean pass",
+        "health": "version 11.7.6 / release V11.7.6 / assetVersion 1176 / buildSurface worker",
+        "script": "scripts/smoke-v1173-pt.py (name is historical; it reads the version from source)",
+        "checksPassed": "26/26",
+        "log": "SMOKE-QA010R5.txt"
+      },
+      "independentProbes": [
+        { "script": "scripts/reverify-qa007.py", "passed": "23/23", "log": "REVERIFY-QA007R5.txt" },
+        { "script": "scripts/reverify-qa008.py", "passed": "26/26", "log": "REVERIFY-QA008R5.txt" },
+        { "script": "scripts/reverify-qa009.py", "passed": "39/39", "log": "REVERIFY-QA009R5.txt" },
+        { "script": "scripts/reverify-qa010.py (NEW)", "passed": "70/70", "log": "REVERIFY-QA010R5.txt",
+          "covers": "51 source-level checks (asset identity, key pairing at every wallet-write site, banner DDL/web alignment, delivery tooling, D14 kit) + 19 HTTP checks (banner copy at the surface QA read it from, TON/EVM/Solana/TRON acceptance and byte-exact storage, disconnect, §6 regression, no reachable verified track record)" }
+      ],
+      "liveHttpChecksTotal": { "passed": 133, "failed": 0, "note": "26 smoke + 19 QA-010 HTTP + 39 QA-009 + 26 QA-008 + 23 QA-007, one clean pass per probe on one freshly migrated PAPER instance" },
+      "contrastAudit": { "script": "scripts/audit-text-contrast.py", "usages": 605, "flags": 0, "log": "AUDIT-CONTRAST-QA010R5.txt" },
+      "builds": { "log": "BUILD-QA010R5.txt", "note": "version-guard + core + web build exit 0; android asset bundle re-synced at v11.7.6 (115 web/UI files); the three extension ZIPs rebuilt at v11.7.6" },
+      "androidBundle": "115 web/UI files bundled; android-bundle-meta.json version 11.7.6",
+      "deliveryToolingProofs": [
+        { "script": "scripts/proof-manifest-tool.py --zip dollarino-complete-project-v11.7.5.zip --expect-old-defect",
+          "result": "2/2 DEFECT REPRODUCED: from the FROZEN R4 artifact, main(['--help']) exited 0 and overwrote the sentinel manifest (17,528 B) inside a scratch directory; the real published manifests stayed byte-identical",
+          "log": "MANIFEST-TOOL-PROOF-QA010R5-PREFIX.txt" },
+        { "script": "scripts/proof-manifest-tool.py --zip dollarino-complete-project-v11.7.6.zip",
+          "result": "13/13 ALL SAFE: --help writes nothing, a stray positional is exit 2, --pass without --round-spec is exit 2, an off-round spec is REFUSED, both pinned historical builders refuse off-round, missing artifacts fail closed, the happy path hashes from disk, a manifest carrying Drive ids is REFUSED without --force-published, --dry-run writes nothing",
+          "log": "MANIFEST-TOOL-PROOF-QA010R5.txt" },
+        { "script": "scripts/proof-d14-kit.py",
+          "result": "15/15 with 50 commands replayed against a LOCAL bare repo standing in for GitHub: the three QA010-D14KIT defects reproduce on the old forms (bundle-tmp tags + silent `git tag -l`; `remote add` exit 3; tagging the public sha before fetching it), the corrected paths push main + every tag, the archive/ safety tag keeps the divergent public commit reachable, and the pushed tree is byte-identical to the delivered ZIP. The real repo and the GitHub URL were never touched (the only command mentioning github.com is the defect reproduction, which failed before any connection).",
+          "log": "D14-KIT-PROOF-QA010R5.txt" }
+      ],
+      "snapshot": "VERIFY-QA010R5.txt"
+    },
+    "qa010Offices": [
+      {
+        "id": "QA009-ASSET",
+        "status": "fixed at the cause + swept + covered",
+        "cause": "three queries compared LOWER(token_address) on both sides. Lowercasing is correct for EVM hex and destroys identity for base58/base64 asset alphabets: two distinct Solana mints differing only by letter case collapse into one row, and one mint stored in two spellings becomes two rows.",
+        "after": "dex/chain-address-identity.ts §7 publishes compositeAssetKey + assetSqlMatch (modes CANONICAL_EVM / CANONICAL_EXACT / LABEL_EXACT / UNRESOLVED, UNRESOLVED = `1 = 0`) plus ASSET_IDENTITY_RULES and sqlNormalizeChainIdExpr; the six sites that compared assets (dex/smart-copy.ts, dex/screener.ts, engine/listing-sniper.ts, engine/executor.ts, routes/trading.ts, services/portfolio-accounting.ts) now call them. Chain comparison normalizes separators on BOTH sides and compares against the alias set of the canonical network.",
+        "tests": "qa010-asset-identity-sql.test.ts 24/24 over a real Miniflare D1 built from all migrations, including the upstream sniper/copy executors with the screener mocked; REVERIFY-QA010R5 51 source checks."
+      },
+      {
+        "id": "PT-08 + VD-13 (banner promise)",
+        "status": "fixed in DDL + web + cache, with a two-sided guard test",
+        "cause": "the seeded banner promised «۷ روز بک‌تست واقعی» while the tested path returns historical=false, verifiedTradeCount=0, provenance USER_CUSTOM_UNVERIFIED; no on-chain history pipeline exists in this build (QA009-E2E is still an open gate).",
+        "after": "migration 0063 rewrites the seeded copy with its provenance in both languages, sweeps any other banner making the same promise, and purges the runtime_snapshots banner cache; apps/web/src/lib/promo-banner-copy.ts is the single home of the fallback copy and is word-for-word the DDL text (guard test asserts both); landing/FAQ/hub copy renamed to 'simulation' wording; the trader comparison table gained a per-trader provenance footer. Strategy backtests (real exchange candles, PT-06 quality provenance) deliberately untouched.",
+        "tests": "qa010-banner-provenance.test.ts 9/9 (fresh DB, upgraded DB incl. an admin-created banner and a stale cache, public HTTP endpoint, DB↔web wording equality); qa010-copy-provenance.test.ts 8/8; REVERIFY-QA010R5 reads the corrected copy back from /api/public/banners on a live PAPER worker."
+      },
+      {
+        "id": "QA009-TONSQL",
+        "status": "closed (not documented-away)",
+        "cause": "the referral anti-sybil predicate compared the TON column against one exact string, and SQL cannot convert between TON spellings; one account stored friendly and presented raw matched 0 rows where 1 is correct.",
+        "after": "migration 0062 stores id:<family>:<canonical bytes> per slot; services/wallet-identity-keys.ts builds the predicate from key columns plus the legacy raw columns (TON compared against every spelling from the DECODED bytes of a checksum-valid address); every wallet-write site writes its key in the same statement; the TON input validator now delegates to isTonAddressShape so standard base64, masterchain friendly and raw forms are accepted where the identity layer accepts them.",
+        "tests": "qa010-wallet-identity-keys.test.ts 30/30; qa009-wallet-identity-sweep.test.ts 23/23 now executing the shipped builder; friendly↔raw equivalence proven both directions for key rows and legacy NULL-key rows; a different account is never flagged in any spelling; the QA-009 Solana/Tron case-flip false positive stays closed with a same-address positive control."
+      },
+      {
+        "id": "QA010-C01",
+        "status": "fixed inside the tree that gets frozen, with a before/after replay proof",
+        "cause": "the hardened builder existed only in the post-freeze tree; the copy inside the frozen tag/ZIP was the previous round's pinned script with `mode = sys.argv[1] if len(sys.argv) > 1 else 'A'`, so `--help` wrote a manifest (and had once rewritten a published one).",
+        "after": "scripts/build-release-manifest.py is now generic and safe by construction (no import-time side effects; --pass required; round from scripts/release-rounds/<ROUND>.json; identity read from source+git and cross-checked; published manifests REFUSED without --force-published; --repo/--exports parameters). The R4 builder became scripts/build-release-manifest-qa009r4.py, pinned and off-round-refusing, and both pinned builders now read the tree they were unpacked into instead of a hardcoded absolute path. All of it is committed BEFORE the freeze, so the tag/ZIP ships the same tool that produced the manifest.",
+        "tests": "scripts/proof-manifest-tool.py: 2/2 DEFECT REPRODUCED from the delivered v11.7.5 ZIP, 13/13 ALL SAFE on the new tool; both runs keep every published manifest byte-identical."
+      },
+      {
+        "id": "QA010-D14KIT",
+        "status": "fixed and mechanically replayed; D14 itself stays PARTIAL (owner-executed)",
+        "cause": "Path A fetched tags under a temporary prefix and checked them with `git tag -l`, which always exits 0; Path B ran `git remote add origin` after a bundle clone (exit 3); Path C tagged the public GitHub sha before fetching it (exit 128 in a bundle clone).",
+        "after": "D14-PUSH-KIT-QA010R5.md: tags fetched to their real names, tags checked with `rev-parse --verify --quiet`, `remote set-url` instead of `add`, the public history fetched into refs/remotes/origin/main before the archive tag (which is also what gives --force-with-lease real lease info), byte comparison of the delivered ZIP against the pushed tree via scripts/proof-d14-kit.py --compare-zip, and a rollback rule built on the archive tag.",
+        "tests": "scripts/proof-d14-kit.py: 15/15, 50 commands replayed in throwaway clones against a local bare repo with a divergent main; the three old forms are re-run and fail exactly as QA reported; the pushed tree is byte-identical to the ZIP; the real repo and the GitHub URL are never touched."
+      },
+      {
+        "id": "QA010 sweep (our own new finds)",
+        "status": "fixed in the same commit set",
+        "cause": "scripts/reverify-qa010.py sweeps every statement that touches a wallet column. It found two more instances of the key/address pairing defect that QA had not reported: auth.ts's privileged-account reset cleared the four addresses and left the four keys behind (a key that outlives its address is a FALSE POSITIVE in the fraud predicate), and auth.ts's wallet-auth registration/login wrote addresses without keys; services/public-proof.ts resolved 'who owns this wallet?' by comparing each column against one exact string (the TON spelling blindness in the opposite direction).",
+        "after": "the reset clears the four key columns; the registration INSERT and returning-login UPDATE write keys with their addresses; public-proof.ts now uses buildWalletLookupMatch (key columns first, then every legacy spelling; unusable value fails closed with `1 = 0`).",
+        "tests": "six new tests in qa010-wallet-identity-keys.test.ts, including a real reset call over Miniflare D1 asserting no key survives and the account can no longer be matched as sharing a wallet."
+      }
+    ],
+    "notDone": [
+      "No verification pipeline exists, so no receipt was ever fetched from any chain; QA009-E2E stays an open gate and a precondition for enabling any pipeline. QA-010 does not enable one.",
+      "No on-chain activity of any kind: no RPC, explorer or indexer call; nothing created, submitted or fetched.",
+      "No git push: public main is still e860ae41cea2cd8e1d91473182a9c02cc44fd914 and no release tag is public. D14-PUSH-KIT-QA010R5.md is the owner-executed kit, now mechanically replayed.",
+      "No production deploy: deploy-production.sh was never run with --yes-deploy; no --remote D1 command of any kind was executed (not even migrations apply or export).",
+      "D12 device/keyboard/extension-install acceptance not executed (an executable form was delivered: D12-ACCEPTANCE-PLAN-QA010R5.md, now with three rows for this round's device-visible changes). No Gradle/APK build; the Android asset bundle was synced only.",
+      "No browser exists in this sandbox: the corrected Persian/English banner copy, the provenance footer and the new TON messages are proven present in the web source, in the DDL and in live API payloads, but NOT visually rendered.",
+      "FTU-01..09 and VD-01..24 untouched (separate offices, out of the agreed scope); VD-06 stays partial (605/0 contrast usages is not a full WCAG audit).",
+      "The discovery demo seeds still ship (labelled DEMO_SEED, never statsVerifiable); removing them remains an owner scope decision.",
+      "Lowercasing that is correct for EVM-only data (ABI topics, log topics, provider queries, signature recovery, dex/evm-tx.ts, LOWER(tx_hash)) is deliberately kept with justifying comments."
+    ],
+    "defectsFoundByOurOwnNewTests": [
+      "auth.ts privileged-account reset left the four canonical key columns behind while clearing the addresses (false-positive risk in the fraud predicate) — found by the new sweep, fixed, and covered by a real reset test.",
+      "auth.ts wallet-auth registration/login wrote wallet columns without keys (TON spelling equivalence lost for those accounts).",
+      "services/public-proof.ts 'who owns this wallet?' compared each column against one exact string, so a TON account stored raw was invisible to a friendly-spelling lookup.",
+      "The QA-009 regression probe had gone stale in two places (a whole-file caseFlipEffect count, and an expectation that the fraud SQL still lived inside the route); migrated to assert the new structure rather than reverting the fix.",
+      "The local copy of dollarino-complete-project-v11.7.5.zip had been dropped by the workspace snapshot cap; it was rebuilt from tag v11.7.5-qa009-r4 with the deterministic packaging recipe and came back byte-identical (14,897,542 B, sha256 ad545d37…), then re-verified 638/638. No Drive copy was ever affected."
+    ],
+    "incidentNotes": {
+      "manifestRegeneration": "Original incident (2026-12-01, R4): build-release-manifest.py invoked with `--help` rewrote the frozen R3 manifest. QA-010 (QA010-C01) then showed the FIX had not reached consumers: the frozen V11.7.5 tag/ZIP still shipped the unsafe builder. scripts/proof-manifest-tool.py reproduces that from the delivered artifact (2/2) and proves the new tool safe (13/13).",
+      "workspaceSnapshot": "The workspace snapshot cap (~128 MB) silently dropped dollarino-complete-project-v11.7.5.zip from /home/user/exports mid-round. Recovery: rebuild from the tag with the deterministic recipe -> byte-identical; pre-R4 artifacts moved to a session-local archive to keep the snapshot under budget; the Node 22 toolchain moved to a snapshot-excluded directory because it is environment, not delivery. Recorded so the next round re-verifies every recorded hash instead of trusting the local directory.",
+      "testGatePollution": "Unchanged rule from R4: never run the test gate while a wrangler worker is up (CPU starvation once produced a 788,754 ms failure). Every gate log this round was produced with nothing else running; every probe log is a single clean pass on a freshly migrated instance.",
+      "environmentRegressions": "Six separate regressions of the local git state have occurred in this environment; each was recovered from exports/dollarino-postfreeze-*.bundle and re-proved before any round work. This round's recovery restored main da814e58 and re-verified the R4 tag before touching anything.",
+      "rateLimitArtifact": "Running two probe passes back-to-back against one worker makes /api/auth/register return 429 and cascades into misleading failures. Published probe logs are single clean passes."
+    },
+    "securityNotes": [
+      ".dev.vars is gitignored, never zipped, never uploaded; sha256 e0359a0e2d15929cd609f1ee526106e3e181d8d9d7f21998438e941acfcb25d1 (PAPER: ALLOW_LIVE_TRADING=false) — re-verified in VERIFY-QA010R5.txt.",
+      "wrangler.toml keeps ALLOW_LIVE_TRADING=\"true\" as the production default; flipping it is out of scope and needs a separate explicit owner authorization. QA-010 is NOT that authorization.",
+      "Local/PAPER only: no LIVE trading, no production deploy, no real funds, no on-chain call.",
+      "The four new key columns are nullable and carry no user-visible data; the probe scripts refuse non-URL arguments and --help without contacting any worker (the QA010-C01 lesson applied to our own tooling)."
+    ],
+    "ledgersUntouched": "FTU-01..09 and VD-01..24 keep their own independent offices and are NOT closed by these fixes; QA-accepted historical IDs are not re-claimed. Ledger updates this round: QA009-ASSET and QA009-TONSQL closed, PT-08/VD-13 banner item closed at the code level (device acceptance of the new copy stays in D12), QA010-C01 and QA010-D14KIT closed, three new internal finds recorded and closed in the same commit set, QA009-E2E and D14/D12 remain open.",
+    "honestyBoundary": "Every fix this round is an INTERNAL trust/correctness boundary fix proven with controlled fixtures over a real D1 and a live PAPER worker. No public exploit, no injection through public HTTP, no asset change, no access to another wallet and no theft was demonstrated, because no receipt pipeline exists yet. The report states both halves explicitly and claims neither direction beyond the evidence. The product's public copy now says exactly what the tested path can show.",
+    "handoffProcedure": "DRIVE-HANDOFF-PROCEDURE.md v1.1 (same folders and same public link as every previous round; superseded copies renamed, never deleted)"
+  }
+}

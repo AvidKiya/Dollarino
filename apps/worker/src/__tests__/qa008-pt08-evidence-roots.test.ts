@@ -51,7 +51,37 @@ import {
   type SmartWalletTraderRow,
 } from '../dex/smart-copy.js';
 
-const WALLET = 'QA008WalletAddress11111111111111111111';
+/**
+ * QA-009 MIGRATION — this fixture used to be `'QA008WalletAddress11111111111111111111'`, a string that
+ * is not an address on ANY chain (and its Solana companion `'AnotherWallet111…'` is not even base58:
+ * `l` is not in the alphabet). Wallet ownership was compared case-insensitively, so those positive
+ * controls only ever proved "two identical strings are equal", never "two identical ADDRESSES are the
+ * same wallet". QA009-D made identity chain-aware, so every wallet below is a real address that passes
+ * its own chain's format and checksum rules — the EVM one is EIP-55 valid, the Solana ones decode to 32
+ * base58 bytes, the Tron one is base58check valid, the TON one carries a valid CRC16/XMODEM and the
+ * Cosmos one a valid bech32 polymod.
+ */
+// QA-009 note: the first candidate here was `0x71C7656EC7ab88b098defB751B7401B5f6d8976F`, which IS one
+// of the shipped CURATED_SMART_SEEDS — and a demo seed is deliberately never `statsVerifiable`, so the
+// list surface would have failed its positive control for the RIGHT reason. This one is a valid EIP-55
+// address that is not a seed, which is what an ownership fixture needs to be.
+const WALLET_EVM = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+const WALLET_SOL = '9CRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2';
+/** A genuinely DIFFERENT Solana wallet (also 32 valid bytes) — the WALLET_MISMATCH fixture. */
+const WALLET_SOL_OTHER = 'So11111111111111111111111111111111111111112';
+const WALLET_TRON = 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb';
+const WALLET_TON = 'EQAj/DS48LnBwrej+dHmpMiy1efxo8a50uT3ocO12OL0prpL';
+const WALLET_COSMOS = 'cosmos1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg3he2nj';
+/** Most fixtures in this suite are ethereum/base, so `WALLET` keeps meaning "the EVM wallet". */
+const WALLET = WALLET_EVM;
+/** Keyed by CANONICAL network id, so aliases (`101`, `mainnet-beta`, `eth`) resolve like the verifier. */
+const WALLET_BY_CANONICAL_CHAIN: Record<string, string> = {
+  ethereum: WALLET_EVM, base: WALLET_EVM, bsc: WALLET_EVM, polygon: WALLET_EVM,
+  'solana-mainnet': WALLET_SOL, tron: WALLET_TRON, ton: WALLET_TON, 'cosmos-hub': WALLET_COSMOS,
+};
+/** The wallet fixture that is a REAL address on the chain a given test names (alias-aware). */
+const walletFor = (chainId: unknown): string =>
+  WALLET_BY_CANONICAL_CHAIN[canonicalChainId(chainId) ?? ''] ?? WALLET_EVM;
 const EVM_TX = `0x${'cd'.repeat(32)}`;
 /** sha512('qa008-fixture-signature-1') — exactly 64 bytes, 88 base58 characters. */
 const SOL_SIG = '2GUwupKVab3jcuEso9JdQd9TgKCGzKABi4ZDgPBEjHF85BQM5hd9qFtj5v9xAet5T9csuJycQom7Gc5kdBDuPKzw';
@@ -61,7 +91,7 @@ const PAST = '2026-11-18T00:00:00Z';
 const NOW = Date.parse('2026-11-29T00:00:00Z');
 
 function receipt(over: Partial<SourceTradeReceipt> = {}): SourceTradeReceipt {
-  return {
+  const base: SourceTradeReceipt = {
     chainId: 'ethereum',
     wallet: WALLET,
     blockRef: 21_000_000,
@@ -74,8 +104,12 @@ function receipt(over: Partial<SourceTradeReceipt> = {}): SourceTradeReceipt {
     ],
     verifier: 'qa008-fixture',
     verifiedAt: '2026-11-18T00:05:00Z',
-    ...over,
   };
+  const merged = { ...base, ...over };
+  // QA-009: a receipt whose chain was overridden but whose wallet was not used to carry an EVM-shaped
+  // string onto (say) a Solana receipt. Identity is chain-aware now, so the wallet follows the chain.
+  if (over.wallet === undefined && over.chainId !== undefined) merged.wallet = walletFor(over.chainId);
+  return merged;
 }
 
 function sample(over: Record<string, unknown> = {}) {
@@ -96,7 +130,7 @@ function sample(over: Record<string, unknown> = {}) {
 }
 
 function traderRow(recentTrades: unknown[], over: Partial<SmartWalletTraderRow> = {}): SmartWalletTraderRow {
-  return {
+  const base: SmartWalletTraderRow = {
     id: 'swt_qa008',
     source_type: 'USER_CUSTOM',
     added_by_user_id: 'usr_qa008',
@@ -119,8 +153,13 @@ function traderRow(recentTrades: unknown[], over: Partial<SmartWalletTraderRow> 
     is_active: 1,
     stats_provenance: 'HISTORICAL_VERIFIED',
     verified_tx_count: 0,
-    ...over,
   };
+  const merged = { ...base, ...over };
+  // QA-009: same rule as `receipt()` — the trader row's wallet must be real on the row's own chain.
+  if (over.wallet_address === undefined && over.chain_id !== undefined) {
+    merged.wallet_address = walletFor(over.chain_id);
+  }
+  return merged;
 }
 
 const OPTS = {
@@ -136,7 +175,7 @@ const OPTS = {
 };
 
 const verify = (trade: unknown, chainId: unknown) =>
-  verifySourceTradeEvidence(trade as never, { walletAddress: WALLET, chainId, now: NOW });
+  verifySourceTradeEvidence(trade as never, { walletAddress: walletFor(chainId), chainId, now: NOW });
 
 describe('QA-008/PT-08 root A — canonical NETWORK identity, not chain family', () => {
   it('resolves aliases of ONE network to the same canonical id, and keeps networks distinct', () => {
@@ -248,10 +287,13 @@ describe('QA-008/PT-08 root A — canonical NETWORK identity, not chain family',
     ];
     for (const [sampleChain, traderChain, receiptChain] of aliasTriples) {
       const hash = chainFamilyOf(sampleChain) === 'solana' ? SOL_SIG : EVM_TX;
+      // QA-009: the wallet must be a real address for THIS alias triple's network. The EVM fixture
+      // cannot be pasted onto a Solana receipt any more than a chain id can.
+      const wallet = walletFor(sampleChain);
       const res = verifySourceTradeEvidence(
-        sample({ chainId: sampleChain, sourceTxHash: hash, sourceWallet: WALLET, sourceFeeUsd: 0.25,
-          sourceReceipt: receipt({ chainId: receiptChain as string, wallet: WALLET }) }) as never,
-        { walletAddress: WALLET, chainId: traderChain, now: NOW }
+        sample({ chainId: sampleChain, sourceTxHash: hash, sourceWallet: wallet, sourceFeeUsd: 0.25,
+          sourceReceipt: receipt({ chainId: receiptChain as string, wallet }) }) as never,
+        { walletAddress: wallet, chainId: traderChain, now: NOW }
       );
       const label = `${String(sampleChain)}/${String(traderChain)}/${String(receiptChain)}`;
       expect(res.verified, label).toBe(true);
@@ -472,7 +514,7 @@ describe('QA-008/PT-08 root C — a Solana signature is 64 bytes, an address is 
 
   it('BACKTEST LEVEL: an address-shaped "tx hash" no longer verifies, a real signature does', () => {
     const addrShaped = simulateWalletCopyBacktest(
-      traderRow([sample({ chainId: 'solana', sourceTxHash: SOL_ADDR, sourceWallet: WALLET,
+      traderRow([sample({ chainId: 'solana', sourceTxHash: SOL_ADDR, sourceWallet: WALLET_SOL,
         sourceFeeUsd: 0.25, sourceReceipt: receipt({ chainId: 'solana', blockRef: 268435456 }) })],
         { chain_id: 'solana', stats_provenance: 'HISTORICAL_VERIFIED', verified_tx_count: 1 }),
       OPTS
@@ -482,7 +524,7 @@ describe('QA-008/PT-08 root C — a Solana signature is 64 bytes, an address is 
     expect(addrShaped.samples[0]?.verificationCode).toBe('TX_HASH_FORMAT_INVALID');
 
     const realSig = simulateWalletCopyBacktest(
-      traderRow([sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET,
+      traderRow([sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET_SOL,
         sourceFeeUsd: 0.25, sourceReceipt: receipt({ chainId: 'solana', blockRef: 268435456 }) })],
         { chain_id: 'solana', stats_provenance: 'HISTORICAL_VERIFIED', verified_tx_count: 1 }),
       OPTS
@@ -495,14 +537,21 @@ describe('QA-008/PT-08 root C — a Solana signature is 64 bytes, an address is 
 
   it('format success alone is never VERIFIED — a well-formed signature with no receipt is NO_RECEIPT', () => {
     expect(isValidTxHashFormat(SOL_SIG, 'solana')).toBe(true);
-    const res = verify(sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET }), 'solana');
+    const res = verify(sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET_SOL }), 'solana');
     expect(res.verified).toBe(false);
     expect(res.code).toBe('NO_RECEIPT');
     // A fabricated receipt around a well-formed hash is still only shape-checking; the wallet must
     // match, the chain must match, and both fill legs must exist.
-    expect(verify(sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET,
-      sourceReceipt: receipt({ chainId: 'solana', wallet: 'AnotherWallet1111111111111111111111111' }) }),
+    expect(verify(sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET_SOL,
+      sourceReceipt: receipt({ chainId: 'solana', wallet: WALLET_SOL_OTHER }) }),
       'solana').codes).toContain('WALLET_MISMATCH');
+    // QA-009: a wallet that is not even a valid address for its chain is a DIFFERENT failure from a
+    // wallet that is valid but belongs to somebody else. `'AnotherWallet111…'` (the old fixture) is not
+    // base58 at all — `l` is not in the alphabet — so it now reports WALLET_MALFORMED instead of
+    // pretending to be a plain mismatch.
+    expect(verify(sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET_SOL,
+      sourceReceipt: receipt({ chainId: 'solana', wallet: 'AnotherWallet1111111111111111111111111' }) }),
+      'solana').codes).toContain('WALLET_MALFORMED');
   });
 });
 
@@ -529,7 +578,7 @@ describe('QA-008/PT-08 acceptance — the three surfaces cannot disagree about `
     },
     {
       name: 'positive control: Solana mainnet with a real 64-byte signature',
-      trade: sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET,
+      trade: sample({ chainId: 'solana', sourceTxHash: SOL_SIG, sourceWallet: WALLET_SOL,
         sourceFeeUsd: 0.25, sourceReceipt: receipt({ chainId: 'solana', blockRef: 268435456 }) }),
       rowChain: 'solana', expectVerified: true, expectCode: 'VERIFIED',
     },
@@ -577,7 +626,7 @@ describe('QA-008/PT-08 acceptance — the three surfaces cannot disagree about `
     },
     {
       name: 'root C: an account address used as a tx id',
-      trade: sample({ chainId: 'solana', sourceTxHash: SOL_ADDR, sourceWallet: WALLET,
+      trade: sample({ chainId: 'solana', sourceTxHash: SOL_ADDR, sourceWallet: WALLET_SOL,
         sourceFeeUsd: 0.25, sourceReceipt: receipt({ chainId: 'solana', blockRef: 268435456 }) }),
       rowChain: 'solana', expectVerified: false, expectCode: 'TX_HASH_FORMAT_INVALID',
     },
@@ -585,7 +634,7 @@ describe('QA-008/PT-08 acceptance — the three surfaces cannot disagree about `
       name: 'root C: a 63-byte signature',
       trade: sample({ chainId: 'solana',
         sourceTxHash: 'XCaMVtJNqk3iembytuQbSvafqsHyLc2JF8wDw8dPiVqsCQmBZvzQHBYaVVvunj3u15VpTauvswoj3YJHNgYCDv',
-        sourceWallet: WALLET, sourceFeeUsd: 0.25,
+        sourceWallet: WALLET_SOL, sourceFeeUsd: 0.25,
         sourceReceipt: receipt({ chainId: 'solana', blockRef: 268435456 }) }),
       rowChain: 'solana', expectVerified: false, expectCode: 'TX_HASH_FORMAT_INVALID',
     },
@@ -605,7 +654,10 @@ describe('QA-008/PT-08 acceptance — the three surfaces cannot disagree about `
     it(`${tc.name} → one verdict on all three surfaces`, () => {
       // Surface 1 — the per-sample verdict used by every consumer.
       const evidence = verifySourceTradeEvidence(tc.trade as never, {
-        walletAddress: WALLET, chainId: tc.rowChain, now: NOW,
+        // QA-009: was `walletAddress: WALLET` for every case, including the Solana ones — the EVM
+        // fixture string is not a Solana address, so the acceptance harness would have asserted on a
+        // malformed wallet instead of on the case under test.
+        walletAddress: walletFor(tc.rowChain), chainId: tc.rowChain, now: NOW,
       });
       expect(evidence.verified).toBe(tc.expectVerified);
       expect(evidence.code).toBe(tc.expectCode);
@@ -772,7 +824,7 @@ describe('QA-008/PT-08 — a report must EXPLAIN itself, not print enums', () =>
       traderRow([
         sample({ chainId: 'ethereum', sourceTxHash: EVM_TX, sourceWallet: WALLET, sourceFeeUsd: 0.25,
           sourceReceipt: receipt({ chainId: 'base' }) }),
-        sample({ chainId: 'solana', sourceTxHash: SOL_ADDR, sourceWallet: WALLET }),
+        sample({ chainId: 'solana', sourceTxHash: SOL_ADDR, sourceWallet: WALLET_SOL }),
       ], { chain_id: 'ethereum', stats_provenance: 'HISTORICAL_VERIFIED' }),
       OPTS
     );
@@ -794,8 +846,9 @@ describe('QA-008/PT-08 — a report must EXPLAIN itself, not print enums', () =>
   it('every verification code has a Persian reason (no code can ship unexplained)', () => {
     const codes: string[] = [
       'VERIFIED', 'NO_SOURCE_TX', 'TX_HASH_FORMAT_INVALID', 'CHAIN_UNSUPPORTED_FOR_VERIFICATION',
-      'CHAIN_UNRESOLVED', 'CHAIN_MISMATCH', 'WALLET_MISMATCH', 'NO_RECEIPT', 'RECEIPT_INCOMPLETE',
-      'RECEIPT_NOT_CONFIRMED', 'TIMESTAMP_INVALID', 'FILL_EVIDENCE_MISSING', 'COST_DATA_INCOMPLETE',
+      'CHAIN_UNRESOLVED', 'CHAIN_MISMATCH', 'WALLET_MISMATCH', 'WALLET_MALFORMED', 'NO_RECEIPT',
+      'RECEIPT_INCOMPLETE', 'RECEIPT_NOT_CONFIRMED', 'TIMESTAMP_INVALID', 'FILL_EVIDENCE_MISSING',
+      'COST_DATA_INCOMPLETE',
     ];
     for (const code of codes) {
       const reason = TX_VERIFICATION_REASON_FA[code as keyof typeof TX_VERIFICATION_REASON_FA];
@@ -805,7 +858,9 @@ describe('QA-008/PT-08 — a report must EXPLAIN itself, not print enums', () =>
     // `TX_VERIFICATION_REASON_FA` is typed `Record<TxVerificationCode, string>`, so the compiler
     // already forbids a code without a reason; this pins the SET so adding or dropping a code is a
     // deliberate, reviewed change rather than a silent one.
-    expect(codes.length).toBe(13);
+    // 13 -> 14: QA009-D added WALLET_MALFORMED. No code was dropped, and the unresolvable-network case
+    // deliberately reuses CHAIN_UNRESOLVED instead of adding a second code for the same root cause.
+    expect(codes.length).toBe(14);
     expect(Object.keys(TX_VERIFICATION_REASON_FA).sort()).toEqual(codes.slice().sort());
   });
 });

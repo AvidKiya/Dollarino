@@ -1004,12 +1004,14 @@ export function SmartCopyProHub({
             </div>
             <div className="panel rounded-2xl p-3 space-y-1">
               <p className="font-black text-jade">
-                {isFa ? '۲) باکس مارجین ایزوله + بک‌تست' : '2) Margin Box + Backtest'}
+                {isFa ? '۲) باکس مارجین ایزوله + شبیه‌سازی' : '2) Margin Box + Simulation'}
               </p>
               <p className="text-dim leading-relaxed">
                 {isFa
-                  ? 'هر تریدر باکس بودجه و سقف ضرر روزانه جداگانه دارد. پیش از شروع با دکمه «بک‌تست ۷ روزه» TP1/2/3، SL و فیلتر ضدراگ را بسنجید.'
-                  : 'Each trader has an isolated margin box & daily loss cap. Run the 7-day backtest before activating.'}
+                  // QA-010 / PT-08 + VD-13: renamed from «بک‌تست ۷ روزه» and given its provenance inline —
+                  // the numbers come from a simulation over demo data, not from verified wallet history.
+                  ? 'هر تریدر باکس بودجه و سقف ضرر روزانه جداگانه دارد. پیش از شروع با «شبیه‌سازی ۷ روزه» TP1/2/3، SL و فیلتر ضدراگ را بسنجید (تخمینی با دادهٔ نمایشی، نه تاریخچهٔ تأییدشدهٔ کیف).'
+                  : 'Each trader has an isolated margin box & daily loss cap. Run the 7-day simulation before activating (estimated, on demo data — not verified wallet history).'}
               </p>
             </div>
             <div className="panel rounded-2xl p-3 space-y-1">
@@ -2468,12 +2470,16 @@ export function SmartCopyProHub({
                 </div>
               </div>
 
-              {/* 7-Day What-If Backtest Preview */}
+              {/* 7-Day What-If Simulation Preview (QA-010: named for what it is — an estimate on demo data) */}
               <div className="surface-soft rounded-2xl p-4 space-y-3 border border-brand/25 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-black text-main">
                     <BrainCircuit className="w-4 h-4 text-brand" />
-                    <span>{isFa ? 'شبیه‌ساز ۷ روزه با همین تنظیمات شما (What-If Backtest)' : '7-Day What-If Backtest Preview'}</span>
+                    <span>
+                      {isFa
+                        ? 'شبیه‌سازی تخمینی ۷ روزه با همین تنظیمات شما (What-If، دادهٔ نمایشی)'
+                        : '7-Day What-If Simulation (estimated, demo data)'}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -2777,6 +2783,31 @@ export function SmartCopyProHub({
                     ))}
                   </tbody>
                 </table>
+                {/*
+                  QA-010 / VD-13: this table quotes 7d/30d ROI, win rate and realized PnL per trader with no
+                  statement of where those numbers come from — the same honesty gap the public banner had.
+                  The provenance is now printed under the table, per trader, from the SAME two fields the
+                  list badges already use (`statsVerifiable` + resolved `statsProvenance`), so the comparison
+                  can never read as verified wallet history when it is not.
+                */}
+                <div className="mt-2 space-y-1" data-testid="copy-compare-provenance">
+                  {comparedTraders.map((t) => (
+                    <p key={t.id} className="text-[10px] leading-4 text-dim" dir="auto">
+                      <span className="font-black text-main">{t.display_name}: </span>
+                      {isVerifiedTrader(t)
+                        ? isFa
+                          ? 'آمار قابل راستی‌آزمایی (منشأ: تاریخچهٔ تأییدشده)'
+                          : 'Verifiable stats (source: verified history)'
+                        : isDemoTrader(t)
+                          ? isFa
+                            ? 'دادهٔ نمایشی — شبیه‌سازی تخمینی، نه تاریخچهٔ تأییدشدهٔ کیف'
+                            : 'Demo data — estimated simulation, not verified wallet history'
+                          : isFa
+                            ? 'تاریخچهٔ تأییدنشده — شبیه‌سازی تخمینی با دادهٔ نمایشی'
+                            : 'Unverified history — estimated simulation on demo data'}
+                    </p>
+                  ))}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 pt-2">

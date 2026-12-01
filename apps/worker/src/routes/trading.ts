@@ -63,6 +63,7 @@ import {
   type SniperCandidate,
   type SniperTargetType,
 } from '../engine/listing-sniper.js';
+import { compositeAssetKey } from '../dex/chain-address-identity.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import { resolveUserEntitlement } from './subscriptions.js';
 import {
@@ -582,21 +583,29 @@ async function buildLivePositionsSnapshot(
   });
 
   // 2) Live DEX / Sniper token pool quotes (shared by dexTrades and smartCopyPositions)
+  // QA-010 / QA009-ASSET (in-memory variant): the shared DEX quote map was keyed on the raw
+  // `chain_id:token_address` string, so two Solana mints differing only in case shared one quote and one
+  // fetch slot, and the exported record below was lowercased on top of that. Keys are composite
+  // (canonical network + address canonicalised by that network's alphabet) on BOTH the write and the
+  // read side, so a price can never be attributed to a different asset.
+  const dexQuoteKey = (chainId: unknown, tokenAddress: unknown) =>
+    compositeAssetKey(chainId, tokenAddress) ??
+    `fallback:${String(chainId ?? '').trim()}:${String(tokenAddress ?? '').trim()}`;
   const dexPriceMap = new Map<string, number>();
   const uniqueDexTokens = new Map<string, { chainId: string; tokenAddress: string }>();
   for (const d of dexTradesRaw.results) {
     if (d.status === 'OPEN' || d.status === 'PENDING_SIGN') {
-      uniqueDexTokens.set(`${d.chain_id}:${d.token_address}`, { chainId: d.chain_id, tokenAddress: d.token_address });
+      uniqueDexTokens.set(dexQuoteKey(d.chain_id, d.token_address), { chainId: d.chain_id, tokenAddress: d.token_address });
     }
   }
   for (const cp of smartCopyRaw.results) {
     if (cp.status === 'OPEN' || cp.status === 'PENDING_TRUST_SIGN') {
-      uniqueDexTokens.set(`${cp.chain_id}:${cp.token_address}`, { chainId: cp.chain_id, tokenAddress: cp.token_address });
+      uniqueDexTokens.set(dexQuoteKey(cp.chain_id, cp.token_address), { chainId: cp.chain_id, tokenAddress: cp.token_address });
     }
   }
   await Promise.all(
     [...uniqueDexTokens.values()].slice(0, 8).map(async (item) => {
-      const k = `${item.chainId}:${item.tokenAddress}`;
+      const k = dexQuoteKey(item.chainId, item.tokenAddress);
       const hit = DEX_QUOTE_CACHE.get(k);
       if (hit && Date.now() - hit.ts < 5_000) {
         dexPriceMap.set(k, hit.price);
@@ -613,7 +622,7 @@ async function buildLivePositionsSnapshot(
   );
 
   const dexTrades = dexTradesRaw.results.map((d) => {
-    const livePx = dexPriceMap.get(`${d.chain_id}:${d.token_address}`) ?? d.entry_price_usd;
+    const livePx = dexPriceMap.get(dexQuoteKey(d.chain_id, d.token_address)) ?? d.entry_price_usd;
     const unrealizedPct = d.entry_price_usd > 0 ? ((livePx - d.entry_price_usd) / d.entry_price_usd) * 100 : 0;
     const unrealizedUsd = (d.amount_usd * unrealizedPct) / 100;
     const rowMode = isPaperDexTradeRow(d) ? 'PAPER' : 'LIVE';
@@ -637,7 +646,7 @@ async function buildLivePositionsSnapshot(
   // 3) Smart Copy V2 Positions
   const smartCopyPositions = smartCopyRaw.results.map((cp) => {
     const fallbackPx = Number(cp.current_price_usd || cp.entry_price_usd || 0);
-    const livePx = dexPriceMap.get(`${cp.chain_id}:${cp.token_address}`) ?? fallbackPx;
+    const livePx = dexPriceMap.get(dexQuoteKey(cp.chain_id, cp.token_address)) ?? fallbackPx;
     const entry = Math.max(1e-12, Number(cp.entry_price_usd || livePx));
     const rawPct = ((livePx - entry) / entry) * 100;
     const dirPct = cp.direction === 'SHORT' ? -rawPct : rawPct;
@@ -711,9 +720,11 @@ async function buildLivePositionsSnapshot(
   for (const [k, v] of perpPriceMap.entries()) {
     livePricesRecord[k] = v;
   }
+  // Exported with the composite keys intact: lowercasing them here was what merged distinct base58
+  // assets for `computeUnifiedPortfolioAccounting` below (QA-010 / QA009-ASSET).
   const dexPricesRecord: Record<string, number> = {};
   for (const [k, v] of dexPriceMap.entries()) {
-    dexPricesRecord[k.toLowerCase()] = v;
+    dexPricesRecord[k] = v;
   }
 
   return {

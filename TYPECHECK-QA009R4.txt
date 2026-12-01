@@ -1,0 +1,21 @@
+Dollarino V11.7.5 / QA-009 round 4 — typecheck (core + worker + web)
+generated: 2026-12-01T16:03:42Z (UTC)
+command: npm run typecheck
+--------------------------------------------------------------------------------
+
+
+> dollarino@11.7.5 typecheck
+> npm run typecheck --workspace=packages/core && npm run typecheck --workspace=apps/worker && npm run typecheck --workspace=apps/web
+
+
+> @dollarino/core@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+
+> @dollarino/worker@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+
+> @dollarino/web@1.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+

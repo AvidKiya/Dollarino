@@ -1,3 +1,4 @@
+import { walletIdentityKeyForSlot } from '../dex/chain-address-identity.js';
 import { computeDynamicRecommendedSettings, formatDollarinoSignal, FREE_TV_ALERT_TEMPLATES, parseDollarinoSignal, resolveEngineDisplayLabel, selectClosedCandles, type Direction, type MarketType, type Timeframe } from '@dollarino/core';
 import {
   DOLLARINO_CREATOR_INFO,
@@ -5589,8 +5590,12 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         return { ok: true };
       }
       await env.DB.prepare(
-        `UPDATE users SET trust_wallet_address = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
-      ).bind(addr, user.id).run();
+        // QA-010 / QA009-TONSQL: the canonical identity key is written with the raw address, in this
+        // same statement, so the fraud predicate in routes/trustwallet.ts can never read a stale key.
+        `UPDATE users SET trust_wallet_address = ?, trust_wallet_evm_key = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
+      )
+        .bind(addr, walletIdentityKeyForSlot('evm', addr), user.id)
+        .run();
       user.trust_wallet_address = addr;
       await clearState();
       await bot.sendMessage(chatId, `✅ آدرس EVM تراست‌ولت شما ثبت و تایید شد:\n\`${addr}\``, {
@@ -5607,8 +5612,12 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         return { ok: true };
       }
       await env.DB.prepare(
-        `UPDATE users SET trust_wallet_tron = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
-      ).bind(addr, user.id).run();
+        // QA-010 / QA009-TONSQL: the canonical identity key is written with the raw address, in this
+        // same statement, so the fraud predicate in routes/trustwallet.ts can never read a stale key.
+        `UPDATE users SET trust_wallet_tron = ?, trust_wallet_tron_key = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
+      )
+        .bind(addr, walletIdentityKeyForSlot('tron', addr), user.id)
+        .run();
       user.trust_wallet_tron = addr;
       await clearState();
       await bot.sendMessage(chatId, `✅ آدرس TRON (TRC20) تراست‌ولت شما ثبت شد:\n\`${addr}\``, {
@@ -5625,8 +5634,12 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
         return { ok: true };
       }
       await env.DB.prepare(
-        `UPDATE users SET trust_wallet_solana = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
-      ).bind(addr, user.id).run();
+        // QA-010 / QA009-TONSQL: the canonical identity key is written with the raw address, in this
+        // same statement, so the fraud predicate in routes/trustwallet.ts can never read a stale key.
+        `UPDATE users SET trust_wallet_solana = ?, trust_wallet_solana_key = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
+      )
+        .bind(addr, walletIdentityKeyForSlot('solana', addr), user.id)
+        .run();
       user.trust_wallet_solana = addr;
       await clearState();
       await bot.sendMessage(chatId, `✅ آدرس Solana تراست‌ولت شما ثبت شد:\n\`${addr}\``, {
@@ -5639,12 +5652,19 @@ export async function handleTelegramUpdate(env: Env, botToken: string, update: T
     if (state.step === 'AWAIT_TW_TON') {
       const addr = text.trim();
       if (!isValidTon(addr)) {
-        await bot.sendMessage(chatId, '❌ فرمت آدرس TON نامعتبر است! آدرس باید با `EQ` یا `UQ` شروع شود:');
+        await bot.sendMessage(
+          chatId,
+          '❌ فرمت آدرس TON نامعتبر است! آدرس کاربرپسند ۴۸ کاراکتری (`EQ`/`UQ`/`Ef`… با base64 یا base64url) یا شکل خام `workchain:hex` را بفرستید:'
+        );
         return { ok: true };
       }
       await env.DB.prepare(
-        `UPDATE users SET trust_wallet_ton = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
-      ).bind(addr, user.id).run();
+        // QA-010 / QA009-TONSQL: the canonical identity key is written with the raw address, in this
+        // same statement, so the fraud predicate in routes/trustwallet.ts can never read a stale key.
+        `UPDATE users SET trust_wallet_ton = ?, trust_wallet_ton_key = ?, trust_wallet_verified = 1, trust_wallet_connected_at = datetime('now') WHERE id = ?`
+      )
+        .bind(addr, walletIdentityKeyForSlot('ton', addr), user.id)
+        .run();
       user.trust_wallet_ton = addr;
       await clearState();
       await bot.sendMessage(chatId, `✅ آدرس TON تراست‌ولت شما ثبت شد:\n\`${addr}\``, {

@@ -463,3 +463,127 @@ PT-08 = CODE-COMPLETE / AWAITING QA (این پاس شاهد ماست، نه پذ
 
 ### ۱۱. لاگ‌ها
 `exports/TEST-QA008R3.txt` · `SMOKE-QA008R3.txt` (۲۶/۲۶) · `REVERIFY-QA007R3.txt` (۲۳/۲۳) · `REVERIFY-QA008R3.txt` (۲۶/۲۶) · `MIGRATIONS-QA008R3.txt` (۶۱/۶۱ روی state تازه) · گزارش `QA008-RESPONSE-V11.7.4-R3.md`.
+
+### ۱۲) Handoff execution (post-freeze)
+
+The Drive handoff for this round was executed inside the same working session, after the tag and every
+packaged artifact were frozen:
+
+* Previous-round copies in all three sanctioned folders were **renamed** `[SUPERSEDED-QA007-R2] …`
+  (11 files) — renamed, never deleted, sharing left inherited.
+* New V11.7.4 artifacts and documents were uploaded to the **same folders and the same public link**.
+* `DRIVE-HANDOFF-PROCEDURE.md` v1.1 was uploaded as a **new file** and the v1.0 copy was **renamed**
+  `[SUPERSEDED-QA007-R2] …`. The original plan was to replace its content in place so the long-standing
+  file id would survive; that proved unreliable for an 18.5 KB Persian document through the connector, so
+  the round's own rename-never-delete convention was used instead. The folder, its public link and the
+  document name are unchanged — only the current copy's file id is new. Both the handoff note and this
+  worklog were corrected before the final upload rather than left carrying the wrong claim.
+* The manifest was uploaded **last** and carries the authoritative `driveUploads` id table; no document
+  contains its own id or hash.
+* Secret sweep: **0 hard hits over 18 artifacts**, every ZIP member included. `.dev.vars` gitignored,
+  never zipped, never uploaded.
+* The post-freeze bundle was rebuilt once after **each** documentation commit, because a bundle always
+  lags the commit that records it. Every same-round intermediate copy was superseded with `trash_file` —
+  never `delete_file` — and their ids are listed in `driveUploads.trashedSupersededR3Intermediates` in
+  the manifest (the count is deliberately not repeated here: it is a fact about the Drive calls, and the
+  manifest is the single home of those facts). The bundle that stays published is the one created
+  **after the last documentation commit**, so it covers `main` exactly. The same treatment was applied to
+  the handoff note and this worklog whenever a later commit corrected them.
+* For the same reason the bundle's id and byte count are referenced **through the manifest** rather than
+  written into a document: any id inside a document would be stale the moment that document was committed.
+* Per procedure §5 rule 3, volatile identifiers live only in the manifest and this note's Drive copy;
+  documents reference each other **by name**.
+
+Two engineering fixes were made while executing the handoff, both of the same "stale pin" class that
+this round has been eliminating:
+
+1. `scripts/prepare-drive-handoff.py` resolved **every** artifact `EXPORTS`-first, so documents silently
+   resolved to the previous round's copy left in `exports/` (a stale `OPEN-ITEMS-LEDGER.md` at 16,060 B
+   and `DRIVE-HANDOFF-PROCEDURE.md` at 14,189 B were hashed into the plan while the current 23,360 B /
+   18,552 B files were the ones uploaded). Documents now resolve `ROOT`-first (`prefer_root`); binaries
+   still resolve `EXPORTS`-first because that is where the packager writes them.
+2. The same script derived the round's report name with `^qa0*(\d+)-r(\d+)$`, which ate the zero
+   padding and demanded `QA8-RESPONSE-V11.7.4-R3.md` — a false "missing artifact" error that aborted
+   the handoff. The capture group now keeps the padding (`QA008-…`).
+
+**Repository-state regression (third occurrence).** At the start of this segment `git log` showed HEAD at
+`c664065` and `git tag -l 'v11.7.4*'` was empty: the sandbox snapshot had rolled `.git` back again, and
+the executable bit on `scripts/deploy-production.sh` was lost with it (mode 100755 → 100644, blob
+identical). Recovery was the documented one — `git bundle list-heads` on the post-freeze bundle,
+`git fetch <bundle> 'refs/heads/main:refs/recovered/main' 'refs/tags/v11.7.4-qa008-r3:…'`,
+`git update-ref refs/heads/main 3bee547…`, `git update-ref -d refs/recovered/main`, `git reset -q`,
+`chmod 755` — then re-proved: HEAD `3bee547`, tag `v11.7.4-qa008-r3` → `63d7761`, tree `eec0476…`,
+620 files, `git status --porcelain` empty, `--verify-tag` **IDENTICAL**, and `sha256sum -c` over every
+artifact hash in the manifest **OK**. No artifact was rebuilt and no hash changed.
+
+---
+
+## DEV-013 — QA-009 round 4 (R4): هویت chain-aware کیف‌پول (QA009-D) + allowlist واقعی §6 + جاروب موارد هم‌خانواده (2026-12-01)
+
+**Version:** 11.7.5 · **Tag:** `v11.7.5-qa009-r4` · **Mode:** local + PAPER only (`ALLOW_LIVE_TRADING=false`, `.dev.vars` sha256 `e0359a0e…fcb25d1` unchanged). No LIVE authorization, no deploy, no `git push`, **no chain/RPC/explorer call of any kind**.
+
+### 1. QA009-D — the defect, exactly as QA proved it
+
+`tx-evidence.ts` compared wallet ownership with `a.trim().toLowerCase() === b.trim().toLowerCase()` and called it from three checks **without a chain**. Case folding is right for EVM hex and destroys identity for base58/base64/bech32, so QA's pair — `9CRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2` (trader/sample) vs `9cRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2` (receipt), both valid, both 32 bytes — produced `VERIFIED` / `OK_VERIFIED` + `HISTORICAL_VERIFIED` + `ONCHAIN_VERIFIED` / `statsVerifiable:true` + `verified_tx_count:1`.
+
+### 2. What was built
+
+* **New module** `apps/worker/src/dex/chain-address-identity.ts` (37,115 B): non-throwing `base58Decode/Encode`, `bech32Decode`, `crc16Xmodem`, EIP-55 (`keccak_256`), Tron base58check (double SHA-256), TON base64+CRC16 and raw `wc:hash`, Cosmos bech32 polymod with **network-specific HRP**; `canonicalWalletIdentity()` (9 rejection reasons), `compareWalletIdentity()` → `SAME|DIFFERENT|MALFORMED|CHAIN_UNRESOLVED`, `sameWalletOnChain()`, chain-unknown keys (`walletIdentityKey`, `walletIdentityKeyForSlot`, `assetKey`), and the published `WALLET_IDENTITY_RULES` matrix (5 families × alphabet/prefix/bytes/checksum/canonical form/case-flip effect).
+* Canonical identities are **family-prefixed** (`solana:`, `evm:0x`, `tron:`, `ton:<wc>:`, `cosmos:<hrp>:`), so cross-family collision is structurally impossible.
+* All-lower/all-upper input is treated as "no checksum supplied" for EVM and Cosmos only; everywhere else case is identity.
+* `tx-evidence.ts`: `sameWallet()` deleted, three ownership checks now chain-aware, **new code `WALLET_MALFORMED`** (+ Persian reason), union 13 → **14 codes**, `TX_EVIDENCE_POLICY_VERSION` → **`1.2.0-qa009-d`**.
+* **Dead-code correction:** the first draft added `WALLET_IDENTITY_UNRESOLVED` next to `CHAIN_UNRESOLVED`; reachability review showed the chain checks fire first, so the new code was unreachable. It was removed and `pushOwnershipCodes` pushes `CHAIN_UNRESOLVED` (de-duplicated). One root cause ⇒ one code.
+
+### 3. The sweep — same defect class in four more places, two of them payment paths
+
+| site | before | after |
+|---|---|---|
+| `routes/subscriptions.ts` (TRON TRC20 **subscription payment**) | `(t.to_address).toLowerCase() === expectedWallet.toLowerCase()` | `sameWalletOnChain('tron', …)` for recipient **and** contract |
+| `services/treasury.ts` (TRON **treasury deposit**) | `(tx.from)/(tx.to)` lowercased | `sameWalletOnChain('tron', …)` |
+| `services/server-fee.ts` (four-slot **referral-fraud** set) | one `normAddr()` lowercasing EVM+TRON+Solana+TON | `walletIdentityKeyForSlot(slot, value)` per slot |
+| `routes/trustwallet.ts` (**SQL** twin) | `LOWER(COALESCE(trust_wallet_tron,'')) = ?` ×3 | EVM keeps `LOWER()=LOWER()`; TRON/Solana/TON compared exactly (BINARY collation), values bound raw |
+
+Left case-folding **with justifying comments**: EVM ABI topic padding, EVM log topics, EVM-only provider queries (Moralis/Bitquery), EVM signature recovery, `dex/evm-tx.ts`, and `LOWER(tx_hash)` where the id is hex.
+
+### 4. Two shipped demo seeds were not addresses (data repaired, matcher not loosened)
+
+`0x5a52E96BACdabb82fd05763E25335261B270Efcb` failed EIP-55 → corrected case, **same account**. `EQC8zQ7tP4M9R3nL2xH5V8bW6aJ1dK9fY0sG3uN4cM7pQ2z` was 47 chars, not a TON address → replaced with `EQDI9KHZK35QY/Go1MK55/OhXYwrTm8anTx7Xi+KTRybbquf` (workchain 0, bounceable, CRC16 verified). Seed matching now goes through one chain-scoped index: `findCuratedSmartSeed(chainId, wallet)` keyed `${canonical network}|${identity}`; `isCuratedSmartSeedWallet()` delegates. **A test had pinned the defect** (`isCuratedSmartSeedWallet(seedWallet.toUpperCase()) === true` for a Solana seed) — migrated to `false` with an EVM positive control added; the fix was not reverted to satisfy it.
+
+### 5. §6 — the allowlist is now literal
+
+`inspectCustomWalletInput` refuses **any** key outside `walletAddress`/`chainId`/`displayName`; `CustomWalletInputResult` gained `unknownFields`; the route returns **400 `UNKNOWN_FIELDS_NOT_ACCEPTED`** naming them and echoing `allowedFields`. QA's `nested:{sourceReceipt:{}}` body: 200 → 400, nothing persisted. The seven known evidence fields keep `EVIDENCE_FIELDS_NOT_SETTABLE` (QA's original finding re-proven). Output is still rebuilt from allowed fields only; wrong-typed allowed fields are dropped, never coerced. Real clients unaffected (web/Android send exactly the three).
+
+### 6. Tests and gates (all executed, all green)
+
+* New: `qa009-pt08-wallet-identity` **30**, `qa009-wallet-identity-sweep` **21** (incl. the real SQL predicate on a real D1 after 61 migrations + source guards), `qa009-section6-custom-wallet-contract` **10** (validator + real worker over HTTP with JWT, no-persist, provenance).
+* Migrated: the three legacy PT-08 suites now use **real per-chain addresses** (the old fixtures were not addresses on any chain), helpers derive the wallet from the chain under test, pinned code count 13 → 14, policy pin bumped ⇒ **75/75**.
+* Full gate: typecheck 0 · `npm test` **445 tests / 60 files** exit 0 (`TEST-QA009R4.txt`) · D1 **61/61** fresh state · contrast **605/0** · version guard "✓ 11.7.5" · web build ✓ · Android 115 files · extensions 423,669 / 423,677 / 423,745 B.
+* Live PAPER worker (`wrangler dev --ip 0.0.0.0 --port 8799`, fresh migrated state): **`reverify-qa009` 38/38** (new probe: identity source invariants + §6 HTTP matrix + "no reachable path verifies"), `reverify-qa008` 26/26, `reverify-qa007` 23/23, smoke 26/26 ⇒ **113 HTTP checks, 0 failures**. Disclosed artifact: an immediate second probe run hits the register rate limiter (429) — the published log is one clean run on a fresh instance.
+
+### 7. Environment incident (fifth of its kind) and recovery
+
+At the start of the round the workspace had regressed again: HEAD `c664065`, the `v11.7.4-qa008-r3` tag object gone, 110 dirty paths (R3's committed work sitting as uncommitted changes). Recovered from `exports/dollarino-postfreeze-qa008r3.bundle` (sha256 `534a8862…a061`, verified before use): `git bundle list-heads` → `git fetch <bundle> 'refs/heads/main:refs/recovered/main' 'refs/tags/v11.7.4-qa008-r3:…' 'refs/tags/v11.7.3-qa007-r2:…'` → `git update-ref refs/heads/main ab66a7f…` → `git update-ref -d refs/recovered/main` → `git symbolic-ref HEAD refs/heads/main` → `git reset -q` → `chmod 755 scripts/{deploy-production.sh,build-release-manifest.py}` (mode-only diffs). Re-proved: HEAD `ab66a7f`, tag → `63d7761`, `--verify-tag v11.7.4-qa008-r3` **IDENTICAL** 620/620, and `git status --porcelain` showing **only** this round's work. Toolchain rebuilt (Node v22.23.5 into `/home/user/.nodedl`, `npm ci`, TypeScript 5.9.3 verified through `node_modules`, not the `tsc` shim).
+
+### 8. Explicitly NOT done / NOT tested
+
+No verification pipeline exists ⇒ no receipt was ever fetched, no chain/RPC/explorer call happened, no on-chain read or write. QA acceptance (d) (positive + negative end-to-end with traceable read-only provenance) **could not be executed** and stays open as `QA009-E2E` — a precondition for enabling a pipeline, not a defect in this build. No `git push` (owner, `D14-PUSH-KIT-QA009R4.md`), no deploy, no Gradle/APK, no extension install, no device/keyboard/touch/safe-area/orientation test, no browser ⇒ no DOM verification of the new Persian reason strings (present in the source table and in API payloads only). FTU-01…09 and VD-01…24 untouched. New ledger items: `QA009-E2E`, `QA009-ASSET` (`LOWER(token_address)` in three queries — asset identity, needs its own review), `QA009-TONSQL` (friendly ≢ raw in SQL; equally true before), `QA009-DOC-CJK` (one `U+300D` glyph in the frozen `DEPLOY-CLOUDFLARE-V11.7.4.md`; not edited, corrected in the V11.7.5 copy and disclosed).
+
+---
+
+## DEV-014 — اجرای تحویل درایو QA-009 R4 (همان پوشه‌ها و همان لینک عمومی) (2026-12-01)
+
+**ورودی:** `drive-handoff-plan-QA009R4.json` (خروجی `scripts/prepare-drive-handoff.py --tag v11.7.5-qa009-r4 --round QA009-R4 --version 11.7.5 --prev-round QA008-R3`) با نتیجهٔ `READY FOR HANDOFF`: تطابق ZIP↔تگ IDENTICAL، inventury کامل، و جاروی secret با **۰ برخورد سخت** روی همهٔ artifactها شامل تک‌تک اعضای ZIPها.
+
+**اجرا (به ترتیب):**
+1. `list_files` روی هر سه پوشه — تنها منبع idها؛ هیچ idی حدس زده نشد.
+2. **۱۸ تغییرنام** `[SUPERSEDED-QA008-R3] …` (۱۱ در docs، ۴ در source، ۳ در extensions) — تغییرنام، نه حذف؛ sharing دست‌نخورده.
+3. آپلود باینری‌ها: ZIP کامل (تگ‌دقیق، ۶۳۸ عضو)، ZIP پروژهٔ اندروید، باندل تگ‌دقیق، سه ZIP افزونه.
+4. آپلود مستندات: بستهٔ شواهد، گزارش دور، یادداشت handoff، کارلاگ (همین نسخه)، دفتر موارد باز، کیت D14، فرم D12، رویهٔ کلادفلر V11.7.5، و plan JSON.
+5. دو سند دور-مستقل (`DRIVE-HANDOFF-PROCEDURE.md` و `DEPLOY-CLOUDFLARE.md`) **byte-identical** با نسخهٔ موجود در درایو بودند (sha256 مقایسه شد) ⇒ دوباره آپلود نشدند و تغییرنام هم نخوردند.
+6. کامیت مستندات پس‌از-freeze → ساخت باندل `--all` روی همان HEAD → آپلود باندل postfreeze (یک‌بار، بدون نسخهٔ میانی).
+7. manifest در دو pass (A پیش از ZIP شواهد، B پس از آن) و **آخر از همه** آپلود شد؛ جدول کامل idها فقط در `driveUploads` آن است.
+8. دو کامنت روی گزارش و یادداشت handoff برای اصلاحیه‌های پس‌از-فریز (حادثهٔ بازتولید manifest فریزشدهٔ R3، نویسهٔ CJK در سند فریزشدهٔ R3، artifact نرخ‌محدودیت ۴۲۹، و بازبودن QA009-E2E).
+
+**نتیجه:** ۱۷ آپلود جدید + ۱۸ تغییرنام + **۰ trash** در این دور (هیچ نسخهٔ میانی هم‌دور جایگزین نشد، چون ترتیب بالا زنجیرهٔ id-محور را از ابتدا قطع کرد) + ۲ کامنت. پوشه‌ها، نام پوشه‌ها و لینک عمومی همان‌های همیشگی‌اند؛ `anyoneWithLink reader` دست‌نخورده ماند (با `list_permissions` پس از اجرا تأیید شد).
+
+**قاعدهٔ تازهٔ ثبت‌شده:** id و حجم artifactهای در-حرکت (bundle، worklog، manifest، plan) در متن اسناد نوشته نمی‌شود؛ فقط در manifest. به‌همین دلیل این بخش هیچ id و هیچ عدد حجمی از آن چهار قلم ندارد.

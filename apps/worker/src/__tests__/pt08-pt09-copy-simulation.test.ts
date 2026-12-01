@@ -26,7 +26,7 @@ function traderRow(recentTrades: unknown[], over: Partial<SmartWalletTraderRow> 
     id: 'swt_pt08',
     source_type: 'USER_CUSTOM',
     added_by_user_id: 'usr_pt08',
-    wallet_address: 'PT08WalletAddress1111111111111111111111',
+    wallet_address: FIXTURE_WALLET,
     chain_id: 'solana',
     display_name: 'PT-08 fixture wallet',
     style_tag: 'Swing',
@@ -56,7 +56,12 @@ function traderRow(recentTrades: unknown[], over: Partial<SmartWalletTraderRow> 
  * was address-shaped, not a transaction). The receipt carries chain, wallet, slot, CONFIRMED status,
  * a past timestamp, both fill legs and a fee.
  */
-const FIXTURE_WALLET = 'PT08WalletAddress1111111111111111111111';
+/**
+ * QA-009 MIGRATION — this used to be `'PT08WalletAddress1111111111111111111111'`, which is not an
+ * address on any chain. Every sample in this suite is Solana, so the fixture is now a real 32-byte
+ * base58 account address; wallet identity is chain-aware from QA009-D onwards.
+ */
+const FIXTURE_WALLET = '9CRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2';
 const SOL_TX = '2GUwupKVab3jcuEso9JdQd9TgKCGzKABi4ZDgPBEjHF85BQM5hd9qFtj5v9xAet5T9csuJycQom7Gc5kdBDuPKzw';
 
 function receiptFor(over: Record<string, unknown> = {}) {

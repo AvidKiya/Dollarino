@@ -41,6 +41,19 @@
  * real chain returned this receipt — that requires the fetching pipeline to be the only writer of
  * `sourceReceipt`. Anything without a receipt is unverified, which is the fail-closed default.
  *
+ *   8. QA-009 / QA009-D: WALLET IDENTITY IS CHAIN-AWARE. The ownership check used to lowercase both
+ *      addresses, which is correct for EVM hex and wrong for every case-sensitive alphabet we
+ *      support. Two Solana addresses differing only in letter case decode to DIFFERENT 32 bytes, so a
+ *      receipt belonging to the second one verified the track record of the first:
+ *        trader/sample 9CRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2
+ *        receipt       9cRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2   -> used to be VERIFIED
+ *      Identity is now canonicalised from the decoded bytes per chain, with each chain's own checksum
+ *      verified (EIP-55 / base58check / CRC16-XMODEM / bech32 polymod), in
+ *      `dex/chain-address-identity.ts`. An address that is not valid for the network it is compared on
+ *      fails CLOSED as `WALLET_MALFORMED` instead of matching; when the NETWORK itself is unresolvable
+ *      the existing `CHAIN_UNRESOLVED` covers it, because without a network there is no alphabet and
+ *      therefore no identity to compare — adding a second code for the same cause would be noise.
+ *
  * QA-008 reachability note (explicit, because QA asked for the receipt-writer path to be named):
  * no public user-facing endpoint accepts a receipt. `POST /api/copy-trade/smart-wallets/custom`
  * takes only `walletAddress` / `chainId` / `displayName`, rejects any attempt to smuggle evidence
@@ -50,9 +63,56 @@
  */
 
 /** Bumped whenever the evidence contract changes; recorded in every report that uses it. */
-export const TX_EVIDENCE_POLICY_VERSION = '1.1.0-qa008-pt08';
+export const TX_EVIDENCE_POLICY_VERSION = '1.2.0-qa009-d';
 
-export type ChainFamily = 'solana' | 'evm' | 'tron' | 'ton' | 'cosmos' | 'unknown';
+/* ------------------------------------------------------------------------- *
+ * QA-009: the chain-alias table and the address/base58 primitives moved to
+ * `dex/chain-address-identity.ts`, because wallet identity is now needed by the
+ * evidence verifier AND by several unrelated call sites (two Tron money paths,
+ * referral-fraud detection, curated-seed matching, token de-duplication keys).
+ * They are re-exported here unchanged, so every existing import of this module —
+ * including the QA-007/QA-008 test suites — keeps resolving the same names.
+ * ------------------------------------------------------------------------- */
+import {
+  canonicalChainId,
+  chainFamilyOf,
+  compareWalletIdentity,
+  isValidSolanaSignature,
+  type ChainFamily,
+} from './chain-address-identity.js';
+
+export {
+  base58Decode,
+  base58Encode,
+  canonicalChainId,
+  chainFamilyOf,
+  isValidSolanaAddress,
+  isValidSolanaSignature,
+  knownCanonicalChainIds,
+  knownChainFamilyAliases,
+  normalizeChainId,
+  SOLANA_ADDRESS_BYTE_LENGTH,
+  SOLANA_SIGNATURE_BYTE_LENGTH,
+  WALLET_IDENTITY_RULES,
+} from './chain-address-identity.js';
+export type {
+  ChainFamily,
+  WalletAddressForm,
+  WalletComparison,
+  WalletIdentityRejection,
+  WalletIdentityResult,
+  WalletIdentityRule,
+} from './chain-address-identity.js';
+export {
+  canonicalWalletIdentity,
+  compareWalletIdentity,
+  isEip55ChecksumValid,
+  isEvmShapedAddress,
+  sameWalletOnChain,
+  walletIdentityKey,
+  walletIdentityKeyForSlot,
+  assetKey,
+} from './chain-address-identity.js';
 
 export type TxVerificationCode =
   | 'VERIFIED'
@@ -62,6 +122,7 @@ export type TxVerificationCode =
   | 'CHAIN_UNRESOLVED'
   | 'CHAIN_MISMATCH'
   | 'WALLET_MISMATCH'
+  | 'WALLET_MALFORMED'
   | 'NO_RECEIPT'
   | 'RECEIPT_INCOMPLETE'
   | 'RECEIPT_NOT_CONFIRMED'
@@ -111,6 +172,7 @@ export const TX_VERIFICATION_REASON_FA: Record<TxVerificationCode, string> = {
   CHAIN_UNRESOLVED: 'شناسهٔ شبکه در یکی از سه منبع (نمونه، تریدر یا رسید) قابل تعیین نیست؛ بدون آن تطابق شبکه اثبات نمی‌شود و تاریخچه تأییدنشده می‌ماند.',
   CHAIN_MISMATCH: 'شبکهٔ نمونه، کیف‌پول و رسید با هم یکی نیستند؛ سند به این شبکه تعلق ندارد.',
   WALLET_MISMATCH: 'تراکنش به کیف‌پول دیگری تعلق دارد؛ عملکرد آن کیف نمی‌تواند به این تریدر نسبت داده شود.',
+  WALLET_MALFORMED: 'آدرس کیف‌پول برای شبکهٔ ادعاشده معتبر نیست (قالب، طول یا checksum)؛ بدون آدرس معتبر، مالکیت تراکنش اثبات نمی‌شود.',
   NO_RECEIPT: 'هش به‌تنهایی سند نیست: رسید تأییدشده (بلاک/زمان/فیل/کارمزد) وجود ندارد.',
   RECEIPT_INCOMPLETE: 'رسید ناقص است (شبکه، کیف‌پول، بلاک، زمان، فیل یا کارمزد موجود نیست).',
   RECEIPT_NOT_CONFIRMED: 'رسید وضعیت تأییدشده/نهایی ندارد؛ تراکنش ممکن است هرگز ثبت نشده باشد.',
@@ -119,194 +181,23 @@ export const TX_VERIFICATION_REASON_FA: Record<TxVerificationCode, string> = {
   COST_DATA_INCOMPLETE: 'دادهٔ هزینه/کارمزد معتبر نیست؛ مقدار باید عدد حقیقی نامنفی باشد (null، رشتهٔ خالی و boolean هزینهٔ صفر نیستند). بدون آن سود خالص قابل تأیید نیست.',
 };
 
-// QA-008: every alias set is stored in `normalizeChainId` form. `chainFamilyOf` normalises its
-// input before lookup, so a set entry that still contained a separator could NEVER match — which is
-// how `mainnet-beta`, `solana-mainnet` and `solana_mainnet` were silently dead aliases for Solana
-// (they resolved to family `unknown` and therefore to CHAIN_UNSUPPORTED_FOR_VERIFICATION).
-const toAliasSet = (aliases: readonly string[]): Set<string> => new Set(aliases.map(normalizeChainId));
-
-const SOLANA_IDS = toAliasSet([
-  'solana', 'sol', 'solana-mainnet', 'mainnet-beta', 'solana_mainnet', 'solana-devnet',
-  'solana-testnet', '101',
-  // Legacy alias kept so the *hash format* check still recognises the family. It deliberately has
-  // NO entry in CANONICAL_CHAIN_BY_ALIAS: `900` is not a resolvable network identity, so it fails
-  // closed (CHAIN_UNRESOLVED) instead of matching mainnet.
-  '900',
-]);
-const EVM_IDS = toAliasSet([
-  'ethereum', 'eth', 'mainnet', 'bsc', 'bnb', 'binance', 'binancesmartchain', 'bnbchain',
-  'arbitrum', 'arbitrumone', 'arbitrum-one', 'base', 'polygon', 'matic', 'optimism', 'avalanche',
-  'avax', 'fantom', 'cronos', 'linea', 'blast', 'scroll', 'zksync', 'zksyncera', 'zksync-era',
-  'era', 'gnosis', 'gnosischain', 'celo', 'moonbeam', '1', '56', '137', '42161', '8453', '10',
-  '43114', '250', '25', '59144', '534352', '324', '100', '42220', '1284', '81457',
-]);
-const TRON_IDS = toAliasSet(['tron', 'trx', 'tronmainnet', 'tron-mainnet', '728126424']);
-const TON_IDS = toAliasSet(['ton', 'theopennetwork', 'tonmainnet', 'ton-mainnet', '607']);
-const COSMOS_IDS = toAliasSet([
-  'cosmos', 'osmosis', 'injective', 'sei', 'celestia', 'cosmoshub', 'cosmos-hub', 'juno', 'kujira',
-  'dymension',
-]);
-
-function normalizeChainId(chainId: unknown): string {
-  return String(chainId ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s\-_.]+/g, '');
-}
-
-/** Map any chain label/numeric id we accept to the family whose tx-hash format we can validate. */
-export function chainFamilyOf(chainId: unknown): ChainFamily {
-  const id = normalizeChainId(chainId);
-  if (!id) return 'unknown';
-  if (SOLANA_IDS.has(id)) return 'solana';
-  if (EVM_IDS.has(id)) return 'evm';
-  if (TRON_IDS.has(id)) return 'tron';
-  if (TON_IDS.has(id)) return 'ton';
-  if (COSMOS_IDS.has(id)) return 'cosmos';
-  if (id.includes('solana') || id.startsWith('sol')) return 'solana';
-  if (id.includes('tron')) return 'tron';
-  if (id.includes('ton')) return 'ton';
-  return 'unknown';
-}
-
-/**
- * QA-008 root A — canonical NETWORK identity, which is strictly finer than `chainFamilyOf`.
- *
- * `chainFamilyOf` answers "which tx-hash format can I validate?" and deliberately lumps every EVM
- * chain together. That is fine for format, fatal for identity: Ethereum and Base are both `evm`, so
- * a family comparison happily accepted a Base receipt as evidence for an Ethereum sample (and the
- * backtest then reported `OK_VERIFIED` / `HISTORICAL_VERIFIED` / `isHistoricalPerformance: true`).
- *
- * This table answers the different question "which single network is this?" Keys are already in
- * `normalizeChainId` form (lower-cased, `[\s\-_.]+` stripped). Aliases of ONE network collapse to
- * the same canonical key (`ethereum`↔`eth`↔`mainnet`↔`1`), while distinct networks never do
- * (`ethereum` vs `base`, `1` vs `8453`). Each Cosmos-ecosystem chain is its own network.
- *
- * Invariant (asserted by the test suite): every key here resolves to a known family. A label that
- * has a family but no canonical key — e.g. the legacy `900` alias — resolves to `null` and therefore
- * FAILS CLOSED rather than silently matching anything.
- */
-const CANONICAL_CHAIN_BY_ALIAS: Record<string, string> = {
-  // Ethereum mainnet
-  ethereum: 'ethereum', eth: 'ethereum', mainnet: 'ethereum', '1': 'ethereum',
-  // Base (its own network — NOT interchangeable with Ethereum)
-  base: 'base', '8453': 'base',
-  // BNB Smart Chain
-  bsc: 'bsc', bnb: 'bsc', binance: 'bsc', binancesmartchain: 'bsc', bnbchain: 'bsc', '56': 'bsc',
-  // Polygon
-  polygon: 'polygon', matic: 'polygon', '137': 'polygon',
-  // Arbitrum One
-  arbitrum: 'arbitrum', arbitrumone: 'arbitrum', '42161': 'arbitrum',
-  // Optimism
-  optimism: 'optimism', '10': 'optimism',
-  // Avalanche C-Chain
-  avalanche: 'avalanche', avax: 'avalanche', '43114': 'avalanche',
-  // Fantom
-  fantom: 'fantom', '250': 'fantom',
-  // Cronos
-  cronos: 'cronos', '25': 'cronos',
-  // Linea
-  linea: 'linea', '59144': 'linea',
-  // Blast
-  blast: 'blast', '81457': 'blast',
-  // Scroll
-  scroll: 'scroll', '534352': 'scroll',
-  // zkSync Era
-  zksync: 'zksync-era', zksyncera: 'zksync-era', era: 'zksync-era', '324': 'zksync-era',
-  // Gnosis
-  gnosis: 'gnosis', gnosischain: 'gnosis', '100': 'gnosis',
-  // Celo
-  celo: 'celo', '42220': 'celo',
-  // Moonbeam
-  moonbeam: 'moonbeam', '1284': 'moonbeam',
-  // Solana — mainnet / devnet / testnet are three different networks
-  solana: 'solana-mainnet', sol: 'solana-mainnet', solanamainnet: 'solana-mainnet',
-  mainnetbeta: 'solana-mainnet', '101': 'solana-mainnet',
-  solanadevnet: 'solana-devnet',
-  solanatestnet: 'solana-testnet',
-  // Tron
-  tron: 'tron', trx: 'tron', tronmainnet: 'tron', '728126424': 'tron',
-  // TON
-  ton: 'ton', theopennetwork: 'ton', tonmainnet: 'ton', '607': 'ton',
-  // Cosmos ecosystem — each is its own network, never interchangeable
-  cosmos: 'cosmos-hub', cosmoshub: 'cosmos-hub',
-  osmosis: 'osmosis', injective: 'injective', sei: 'sei', celestia: 'celestia',
-  juno: 'juno', kujira: 'kujira', dymension: 'dymension',
-};
-
-/**
- * Resolve a chain label/numeric id to the single network it denotes.
- * Returns `null` when the label is absent or cannot be resolved — callers MUST fail closed on
- * `null`; an unresolvable chain is never "compatible with everything".
- */
-export function canonicalChainId(chainId: unknown): string | null {
-  const id = normalizeChainId(chainId);
-  if (!id) return null;
-  return CANONICAL_CHAIN_BY_ALIAS[id] ?? null;
-}
-
-/** Every alias this build can resolve to a canonical network (used by tests and by reports). */
-export function knownCanonicalChainIds(): string[] {
-  return [...new Set(Object.values(CANONICAL_CHAIN_BY_ALIAS))].sort();
-}
-
 /* ------------------------------------------------------------------------- *
- * QA-008 root C — Solana: a transaction SIGNATURE is not a public KEY.
+ * Chain aliases, `chainFamilyOf`, `canonicalChainId` and `knownCanonicalChainIds`
+ * now live in `dex/chain-address-identity.ts` and are re-exported at the top of
+ * this file. They were moved verbatim — no behaviour change — so that wallet
+ * identity can share one chain table with the rest of the worker.
  * ------------------------------------------------------------------------- */
 
-/** Bitcoin/Solana base58 alphabet (no `0`, `O`, `I`, `l`). */
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-const BASE58_STRING_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
 
-/**
- * Strict, non-throwing base58 decoder. Returns `null` for a non-string, an empty string or any
- * character outside the alphabet. Length is NOT validated here — callers decide what byte length
- * they expect, which is exactly the distinction QA-008 root C is about.
- */
-export function base58Decode(value: unknown): Uint8Array | null {
-  if (typeof value !== 'string') return null;
-  const s = value.trim();
-  if (!s || !BASE58_STRING_RE.test(s)) return null;
-  const bytes: number[] = [];
-  for (const ch of s) {
-    const digit = BASE58_ALPHABET.indexOf(ch);
-    if (digit < 0) return null;
-    let carry = digit;
-    for (let j = 0; j < bytes.length; j++) {
-      carry += (bytes[j] as number) * 58;
-      bytes[j] = carry & 0xff;
-      carry >>= 8;
-    }
-    while (carry > 0) {
-      bytes.push(carry & 0xff);
-      carry >>= 8;
-    }
-  }
-  // Each leading '1' character encodes one leading zero byte.
-  for (let i = 0; i < s.length && s[i] === '1'; i++) bytes.push(0);
-  return new Uint8Array(bytes.reverse());
-}
 
-/** A Solana transaction signature is an Ed25519 signature: exactly 64 bytes (≈87–88 base58 chars). */
-export const SOLANA_SIGNATURE_BYTE_LENGTH = 64;
-/** A Solana account/public key is exactly 32 bytes (≈32–44 base58 chars). */
-export const SOLANA_ADDRESS_BYTE_LENGTH = 32;
+/* ------------------------------------------------------------------------- *
+ * QA-008 root C — a Solana transaction SIGNATURE (64 bytes) is not a public KEY
+ * (32 bytes). Both predicates and the base58 codec now live in
+ * `dex/chain-address-identity.ts` and are re-exported above; QA-009 needed the
+ * same bytes for WALLET IDENTITY, and a case flip in base58 changes them.
+ * ------------------------------------------------------------------------- */
 
-/**
- * Is this a Solana TRANSACTION SIGNATURE? Decoded byte length is the criterion — the previous
- * `{32,44}` character range described an *address*, so a real 64-byte signature (88 chars) was
- * rejected while a 41-character address-shaped string was accepted as a transaction id.
- */
-export function isValidSolanaSignature(hash: unknown): boolean {
-  const bytes = base58Decode(hash);
-  return bytes !== null && bytes.length === SOLANA_SIGNATURE_BYTE_LENGTH;
-}
 
-/** Is this a Solana ACCOUNT/PUBLIC KEY? A separate type — never accepted as a transaction id. */
-export function isValidSolanaAddress(hash: unknown): boolean {
-  const bytes = base58Decode(hash);
-  return bytes !== null && bytes.length === SOLANA_ADDRESS_BYTE_LENGTH;
-}
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const EVM_TX_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -444,10 +335,47 @@ export function isStrictlyPositiveNumber(value: unknown): boolean {
   return parsed.ok && (parsed.value as number) > 0;
 }
 
-function sameWallet(a: unknown, b: unknown): boolean {
-  const x = String(a ?? '').trim().toLowerCase();
-  const y = String(b ?? '').trim().toLowerCase();
-  return x.length > 0 && x === y;
+/**
+ * QA-009 / QA009-D — the function this replaces was:
+ *
+ *   function sameWallet(a: unknown, b: unknown): boolean {
+ *     const x = String(a ?? '').trim().toLowerCase();
+ *     const y = String(b ?? '').trim().toLowerCase();
+ *     return x.length > 0 && x === y;
+ *   }
+ *
+ * Lowercasing is right for EVM hex and WRONG for base58/base64/bech32, which are case-sensitive
+ * alphabets. Two Solana addresses differing only in case decode to different 32 bytes, so the receipt
+ * of wallet #2 used to verify the track record of wallet #1 (QA reproduced it: `VERIFIED` /
+ * `OK_VERIFIED` / `isHistoricalPerformance: true` / `statsVerifiable: true`).
+ *
+ * Ownership is now decided by `compareWalletIdentity(chainId, a, b)`, which canonicalises from the
+ * DECODED BYTES for the resolved network and verifies that network's checksum. It returns four
+ * distinct outcomes, and each maps to its own code so a report can say which one happened.
+ */
+function pushOwnershipCodes(
+  push: (code: TxVerificationCode) => void,
+  chainId: unknown,
+  pairs: ReadonlyArray<readonly [unknown, unknown]>
+): void {
+  for (const [left, right] of pairs) {
+    const cmp = compareWalletIdentity(chainId, left, right);
+    switch (cmp.status) {
+      case 'SAME':
+        break;
+      case 'DIFFERENT':
+        push('WALLET_MISMATCH');
+        break;
+      case 'MALFORMED':
+        push('WALLET_MALFORMED');
+        break;
+      case 'CHAIN_UNRESOLVED':
+        // No network => no alphabet => no identity. The chain checks above already push this code for
+        // the same root cause; `push` de-duplicates, so this is a fail-closed guard, not extra noise.
+        push('CHAIN_UNRESOLVED');
+        break;
+    }
+  }
 }
 
 export interface TradeEvidenceInput {
@@ -573,11 +501,22 @@ export function verifySourceTradeEvidence(
     // The receipt must describe the trader's OWN wallet; a tx belonging to another wallet proves
     // nothing about this track record. These checks run unconditionally now (they used to be skipped
     // when the receipt carried no chainId).
-    if (!sameWallet(r.wallet, opts.walletAddress)) push('WALLET_MISMATCH');
-    if (trade?.sourceWallet && !sameWallet(r.wallet, trade.sourceWallet)) push('WALLET_MISMATCH');
-    if (trade?.sourceWallet && !sameWallet(trade.sourceWallet, opts.walletAddress)) {
-      push('WALLET_MISMATCH');
+    //
+    // QA-009 / QA009-D: they are also chain-aware now. Identity is resolved on the network the TRADER
+    // ROW claims (falling back to the sample's, then to the receipt's) because that is the network
+    // whose alphabet decides whether case is meaningful at all. Whichever chain is used, the three-way
+    // canonical-network agreement above has already been enforced, so all three sides denote one
+    // network here; if none of them resolves, the comparison fails closed with
+    // WALLET_IDENTITY_UNRESOLVED instead of quietly falling back to a case-insensitive string match.
+    const walletChainRaw =
+      (traderCanon !== null ? traderChainRaw : undefined) ??
+      (sampleCanon !== null ? (sampleChainRaw ?? traderChainRaw) : undefined) ??
+      r.chainId;
+    const ownershipPairs: Array<readonly [unknown, unknown]> = [[r.wallet, opts.walletAddress]];
+    if (trade?.sourceWallet) {
+      ownershipPairs.push([r.wallet, trade.sourceWallet], [trade.sourceWallet, opts.walletAddress]);
     }
+    pushOwnershipCodes(push, walletChainRaw, ownershipPairs);
 
     // 8. Time must be real: finite, parseable and not in the future.
     const tsRaw = String(r.timestamp ?? '').trim();

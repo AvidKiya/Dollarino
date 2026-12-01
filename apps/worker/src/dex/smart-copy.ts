@@ -46,6 +46,7 @@ import {
   type TxVerificationCode,
   type TxVerificationResult,
 } from './tx-evidence.js';
+import { assetSqlMatch, canonicalChainId, canonicalWalletIdentity, compositeAssetKey } from './chain-address-identity.js';
 import { checkPreTradeOnboardingGate } from '../engine/onboarding-gate.js';
 import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
@@ -1126,7 +1127,10 @@ const CURATED_SMART_SEEDS: Array<{
     ],
   },
   {
-    wallet: '0x5a52E96BACdabb82fd05763E25335261B270Efcb',
+    // QA-009 REPAIR: this seed's address was `0x5a52E96BACdabb82fd05763E25335261B270Efcb`, which is
+    // mixed case and therefore CLAIMS an EIP-55 checksum — and fails it. It is the same account, only
+    // the checksum case is corrected, so the demo data keeps pointing at the wallet it always named.
+    wallet: '0x5a52E96BAcdaBb82fd05763E25335261B270Efcb',
     chainId: 'ethereum',
     name: 'ETH Steady Yield Vault',
     style: 'Low-Risk ETH Holder',
@@ -1167,7 +1171,11 @@ const CURATED_SMART_SEEDS: Array<{
     ],
   },
   {
-    wallet: 'EQC8zQ7tP4M9R3nL2xH5V8bW6aJ1dK9fY0sG3uN4cM7pQ2z',
+    // QA-009 REPAIR: this seed's address was `EQC8zQ7tP4M9R3nL2xH5V8bW6aJ1dK9fY0sG3uN4cM7pQ2z` —
+    // 47 characters, while a TON user-friendly address is 48 characters of base64 carrying a
+    // CRC16/XMODEM trailer. It was never a TON address at all. Replaced with a well-formed one
+    // (workchain 0, bounceable, valid CRC16) so this demo seed is a real, resolvable identity.
+    wallet: 'EQDI9KHZK35QY/Go1MK55/OhXYwrTm8anTx7Xi+KTRybbquf',
     chainId: 'ton',
     name: 'TON Jetton Holder Club',
     style: 'TON Ecosystem Holder',
@@ -1188,12 +1196,83 @@ const CURATED_SMART_SEEDS: Array<{
   },
 ];
 
+/* ------------------------------------------------------------------------- *
+ * QA-009 / QA009-D — curated-seed matching is chain-aware now.
+ *
+ * It used to be `s.wallet.toLowerCase() === row.wallet_address.toLowerCase()`. For an EVM seed that is
+ * correct (hex carries no case identity), but for the Solana/Tron/TON seeds it meant an address that
+ * differs only in letter case — a DIFFERENT wallet, decoding to different bytes — was labelled as the
+ * shipped demo seed, and a case-flipped user wallet could inherit a seed's demo stats. That is the same
+ * root cause QA proved inside the evidence verifier, in the discovery/labeling path.
+ *
+ * The index stores, for every seed: its strict canonical identity on its own chain, the chain-agnostic
+ * fallback key (EVM case-folded, everything else exact) and its exact text. Lookup tries all of them and
+ * NEVER case-folds a case-sensitive alphabet.
+ * ------------------------------------------------------------------------- */
+type CuratedSmartSeed = (typeof CURATED_SMART_SEEDS)[number];
+
+/**
+ * The lookup keys one address can have on one network: its strict canonical identity for that chain
+ * (which is where case and checksum rules are applied) and its exact text. Nothing here case-folds a
+ * case-sensitive alphabet, and nothing here crosses networks.
+ */
+function seedIdentityKeys(chainId: unknown, wallet: unknown): string[] {
+  const keys: string[] = [];
+  const strict = canonicalWalletIdentity(chainId, wallet);
+  if (strict.ok) keys.push(`id:${strict.canonical}`);
+  if (typeof wallet === 'string' && wallet.trim()) keys.push(`text:${wallet.trim()}`);
+  return keys;
+}
+
+const CURATED_SMART_SEED_CHAIN_IDS: string[] = [
+  ...new Set(CURATED_SMART_SEEDS.map((seed) => seed.chainId)),
+];
+
+/** `${canonical network}|${identity key}` -> seed. Scoped, so chains can never match each other. */
+const CURATED_SMART_SEED_INDEX: Map<string, CuratedSmartSeed> = (() => {
+  const index = new Map<string, CuratedSmartSeed>();
+  for (const seed of CURATED_SMART_SEEDS) {
+    const scope = canonicalChainId(seed.chainId) ?? String(seed.chainId).trim().toLowerCase();
+    for (const key of seedIdentityKeys(seed.chainId, seed.wallet)) {
+      const scoped = `${scope}|${key}`;
+      if (!index.has(scoped)) index.set(scoped, seed);
+    }
+  }
+  return index;
+})();
+
+/**
+ * The curated demo seed denoted by this (chain, wallet) pair, or `undefined`.
+ *
+ * Chain-aware and case-honest: two addresses that differ only in case match ONLY when that chain's
+ * alphabet says case is not identity (EVM hex), never for base58/base64/bech32. When a chain IS given,
+ * only seeds on that network can match. When it is not (a legacy caller has just an address), every
+ * network the seed list uses is tried with its own rules.
+ */
+export function findCuratedSmartSeed(chainId: unknown, wallet: unknown): CuratedSmartSeed | undefined {
+  if (typeof wallet !== 'string' || !wallet.trim()) return undefined;
+  const scope = canonicalChainId(chainId);
+  if (scope) {
+    for (const key of seedIdentityKeys(chainId, wallet)) {
+      const hit = CURATED_SMART_SEED_INDEX.get(`${scope}|${key}`);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  for (const seedChain of CURATED_SMART_SEED_CHAIN_IDS) {
+    const hit = findCuratedSmartSeed(seedChain, wallet);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 function computeTraderMetaFromRow(row: SmartWalletTraderRow): {
   roi_24h_pct: number;
   trader_category: 'HOLDER' | 'SCALPER' | 'SWING' | 'SNIPER';
   wallet_holdings: SmartWalletHoldingItem[];
 } {
-  const seed = CURATED_SMART_SEEDS.find((s) => s.wallet.toLowerCase() === row.wallet_address.toLowerCase());
+  // QA-009: was `s.wallet.toLowerCase() === row.wallet_address.toLowerCase()` — see findCuratedSmartSeed.
+  const seed = findCuratedSmartSeed(row.chain_id, row.wallet_address);
   const category: 'HOLDER' | 'SCALPER' | 'SWING' | 'SNIPER' =
     seed?.category ||
     (row.avg_hold_mins >= 1440
@@ -1521,9 +1600,9 @@ export async function discoverTop10SmartTraders(
         JSON.stringify(sampleTrades),
         // PT-08: record where these numbers came from. Curated seeds are demo material; everything
         // else here is synthesized from live trending tokens, never replayed from this wallet's fills.
-        CURATED_SMART_SEEDS.some((s) => s.wallet.toLowerCase() === String(item.wallet).toLowerCase())
-          ? 'DEMO_SEED'
-          : 'SYNTHETIC_DEMO',
+        // QA-009: chain-aware seed matching, so a case-flipped Solana/Tron/TON address can no longer
+        // be labelled DEMO_SEED (or escape that label) by letter case alone.
+        findCuratedSmartSeed(item.chainId, item.wallet) ? 'DEMO_SEED' : 'SYNTHETIC_DEMO',
         nowIso
       )
     );
@@ -1578,16 +1657,26 @@ export const EVIDENCE_SMUGGLING_FIELDS: readonly string[] = [
 
 export type CustomWalletInputResult =
   | { ok: true; walletAddress: string; chainId?: string; displayName?: string }
-  | { ok: false; error: string; rejectedFields: string[] };
+  | { ok: false; error: string; rejectedFields: string[]; unknownFields: string[] };
 
 /**
- * Validate a custom-wallet request body. Returns the rejected field names so the API can say exactly
- * what was refused instead of silently dropping it — a silently ignored `sourceReceipt` would leave
- * the caller believing evidence can be supplied.
+ * Validate a custom-wallet request body against a STRICT allowlist.
+ *
+ * Two distinct refusals, both reported by name so the API can say exactly what was refused instead of
+ * silently dropping it:
+ *   * `rejectedFields` — a field this product recognises as evidence/statistics (`sourceReceipt`,
+ *     `recent_trades_json`, `stats_provenance`, …). These can only ever be produced by the verification
+ *     pipeline, never supplied by a caller.
+ *   * `unknownFields`  — QA-009 §6: ANY other key that is not one of the three allowed ones. These used
+ *     to be ignored, which contradicted the documented allowlist: a body carrying `nested:
+ *     { sourceReceipt: {} }` was answered 200 and the caller could not tell whether it had been stored.
+ *     Nothing is ignored now, so the documented contract and the code say the same thing.
+ *
+ * The output object is rebuilt from the allowed fields only; it never spreads the request body.
  */
 export function inspectCustomWalletInput(body: unknown): CustomWalletInputResult {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return { ok: false, error: 'بدنهٔ درخواست باید یک شیء معتبر باشد.', rejectedFields: [] };
+    return { ok: false, error: 'بدنهٔ درخواست باید یک شیء معتبر باشد.', rejectedFields: [], unknownFields: [] };
   }
   const record = body as Record<string, unknown>;
   const rejectedFields = Object.keys(record).filter((key) =>
@@ -1597,14 +1686,31 @@ export function inspectCustomWalletInput(body: unknown): CustomWalletInputResult
     return {
       ok: false,
       rejectedFields: rejectedFields.sort(),
+      unknownFields: [],
       error:
         'این فیلدها قابل تنظیم از سمت کاربر نیستند: سابقهٔ معامله، رسید تراکنش و آمار عملکرد فقط توسط pipeline تأیید ساخته می‌شوند. ' +
         `فیلدهای مجاز: ${CUSTOM_WALLET_ALLOWED_FIELDS.join('، ')}.`,
     };
   }
+  // QA-009 §6: strict allowlist. Everything that is not one of the three allowed keys is refused by
+  // name — including the `nested: { sourceReceipt: {} }` body QA sent, which used to return 200.
+  const unknownFields = Object.keys(record)
+    .filter((key) => !CUSTOM_WALLET_ALLOWED_FIELDS.includes(key))
+    .sort();
+  if (unknownFields.length > 0) {
+    return {
+      ok: false,
+      rejectedFields: [],
+      unknownFields,
+      error:
+        'فیلدهای ناشناخته پذیرفته نمی‌شوند و نادیده هم گرفته نمی‌شوند. ' +
+        `فقط این فیلدها مجازند: ${CUSTOM_WALLET_ALLOWED_FIELDS.join('، ')}. ` +
+        `فیلدهای ناشناختهٔ درخواست: ${unknownFields.join('، ')}.`,
+    };
+  }
   const walletAddress = typeof record.walletAddress === 'string' ? record.walletAddress.trim() : '';
   if (!walletAddress) {
-    return { ok: false, error: 'آدرس کیف‌پول الزامی است.', rejectedFields: [] };
+    return { ok: false, error: 'آدرس کیف‌پول الزامی است.', rejectedFields: [], unknownFields: [] };
   }
   const chainId = typeof record.chainId === 'string' && record.chainId.trim() ? record.chainId.trim() : undefined;
   const displayName =
@@ -1891,11 +1997,18 @@ export function parseCopyBacktestSettings(raw: unknown): CopyBacktestSettings {
   };
 }
 
-/** True when this wallet address is one of the curated demo seeds shipped with the product. */
+/**
+ * True when this wallet address is one of the curated demo seeds shipped with the product.
+ *
+ * QA-009: no chain is supplied here, so every network the seed list actually uses is tried. A value
+ * that is a VALID address on one of them and canonicalises to a seeded identity IS that seed — which
+ * keeps EVM case variants matching (hex carries no case identity, and EIP-55 is verified) while a
+ * case-flipped base58/base64/bech32 address decodes to different bytes or fails its checksum and
+ * therefore does NOT match. The previous `.toLowerCase()` on both sides matched it, and a test pinned
+ * that behaviour; both were wrong and both are migrated.
+ */
 export function isCuratedSmartSeedWallet(wallet: unknown): boolean {
-  const w = String(wallet ?? '').trim().toLowerCase();
-  if (!w) return false;
-  return CURATED_SMART_SEEDS.some((s) => s.wallet.toLowerCase() === w);
+  return findCuratedSmartSeed(undefined, wallet) !== undefined;
 }
 
 /** What it takes for a `HISTORICAL_VERIFIED` stamp to be believed. */
@@ -3380,11 +3493,24 @@ async function executeSmartCopySignalForRuleLockedInner(
 
   // Handle Copy Sells: if trader sold and user enabled copy_sells, close matching open positions at live market price
   if (side === 'SELL' && rule.copy_sells) {
+    // QA-010 / QA009-ASSET (P1): this predicate used to select the rows to CLOSE with
+    // `LOWER(token_address) = LOWER(?)` and no chain term at all. Two independent defects in one line:
+    //   (a) Solana mints are base58 — case IS identity — so `LOWER()` merged the exact QA009-D pair of
+    //       DISTINCT addresses into one asset and this loop closed a position the trader never sold;
+    //   (b) with no `chain_id` term, the same hex on Ethereum matched a Base signal.
+    // `assetSqlMatch` builds the composite (canonical network + address canonicalised by that network's
+    // alphabet) and fails CLOSED: an unresolvable chain label matches only an identical label, an absent
+    // one matches nothing. It never widens a match, which is the acceptance criterion QA set.
+    const sellAssetMatch = assetSqlMatch(
+      { chainColumn: 'chain_id', addressColumn: 'token_address' },
+      signal.chainId,
+      signal.tokenAddress
+    );
     const openMatch = await env.DB.prepare(
       `SELECT * FROM copy_positions_v2
-       WHERE user_id = ? AND rule_id = ? AND LOWER(token_address) = LOWER(?) AND status = 'OPEN'`
+       WHERE user_id = ? AND rule_id = ? AND ${sellAssetMatch.sql} AND status = 'OPEN'`
     )
-      .bind(rule.user_id, rule.id, signal.tokenAddress)
+      .bind(rule.user_id, rule.id, ...sellAssetMatch.params)
       .all<CopyPositionV2Row>();
 
     let closedCount = 0;
@@ -3509,10 +3635,18 @@ async function executeSmartCopySignalForRuleLockedInner(
 
   // 3. Only New Positions filter
   if (rule.only_new_positions) {
+    // QA-010 / QA009-ASSET: same composite identity as the copy-sell match above. With `LOWER()` alone a
+    // case-flipped Solana mint looked "already owned" and a genuinely new token was refused
+    // (SKIPPED_DUPLICATE_TOKEN), while an Ethereum row blocked a Base buy of a different asset.
+    const dupAssetMatch = assetSqlMatch(
+      { chainColumn: 'chain_id', addressColumn: 'token_address' },
+      signal.chainId,
+      signal.tokenAddress
+    );
     const alreadyOwned = await env.DB.prepare(
-      `SELECT id FROM copy_positions_v2 WHERE user_id = ? AND LOWER(token_address) = LOWER(?) AND status IN ('OPEN', 'PENDING_TRUST_SIGN') LIMIT 1`
+      `SELECT id FROM copy_positions_v2 WHERE user_id = ? AND ${dupAssetMatch.sql} AND status IN ('OPEN', 'PENDING_TRUST_SIGN') LIMIT 1`
     )
-      .bind(rule.user_id, signal.tokenAddress)
+      .bind(rule.user_id, ...dupAssetMatch.params)
       .first();
     if (alreadyOwned) {
       return { ok: false, status: 'SKIPPED_DUPLICATE_TOKEN', message: 'فیلتر فقط پوزیشن جدید: این توکن هم‌اکنون باز است.' };

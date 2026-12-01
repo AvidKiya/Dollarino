@@ -31,7 +31,9 @@ import subprocess
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXPORTS = '/home/user/exports'
+# QA-010 / QA010-D14KIT: the artifact directory is a PARAMETER, not a hardcoded absolute path, so the
+# packager can be exercised on a throwaway copy of the tree (and by QA) without touching real artifacts.
+EXPORTS = os.environ.get('DOLLARINO_EXPORTS', '/home/user/exports')
 ZIP_DATE = (2026, 11, 30, 0, 0, 0)
 
 
@@ -79,6 +81,57 @@ EVIDENCE_ROUNDS: dict[str, dict] = {
             'scripts/smoke-v1173-pt.py',
             'scripts/audit-text-contrast.py',
             'scripts/deploy-production.sh',
+        ],
+    },
+    'QA009-R4': {
+        'zip': 'dollarino-qa009-r4-evidence-v11.7.5.zip',
+        'manifest': 'RELEASE-MANIFEST-V1175.json',
+        'frozen': True,
+        'members': [
+            'QA009-RESPONSE-V11.7.5-R4.md',
+            'TEST-QA009R4.txt',
+            'TYPECHECK-QA009R4.txt',
+            'SMOKE-QA009R4.txt',
+            'REVERIFY-QA009R4.txt',
+            'REVERIFY-QA008R4.txt',
+            'REVERIFY-QA007R4.txt',
+            'MIGRATIONS-QA009R4.txt',
+            'AUDIT-CONTRAST-QA009R4.txt',
+            'VERIFY-QA009R4.txt',
+            'scripts/reverify-qa009.py',
+            'scripts/reverify-qa008.py',
+            'scripts/reverify-qa007.py',
+            'scripts/smoke-v1173-pt.py',
+            'scripts/audit-text-contrast.py',
+            'scripts/deploy-production.sh',
+        ],
+    },
+    'QA010-R5': {
+        'zip': f'dollarino-qa010-r5-evidence-v{VERSION}.zip',
+        'manifest': f'RELEASE-MANIFEST-V{ASSET_TAG}.json',
+        'members': [
+            'QA010-RESPONSE-V{VERSION}-R5.md'.replace('{VERSION}', VERSION),
+            f'TEST-QA010R5.txt',
+            'TEST-QA010R5-PREFREEZE.txt',
+            'TYPECHECK-QA010R5.txt',
+            'SMOKE-QA010R5.txt',
+            'REVERIFY-QA010R5.txt',
+            'MIGRATIONS-QA010R5.txt',
+            'AUDIT-CONTRAST-QA010R5.txt',
+            'VERIFY-QA010R5.txt',
+            'MANIFEST-TOOL-PROOF-QA010R5.txt',
+            'D14-KIT-PROOF-QA010R5.txt',
+            'scripts/reverify-qa010.py',
+            'scripts/reverify-qa009.py',
+            'scripts/proof-manifest-tool.py',
+            'scripts/proof-d14-kit.py',
+            'scripts/build-release-manifest.py',
+            'scripts/release-rounds/QA010-R5.json',
+            'scripts/smoke-v1173-pt.py',
+            'scripts/audit-text-contrast.py',
+            'scripts/deploy-production.sh',
+            'migrations/0062_qa010_wallet_identity_keys.sql',
+            'migrations/0063_qa010_banner_provenance_honesty.sql',
         ],
     },
 }
@@ -154,18 +207,33 @@ def verify_against_tag(zip_path: str, tag: str) -> int:
 
 
 def main() -> int:
+    global EXPORTS
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--from-tag', default=None, help='build the complete + android ZIPs from this git tag')
     ap.add_argument('--verify-tag', default=None, help='only verify the existing complete ZIP against this tag')
-    ap.add_argument('--round', default='QA008-R3', choices=sorted(EVIDENCE_ROUNDS),
-                    help='which evidence pack to assemble (earlier rounds stay frozen)')
+    ap.add_argument('--round', choices=sorted(EVIDENCE_ROUNDS),
+                    help='which evidence pack to assemble. REQUIRED when building: there is deliberately no '
+                         'default, so a new round can never silently assemble the previous round\'s evidence')
+    ap.add_argument('--exports', default=EXPORTS,
+                    help='artifact directory (default: $DOLLARINO_EXPORTS or /home/user/exports)')
+    ap.add_argument('--strict-evidence', action='store_true',
+                    help='fail (exit 1) if a member listed for the round is missing, instead of skipping it')
     args = ap.parse_args()
+
+    EXPORTS = os.path.abspath(args.exports)
+
+    if args.verify_tag:
+        return verify_against_tag(os.path.join(EXPORTS, f'dollarino-complete-project-v{VERSION}.zip'),
+                                  args.verify_tag)
+    if not args.round:
+        ap.error('--round is required when building (frozen rounds are never rebuilt by accident)')
+    if EVIDENCE_ROUNDS[args.round].get('frozen'):
+        raise SystemExit(
+            f'REFUSED: {args.round} is a frozen, hash-recorded evidence round. Its ZIP must not be rebuilt; '
+            f'the published bytes stay as they are. Use the current round\'s name.')
 
     complete_path = os.path.join(EXPORTS, f'dollarino-complete-project-v{VERSION}.zip')
     android_path = os.path.join(EXPORTS, f'dollarino-android-studio-project-v{VERSION}.zip')
-
-    if args.verify_tag:
-        return verify_against_tag(complete_path, args.verify_tag)
 
     if args.from_tag:
         tag = args.from_tag
@@ -185,6 +253,9 @@ def main() -> int:
     evidence_members = [m for m in spec['members'] if os.path.exists(os.path.join(ROOT, m))]
     missing = [m for m in spec['members'] if not os.path.exists(os.path.join(ROOT, m))]
     if missing:
+        if args.strict_evidence:
+            raise SystemExit(f'REFUSED (--strict-evidence): {len(missing)} listed evidence members are missing: '
+                             f'{missing}')
         print('WARNING: evidence members not found (skipped):', missing)
     # The evidence pack carries the AUTHORITATIVE standalone manifest (final hashes) when it already
     # exists. It is optional on a first pass, because the manifest is written AFTER packaging and a
@@ -202,6 +273,8 @@ def main() -> int:
     ext = {}
     for kind in ('chrome', 'edge', 'firefox'):
         p = os.path.join(EXPORTS, f'dollarino-extension-{kind}-v{VERSION}.zip')
+        if not os.path.exists(p):
+            raise SystemExit(f'MISSING ARTIFACT: {p} — run scripts/build-extensions.mjs at {VERSION} first')
         ext[kind] = {'fileName': os.path.basename(p), 'bytes': os.path.getsize(p), 'sha256': sha256_file(p)}
 
     print('membership source:', source)

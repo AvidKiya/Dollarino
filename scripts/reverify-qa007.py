@@ -30,7 +30,17 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787").rstrip("/")
+# QA010-C01 lesson applied to our own probes: a stray argument must never be reinterpreted as the
+# base URL, and --help must not contact a worker or register a probe user.
+if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+    print("usage: python3 scripts/reverify-qa007.py [BASE_URL]")
+    print("QA-007 independent re-verification: prints this usage and exits without any HTTP call.")
+    raise SystemExit(0)
+_probe_arg = next((a for a in sys.argv[1:] if not a.startswith("--")), None)
+if _probe_arg is not None and not _probe_arg.startswith("http"):
+    raise SystemExit(f"REFUSED: {_probe_arg!r} is not a base URL (expected http://host:port). "
+                     "Nothing was requested.")
+BASE = (_probe_arg or "http://127.0.0.1:8787").rstrip("/")
 SCHEMA = "2.0.0-pt12"
 RESULTS: list[tuple[str, bool, str]] = []
 TOKEN: str | None = None

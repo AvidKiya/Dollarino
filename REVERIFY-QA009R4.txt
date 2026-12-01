@@ -1,0 +1,58 @@
+Dollarino V11.7.5 / QA-009 round 4 — QA-009 independent re-verification (QA009-D identity + §6 HTTP contract)
+generated: 2026-12-01T16:06:40Z (UTC)
+worker: wrangler dev --ip 0.0.0.0 --port 8799 (PAPER, ALLOW_LIVE_TRADING=false, fresh .wrangler/state-qa009r4, 61/61 migrations)
+command: python3 scripts/reverify-qa009.py http://127.0.0.1:8799
+--------------------------------------------------------------------------------
+
+== QA-009 independent re-verification against http://127.0.0.1:8799 ==
+PAPER mode only: no chain call, no RPC, no LIVE trading, no real funds.
+
+===== 0. release identity =====
+PASS | health: 200 and the served version is the one the source declares | served=11.7.5 source=11.7.5
+
+===== 1. QA009-D — wallet identity in the shipped source =====
+PASS | tx-evidence.ts no longer contains the case-flattening sameWallet() comparison | the helper is gone from the code; ownership goes through the chain-aware identity module
+PASS | tx-evidence.ts delegates wallet ownership to the chain-aware module
+PASS | the new WALLET_MALFORMED code exists and has a Persian reason
+PASS | the code union and the Persian reason table cover each other exactly | codes=14 reasons=14 diff=set()
+PASS | exactly 14 verification codes are published (13 + WALLET_MALFORMED) | 14: CHAIN_MISMATCH, CHAIN_UNRESOLVED, CHAIN_UNSUPPORTED_FOR_VERIFICATION, COST_DATA_INCOMPLETE, FILL_EVIDENCE_MISSING, NO_RECEIPT, NO_SOURCE_TX, RECEIPT_INCOMPLETE, RECEIPT_NOT_CONFIRMED, TIMESTAMP_INVALID, TX_HASH_FORMAT_INVALID, VERIFIED, WALLET_MALFORMED, WALLET_MISMATCH
+PASS | a case/prefix/format rule is recorded for every supported family | cosmos, evm, solana, ton, tron
+PASS | each rule records what a case flip does to that family | 0
+PASS | Solana is recorded as case-SENSITIVE with a 32-byte address
+PASS | the policy version moved with the contract | 1.2.0-qa009-d
+PASS | subscriptions.ts: no case-flattened comparison on a case-sensitive address
+PASS | treasury.ts: no case-flattened comparison on a case-sensitive address
+PASS | server-fee.ts: no case-flattened comparison on a case-sensitive address
+PASS | trustwallet.ts: no case-flattened comparison on a case-sensitive address
+PASS | server-fee.ts keys the four wallet slots with their own network rules
+PASS | the TRON payment and deposit paths compare through sameWalletOnChain
+PASS | the SQL fraud check only folds case on the EVM column
+PASS | curated-seed matching is chain-aware (no blanket lowercase on both sides)
+
+===== 2. §6 — the custom-wallet contract over HTTP =====
+PASS | §6: `sourceReceipt` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['sourceReceipt']
+PASS | §6: `sourceTxHash` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['sourceTxHash']
+PASS | §6: `recent_trades_json` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['recent_trades_json']
+PASS | §6: `stats_provenance` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['stats_provenance']
+PASS | §6: `verified_tx_count` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['verified_tx_count']
+PASS | §6: `roi_30d_pct` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['roi_30d_pct']
+PASS | §6: `sampleTrades` is refused by name (QA's original finding still holds) | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE rejected=['sampleTrades']
+PASS | §6 NEW: `nested: { sourceReceipt: {} }` is now REFUSED, not answered with 200 | status=400 code=UNKNOWN_FIELDS_NOT_ACCEPTED unknown=['nested']
+PASS | §6: the refusal states the allowlist it enforces | allowed=['walletAddress', 'chainId', 'displayName']
+PASS | §6: several unknown fields are all named, sorted | unknown=['deep', 'zebra']
+PASS | §6: nothing was persisted by any refused attempt | customWallets=0
+PASS | §6 positive control: the three allowed fields are still accepted | status=200 id=cwallet_6d8a308d7f2069b347fac46f
+PASS | §6: the response itself claims no verification | provenance=USER_CUSTOM_UNVERIFIED
+PASS | §6 follow-up (QA's 8/8): the stored row is unverified by construction | provenance=USER_CUSTOM_UNVERIFIED verified_tx=0 statsVerifiable=False
+PASS | §6 follow-up: synthesised samples exist and NONE carries a receipt or a verified flag | samples=5
+
+===== 3. no reachable path produces a verified track record =====
+PASS | report: status/provenance/history stay unverified for a wallet added over HTTP | status=OK_UNVERIFIED provenance=DEMO_SYNTHETIC history=UNVERIFIED_MODEL verified=0
+PASS | report: it prints the policy/simulator versions the source declares | policy=1.2.0-qa009-d simulator=2.1.0-qa007-pt08
+PASS | report: every sample is judged NO_SOURCE_TX with a real Persian sentence | samples=5 reasons=['NO_SOURCE_TX']
+PASS | report: the reason table it ships includes the new WALLET_MALFORMED code
+PASS | QA009-D boundary honesty: QA's case-flipped receipt cannot be injected over HTTP | status=400 code=EVIDENCE_FIELDS_NOT_SETTABLE
+
+----------------------------------------------------------------------------
+QA-009 RE-VERIFICATION: 38/38 checks passed against http://127.0.0.1:8799
+policy=1.2.0-qa009-d simulator=2.1.0-qa007-pt08 version=11.7.5

@@ -1,3 +1,16 @@
+import { compositeAssetKey } from './chain-address-identity.js';
+
+/**
+ * QA-010 / QA009-ASSET (in-memory variant): market-data de-duplication used to key on
+ * `${chainId}:${address.toLowerCase()}`. Lowercasing a base58 Solana mint merged two DISTINCT tokens
+ * into one cache/seen entry, and a bare label key let the same hex on two networks collide. Every
+ * de-duplication key in this file now goes through `compositeAssetKey`, which is chain-aware and only
+ * folds case for the hexadecimal family. The `fallback:` branch keeps an unusable (empty) chain or
+ * address from silently merging with a real asset.
+ */
+const assetDedupeKey = (chainId: unknown, address: unknown): string =>
+  compositeAssetKey(chainId, address) ?? `fallback:${String(chainId ?? '').trim()}:${String(address ?? '').trim()}`;
+
 export interface DexPair {
   chainId: string;
   dexId: string;
@@ -502,7 +515,7 @@ export async function fetchGeckoTerminalNewPools(allowedChains: string[] = ['sol
   for (const res of settled) {
     if (res.status !== 'fulfilled') continue;
     for (const p of res.value) {
-      const key = `${p.chainId}:${p.baseToken.address.toLowerCase()}`;
+      const key = assetDedupeKey(p.chainId, p.baseToken.address);
       if (!seen.has(key)) {
         seen.add(key);
         out.push(p);
@@ -527,7 +540,7 @@ export async function fetchUltraFreshSniperPoolFeed(allowedChains: string[]): Pr
   const map = new Map<string, DexTokenEnriched>();
   const add = (p: DexTokenEnriched) => {
     if (!p.baseToken?.address || !(Number(p.priceUsd || 0) > 0)) return;
-    const key = `${normalizeDexChainId(p.chainId)}:${p.baseToken.address.toLowerCase()}`;
+    const key = assetDedupeKey(p.chainId, p.baseToken.address);
     const prev = map.get(key);
     if (!prev) {
       map.set(key, p);
@@ -577,13 +590,13 @@ export async function searchDexPairs(query: string): Promise<DexTokenEnriched[]>
   const combined: DexTokenEnriched[] = [];
   for (const p of dexPairs) {
     if (!p.baseToken?.symbol || Number(p.priceUsd || 0) <= 0) continue;
-    const key = `${normalizeDexChainId(p.chainId)}:${String(p.pairAddress || p.baseToken.address).toLowerCase()}`;
+    const key = assetDedupeKey(p.chainId, p.pairAddress || p.baseToken.address);
     if (seen.has(key)) continue;
     seen.add(key);
     combined.push(enrichDexPair(p));
   }
   for (const gp of geckoPairs) {
-    const key = `${normalizeDexChainId(gp.chainId)}:${String(gp.pairAddress || gp.baseToken?.address).toLowerCase()}`;
+    const key = assetDedupeKey(gp.chainId, gp.pairAddress || gp.baseToken?.address);
     if (seen.has(key)) continue;
     seen.add(key);
     combined.push(gp);
@@ -680,7 +693,7 @@ export async function fetchDexTrendingOverview(): Promise<{
       if (!Array.isArray(chunk)) continue;
       for (const p of chunk) {
         if (!p.baseToken?.address || !p.priceUsd) continue;
-        const key = `${normalizeDexChainId(p.chainId)}:${p.baseToken.address.toLowerCase()}`;
+        const key = assetDedupeKey(p.chainId, p.baseToken.address);
         const prev = bestByToken.get(key);
         if (!prev || Number(p.liquidity?.usd || 0) > Number(prev.liquidity?.usd || 0)) {
           bestByToken.set(key, p);
@@ -704,10 +717,10 @@ export async function fetchDexTrendingOverview(): Promise<{
           searchDexPairs('TON'),
         ]),
       ]);
-      const seen = new Set(pairs.map((p) => `${p.chainId}:${p.baseToken.address.toLowerCase()}`));
+      const seen = new Set(pairs.map((p) => assetDedupeKey(p.chainId, p.baseToken.address)));
       if (geckoRes.status === 'fulfilled') {
         for (const gp of geckoRes.value) {
-          const key = `${gp.chainId}:${gp.baseToken.address.toLowerCase()}`;
+          const key = assetDedupeKey(gp.chainId, gp.baseToken.address);
           if (!seen.has(key) && Number(gp.liquidity?.usd || 0) >= 3500) {
             seen.add(key);
             pairs.push(gp);

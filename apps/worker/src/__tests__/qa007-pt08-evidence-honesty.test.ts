@@ -29,6 +29,7 @@ import {
   TX_VERIFICATION_REASON_FA,
   allSamplesVerified,
   base58Decode,
+  canonicalChainId,
   chainFamilyOf,
   isValidSolanaAddress,
   isValidSolanaSignature,
@@ -45,8 +46,28 @@ import {
   type SmartWalletTraderRow,
 } from '../dex/smart-copy.js';
 
-const WALLET = 'QA007WalletAddress111111111111111111111';
-const OTHER_WALLET = 'Som3OtherWalletAddress111111111111111111';
+/**
+ * QA-009 MIGRATION — both of these used to be strings that are not addresses on any chain
+ * (`'QA007WalletAddress111111111111111111111'` and `'Som3OtherWalletAddress111111111111111111'`).
+ * This suite defaults to Solana, so the wallet fixtures are now real 32-byte base58 addresses, plus a
+ * real EIP-55 EVM address for the tests that name `bsc`.
+ */
+const WALLET = '9CRPcFFuj8L8GqE796TE7vE8685Th8q2Rxf8dCXtDPV2';
+const OTHER_WALLET = 'So11111111111111111111111111111111111111112';
+// QA-009 note: the first candidate here was `0x71C7656EC7ab88b098defB751B7401B5f6d8976F`, which IS one
+// of the shipped CURATED_SMART_SEEDS — and a demo seed is deliberately never `statsVerifiable`, so the
+// list surface would have failed its positive control for the RIGHT reason. This one is a valid EIP-55
+// address that is not a seed, which is what an ownership fixture needs to be.
+const WALLET_EVM = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+/** Keyed by CANONICAL network id, so aliases resolve the way the verifier resolves them. */
+const WALLET_BY_CANONICAL_CHAIN: Record<string, string> = {
+  ethereum: WALLET_EVM, base: WALLET_EVM, bsc: WALLET_EVM, polygon: WALLET_EVM,
+  'solana-mainnet': WALLET, tron: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+  ton: 'EQAj/DS48LnBwrej+dHmpMiy1efxo8a50uT3ocO12OL0prpL',
+  'cosmos-hub': 'cosmos1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg3he2nj',
+};
+const walletFor = (chainId: unknown): string =>
+  WALLET_BY_CANONICAL_CHAIN[canonicalChainId(chainId) ?? ''] ?? WALLET;
 /**
  * QA-008 root C — CORRECTED FIXTURE. The previous value
  * `'3Jf5Qv8mZqLmKqR6mR3vYqPzQxQzYqPzQxQzYqPzQ'` was 41 base58 characters that decode to 30 BYTES:
@@ -66,7 +87,7 @@ const EVM_TX = `0x${'ab'.repeat(32)}`;
 const PAST = '2026-11-18T00:00:00Z';
 
 function receipt(over: Partial<SourceTradeReceipt> = {}): SourceTradeReceipt {
-  return {
+  const base: SourceTradeReceipt = {
     chainId: 'solana',
     wallet: WALLET,
     blockRef: 268435456,
@@ -79,8 +100,11 @@ function receipt(over: Partial<SourceTradeReceipt> = {}): SourceTradeReceipt {
     ],
     verifier: 'qa007-fixture',
     verifiedAt: '2026-11-18T00:05:00Z',
-    ...over,
   };
+  const merged = { ...base, ...over };
+  // QA-009: the receipt's wallet must be a real address for the receipt's own chain.
+  if (over.wallet === undefined && over.chainId !== undefined) merged.wallet = walletFor(over.chainId);
+  return merged;
 }
 
 function sample(over: Record<string, unknown> = {}) {
@@ -101,7 +125,7 @@ function sample(over: Record<string, unknown> = {}) {
 }
 
 function traderRow(recentTrades: unknown[], over: Partial<SmartWalletTraderRow> = {}): SmartWalletTraderRow {
-  return {
+  const base: SmartWalletTraderRow = {
     id: 'swt_qa007',
     source_type: 'USER_CUSTOM',
     added_by_user_id: 'usr_qa007',
@@ -124,8 +148,13 @@ function traderRow(recentTrades: unknown[], over: Partial<SmartWalletTraderRow> 
     is_active: 1,
     stats_provenance: 'USER_CUSTOM_UNVERIFIED',
     verified_tx_count: 0,
-    ...over,
   };
+  const merged = { ...base, ...over };
+  // QA-009: the row's wallet must be a real address on the row's own chain.
+  if (over.wallet_address === undefined && over.chain_id !== undefined) {
+    merged.wallet_address = walletFor(over.chain_id);
+  }
+  return merged;
 }
 
 const OPTS = {
@@ -348,7 +377,7 @@ describe('QA007/PT-08 — the receipt-required evidence contract', () => {
 
   it('a receipt for another chain than the sample is a chain mismatch', () => {
     const res = verifySourceTradeEvidence(
-      sample({ sourceTxHash: SOL_TX, sourceReceipt: receipt({ chainId: 'bsc', wallet: WALLET }) }),
+      sample({ sourceTxHash: SOL_TX, sourceReceipt: receipt({ chainId: 'bsc', wallet: WALLET_EVM }) }),
       opts
     );
     expect(res.verified).toBe(false);
@@ -371,9 +400,9 @@ describe('QA007/PT-08 — the receipt-required evidence contract', () => {
   });
 
   it('EVM evidence verifies on an EVM chain and nowhere else', () => {
-    const evmOpts = { walletAddress: WALLET, chainId: 'bsc', now: opts.now };
+    const evmOpts = { walletAddress: WALLET_EVM, chainId: 'bsc', now: opts.now };
     const good = verifySourceTradeEvidence(
-      sample({ chainId: 'bsc', sourceTxHash: EVM_TX, sourceWallet: WALLET, sourceReceipt: receipt({ chainId: 'bsc' }) }),
+      sample({ chainId: 'bsc', sourceTxHash: EVM_TX, sourceWallet: WALLET_EVM, sourceReceipt: receipt({ chainId: 'bsc' }) }),
       evmOpts
     );
     expect(good.verified).toBe(true);
@@ -418,7 +447,8 @@ describe('QA007/PT-08 — the receipt-required evidence contract', () => {
     expect(allSamplesVerified([])).toBe(false);
     // QA-008: the evidence contract changed (canonical chain, strict fee, Solana signature), so the
     // policy version moved with it — a report must say which contract judged it.
-    expect(TX_EVIDENCE_POLICY_VERSION).toBe('1.1.0-qa008-pt08');
+    // QA-009: the contract changed (wallet identity is chain-aware), so the policy version moved.
+    expect(TX_EVIDENCE_POLICY_VERSION).toBe('1.2.0-qa009-d');
   });
 });
 
@@ -490,7 +520,17 @@ describe('QA007/PT-08 — the copy-backtest report can no longer contradict itse
     // QA saw wearing the green «واقعی» badge with roi_30d 214.4 / win 74.2 / PnL 184200.
     const seedWallet = '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1';
     expect(isCuratedSmartSeedWallet(seedWallet)).toBe(true);
-    expect(isCuratedSmartSeedWallet(seedWallet.toUpperCase())).toBe(true);
+    // QA-009 MIGRATION: this used to assert `true` for `seedWallet.toUpperCase()`. That assertion
+    // PINNED THE DEFECT: a Solana address is base58 and case-SENSITIVE, so its uppercase spelling is a
+    // different string decoding to different bytes (here it is not even valid base58). Treating it as
+    // the same wallet is the same root cause as QA009-D, in the seed-labelling path.
+    expect(isCuratedSmartSeedWallet(seedWallet.toUpperCase())).toBe(false);
+    // EVM hex is the ONE family where case carries no identity, so the same seed written lowercase or
+    // uppercase must still be recognised — the positive control against "reject everything".
+    const evmSeed = '0x71C7656EC7ab88b098defB751B7401B5f6d8976F';
+    expect(isCuratedSmartSeedWallet(evmSeed)).toBe(true);
+    expect(isCuratedSmartSeedWallet(evmSeed.toLowerCase())).toBe(true);
+    expect(isCuratedSmartSeedWallet(evmSeed.toUpperCase())).toBe(true);
     expect(isCuratedSmartSeedWallet(WALLET)).toBe(false);
 
     const enriched = enrichSmartTraderRow(

@@ -1,0 +1,29 @@
+== Dollarino V11.7.4 (QA-008 R3) — gate summary ==
+generated: 2026-11-30T21:52:36Z
+tag: v11.7.4-qa008-r3
+
+SCOPE RUN THIS ROUND:
+  npm run typecheck (core+worker+web)            EXIT=0, no diagnostics
+  npm run version:guard                          EXIT=0, 'All surfaces on 11.7.4' (root package.json now guarded)
+  npm test (--maxWorkers=1, isolated)            EXIT=0  core 30/2 · web 8/2 · worker 346/53 => 384 tests / 57 files
+  new suite qa008-pt08-evidence-roots            40/40
+  qa007-pt08-evidence-honesty (fixtures fixed)   26/26
+  python3 scripts/audit-text-contrast.py         605 usages resolved / 0 flags
+  wrangler d1 migrations apply --local (FRESH)   61/61, 0001_init.sql -> 0061_qa007_strategy_verdict_identity.sql
+  node scripts/build-extensions.mjs              EXIT=0, chrome/edge/firefox 11.7.4, 14 members each
+  npm run build:android                          EXIT=0, 115 web/UI files, android-bundle-meta v11.7.4
+  live PAPER smoke (wrangler dev :8799)          26/26 EXIT=0
+  probe reverify-qa007.py (migrated)             23/23 EXIT=0
+  probe reverify-qa008.py (new)                  26/26 EXIT=0
+  live HTTP checks total                         75, 0 failures
+  /api/health                                    version 11.7.4 / release V11.7.4 / assetVersion 1174 / worker
+
+FROZEN-ARTIFACT PROTECTION:
+  sha256 -c over all 18 V11.7.3 artifacts (ZIPs, bundles, manifest): 0 changed
+  new artifacts written with -v11.7.4 names only
+
+NOT RUN THIS ROUND (explicit):
+  git push (owner-executed) · production deploy · wrangler d1 --remote · Gradle/APK build
+  D12 device/keyboard/extension-install acceptance · browser render check (no browser in sandbox)
+  any on-chain transaction creation, submission or fetch (no verification pipeline exists yet)
+  FTU-01..09 and VD-01..24 work (out of agreed scope)

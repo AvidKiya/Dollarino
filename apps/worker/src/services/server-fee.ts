@@ -1,6 +1,7 @@
 import { randomId } from '../crypto.js';
 import { hasIdentityUsedFreeLiveTrades } from './account-verification.js';
 import { getBatchSystemSettings } from './settings-cache.js';
+import { walletIdentityKeyForSlot, type WalletSlot } from '../dex/chain-address-identity.js';
 
 export const SERVER_PROFIT_FEE_PCT = 3.0;
 export const FREE_PROFITABLE_LIVE_TRADES = 3;
@@ -482,20 +483,29 @@ export async function unlockTradingReferralFeeCredit(
     return { granted: false, referrerCreditUsd: 0, friendBonusUsd: 0, reason: 'USER_NOT_FOUND' };
   }
 
-  const normAddr = (v: unknown) => (typeof v === 'string' && v.trim().length > 6 ? v.trim().toLowerCase() : null);
+  /**
+   * QA-009 (QA009-D defect class): these four columns are four DIFFERENT networks, and only the EVM one
+   * has case-insensitive addresses. `normAddr` lowercased all four, so two distinct TRON/Solana/TON
+   * wallets differing only in letter case landed on one key and were reported as the same wallet —
+   * inventing a self-referral that does not exist. Each slot is keyed with its own network's rules now;
+   * a malformed stored value falls back to exact match instead of being dropped, so no real fraud match
+   * is lost either. Keys are family-prefixed, so two slots can never collide across networks.
+   */
+  const slotKey = (slot: WalletSlot, v: unknown): string | null =>
+    typeof v === 'string' && v.trim().length > 6 ? walletIdentityKeyForSlot(slot, v) : null;
   const referrerWallets = new Set(
     [
-      normAddr(referrerRow.trust_wallet_address),
-      normAddr(referrerRow.trust_wallet_tron),
-      normAddr(referrerRow.trust_wallet_solana),
-      normAddr(referrerRow.trust_wallet_ton),
-    ].filter(Boolean)
+      slotKey('evm', referrerRow.trust_wallet_address),
+      slotKey('tron', referrerRow.trust_wallet_tron),
+      slotKey('solana', referrerRow.trust_wallet_solana),
+      slotKey('ton', referrerRow.trust_wallet_ton),
+    ].filter((x): x is string => Boolean(x))
   );
   const friendWallets = [
-    normAddr(friendRow.trust_wallet_address),
-    normAddr(friendRow.trust_wallet_tron),
-    normAddr(friendRow.trust_wallet_solana),
-    normAddr(friendRow.trust_wallet_ton),
+    slotKey('evm', friendRow.trust_wallet_address),
+    slotKey('tron', friendRow.trust_wallet_tron),
+    slotKey('solana', friendRow.trust_wallet_solana),
+    slotKey('ton', friendRow.trust_wallet_ton),
   ].filter((x): x is string => Boolean(x));
 
   const sameWallet = friendWallets.some((w) => referrerWallets.has(w));

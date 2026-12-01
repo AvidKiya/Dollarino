@@ -22,6 +22,7 @@ import { TelegramBotClient } from '../telegram/client.js';
 import { resolveTelegramBotToken } from '../telegram/token.js';
 import { formatTradeOpenedCard } from '../telegram/formatter.js';
 import { maybePromptCopyTraderOnNewTrade, publishSignalClosedCard, publishSystemLogEvent, publishTransactionEvent } from '../telegram/publisher.js';
+import { compositeAssetKey } from '../dex/chain-address-identity.js';
 import { enforceLiveVerificationOrFail } from '../services/account-verification.js';
 import { checkLiveFeeEnforcement, recordProfitShareServerFee } from '../services/server-fee.js';
 import { EVM_CHAIN_CONFIG } from '../dex/evm-tx.js';
@@ -1322,10 +1323,15 @@ export async function reconcileOpenPositionsForUser(
     .catch(() => ({ results: [] as OpenDexRow[] }));
 
   if (openDex.results.length > 0) {
+    // QA-010 / QA009-ASSET: the trailing-stop price cache was keyed on a lowercased
+    // `chain:token_address`, which merged two distinct Solana mints (base58 is case-sensitive) and let
+    // one token's live price drive another token's stop-loss. Keys are composite identities now.
     const tokenPriceCache = new Map<string, number>();
     const uniqueTokens: Array<{ chain: string; addr: string }> = [];
+    const priceKey = (chain: unknown, addr: unknown) =>
+      compositeAssetKey(chain, addr) ?? `fallback:${String(chain ?? '').trim()}:${String(addr ?? '').trim()}`;
     for (const d of openDex.results) {
-      const k = `${String(d.chain_id || '').toLowerCase()}:${String(d.token_address || '').toLowerCase()}`;
+      const k = priceKey(d.chain_id, d.token_address);
       if (!tokenPriceCache.has(k) && uniqueTokens.length < 15) {
         tokenPriceCache.set(k, 0);
         uniqueTokens.push({ chain: d.chain_id, addr: d.token_address });
@@ -1335,7 +1341,7 @@ export async function reconcileOpenPositionsForUser(
       uniqueTokens.map(async (u) => {
         const pools = await getDexTokenPools(u.chain, u.addr).catch(() => []);
         const px = Number(pools[0]?.priceUsd || 0);
-        if (px > 0) tokenPriceCache.set(`${u.chain.toLowerCase()}:${u.addr.toLowerCase()}`, px);
+        if (px > 0) tokenPriceCache.set(priceKey(u.chain, u.addr), px);
       })
     );
 
@@ -1343,7 +1349,7 @@ export async function reconcileOpenPositionsForUser(
     const sniperTrailPct = Math.max(2, Math.min(40, Number(cfg.sniper_trailing_pct ?? 8)));
 
     for (const d of openDex.results) {
-      const key = `${String(d.chain_id || '').toLowerCase()}:${String(d.token_address || '').toLowerCase()}`;
+      const key = priceKey(d.chain_id, d.token_address);
       const livePx = tokenPriceCache.get(key) || 0;
       if (livePx <= 0 || !(d.entry_price_usd > 0)) continue;
 
